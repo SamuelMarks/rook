@@ -1,0 +1,135 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+#
+# Root .gitattributes for the `rook` clean-room R compiler workspace
+# Ensures deterministic LF line endings, language-aware diffs, binary safety,
+# GitHub Linguist classification, and clean release source archives.
+
+# ==============================================================================
+# 1. Default Text Normalization
+# ==============================================================================
+# Auto-detect text files and normalize repository storage & checkouts to LF so
+# byte spans, LineIndex offsets, and FileCheck tests remain deterministic across
+# Linux, macOS, and Windows.
+* text=auto eol=lf
+
+# ==============================================================================
+# 2. Rust Workspace & Cargo Files
+# ==============================================================================
+*.rs                  text eol=lf diff=rust
+Cargo.toml            text eol=lf
+Cargo.lock            text eol=lf linguist-generated=true
+clippy.toml           text eol=lf
+deny.toml             text eol=lf
+rust-toolchain.toml   text eol=lf
+*.toml                text eol=lf
+
+# ==============================================================================
+# 3. R Sources, Rook IRs (HLRIR / RIR), MLIR / LLVM, & Behavioral Spec Cards
+# ==============================================================================
+*.R                   text eol=lf
+*.r                   text eol=lf
+*.hlrir               text eol=lf
+*.rir                 text eol=lf
+*.mlir                text eol=lf
+*.ll                  text eol=lf
+*.spec                text eol=lf
+
+# ==============================================================================
+# 4. Documentation, Data, & Configuration Files
+# ==============================================================================
+*.md                  text eol=lf diff=markdown linguist-documentation=true
+*.txt                 text eol=lf
+*.json                text eol=lf
+*.jsonc               text eol=lf
+*.yml                 text eol=lf
+*.yaml                text eol=lf
+*.xml                 text eol=lf
+*.svg                 text eol=lf
+LICENSE               text eol=lf
+NOTICE                text eol=lf
+.gitignore            text eol=lf
+.gitattributes        text eol=lf
+.editorconfig         text eol=lf
+
+# ==============================================================================
+# 5. Scripts & Build Tooling (POSIX vs. Windows)
+# ==============================================================================
+*.sh                  text eol=lf
+*.bash                text eol=lf
+*.zsh                 text eol=lf
+*.py                  text eol=lf diff=python
+Makefile              text eol=lf
+*.mk                  text eol=lf
+CMakeLists.txt        text eol=lf
+*.cmake               text eol=lf
+
+# Windows batch and PowerShell scripts require CRLF line endings
+*.bat                 text eol=crlf
+*.cmd                 text eol=crlf
+*.ps1                 text eol=crlf
+
+# ==============================================================================
+# 6. C / C++ Headers & Sources (Future MLIR / LLVM / Runtime FFI)
+# ==============================================================================
+*.c                   text eol=lf diff=cpp
+*.h                   text eol=lf diff=cpp
+*.cc                  text eol=lf diff=cpp
+*.cpp                 text eol=lf diff=cpp
+*.cxx                 text eol=lf diff=cpp
+*.hh                  text eol=lf diff=cpp
+*.hpp                 text eol=lf diff=cpp
+*.hxx                 text eol=lf diff=cpp
+
+# ==============================================================================
+# 7. Harvested Third-Party Conformance Fixtures (GitHub Linguist Hints)
+# ==============================================================================
+# Harvested permissive MIT suites and provenance notices should not skew the
+# repository's primary Rust language statistics.
+tests/conformance/02_parser/tree_sitter_r/**     linguist-vendored=true
+tests/conformance/02_parser/posit_air/**         linguist-vendored=true
+tests/conformance/02_parser/negative_syntax/**   linguist-vendored=true
+third_party/**                                   linguist-vendored=true
+
+# ==============================================================================
+# 8. Binary Files (Disable Text Normalization, Diff, & 3-Way Merge)
+# ==============================================================================
+*.png                 binary
+*.jpg                 binary
+*.jpeg                binary
+*.gif                 binary
+*.webp                binary
+*.ico                 binary
+*.bmp                 binary
+*.pdf                 binary
+*.woff                binary
+*.woff2               binary
+*.ttf                 binary
+*.otf                 binary
+*.zip                 binary
+*.tar                 binary
+*.gz                  binary
+*.tgz                 binary
+*.xz                  binary
+*.zst                 binary
+*.bz2                 binary
+*.7z                  binary
+*.wasm                binary
+*.bc                  binary
+*.o                   binary
+*.obj                 binary
+*.a                   binary
+*.lib                 binary
+*.so                  binary
+*.dylib               binary
+*.dll                 binary
+*.exe                 binary
+*.profdata            binary
+*.profraw             binary
+
+# ==============================================================================
+# 9. Source Archive Export Exclusions (`git archive`)
+# ==============================================================================
+.github               export-ignore
+.gitignore            export-ignore
+.gitattributes        export-ignore
+.editorconfig         export-ignore

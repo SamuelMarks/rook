@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+[package]
+name = "rook-sema"
+description = "Lexical scope graph, NSE purity, promise strictness, and static type/shape/COW lattice for rook."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+rook-ast.workspace = true
+rook-core.workspace = true
+rook-error.workspace = true
+rook-source.workspace = true
+
+[dev-dependencies]
+rook-parser.workspace = true
+rook-unparser.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+[package]
+name = "rook-lit"
+description = "Pure-Rust LLVM lit and FileCheck test harness for rook R and IR conformance suites."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+readme = "../../../README.md"
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+rayon.workspace = true
+regex.workspace = true
+rook-error.workspace = true
+
+[lints]
+workspace = true

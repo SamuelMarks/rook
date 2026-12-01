@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+# RUN: %rook_fc1 --opt-hlrir %s | FileCheck %s
+#
+# Domain 12.1: Verifies that `a + b * c` (represented as producer `b * c` feeding consumer `a + tmp`)
+# fuses into a single `hlrir.elemental` kernel with zero intermediate heap vector allocation.
+
+# CHECK-LABEL: hlrir.func #fn1 "fma_vec"
+# CHECK: hlrir.elemental (%v1, %v2, %v3) {
+# CHECK: hlrir.elem_at %v1[
+# CHECK: hlrir.elem_at %v2[
+# CHECK: hlrir.elem_at %v3[
+# CHECK: hlrir.arith mul
+# CHECK: hlrir.arith add
+# CHECK: hlrir.yield
+# CHECK-NOT: hlrir.elemental
+# CHECK: hlrir.return
+
+hlrir.module {
+  hlrir.func #fn1 "fma_vec" -> !hlrir.tensor<double, len(8), no_na, unclassed, unique> purity=closed_well_behaved {
+  ^bb1(%v1 : !hlrir.tensor<double, len(8), no_na, unclassed, borrowed>, %v2 : !hlrir.tensor<double, len(8), no_na, unclassed, borrowed>, %v3 : !hlrir.tensor<double, len(8), no_na, unclassed, borrowed>):
+    %v4 : !hlrir.tensor<double, len(8), no_na, unclassed, unique> = hlrir.elemental (%v2, %v3) {
+    ^bb2(%v5 : !hlrir.index):
+      %v6 : !hlrir.tensor<double, scalar, no_na, unclassed, unique> = hlrir.elem_at %v2[%v5]
+      %v7 : !hlrir.tensor<double, scalar, no_na, unclassed, unique> = hlrir.elem_at %v3[%v5]
+      %v8 : !hlrir.tensor<double, scalar, no_na, unclassed, unique> = hlrir.arith mul %v6, %v7
+      hlrir.yield (%v8)
+    }
+    %v9 : !hlrir.tensor<double, len(8), no_na, unclassed, unique> = hlrir.elemental (%v1, %v4) {
+    ^bb3(%v10 : !hlrir.index):
+      %v11 : !hlrir.tensor<double, scalar, no_na, unclassed, unique> = hlrir.elem_at %v1[%v10]
+      %v12 : !hlrir.tensor<double, scalar, no_na, unclassed, unique> = hlrir.elem_at %v4[%v10]
+      %v13 : !hlrir.tensor<double, scalar, no_na, unclassed, unique> = hlrir.arith add %v11, %v12
+      hlrir.yield (%v13)
+    }
+    hlrir.return %v9
+  }
+}

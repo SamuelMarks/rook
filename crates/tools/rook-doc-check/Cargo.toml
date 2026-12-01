@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+[package]
+name = "rook-doc-check"
+description = "AST-level SPDX header and 100% file/module/type/function/argument documentation verifier for rook."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+readme = "../../../README.md"
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+rook-error.workspace = true
+syn.workspace = true
+
+[lints]
+workspace = true

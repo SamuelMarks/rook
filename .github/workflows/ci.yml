@@ -1,0 +1,334 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+#
+# Continuous Integration, Quality Gates, & Tagged Release Workflow for `rook`
+#
+# Runs:
+#   1. `lint`          — rustfmt, clippy (-D warnings), rustdoc (-D warnings),
+#                        cargo-deny (licenses/bans/sources/advisories), and
+#                        rook-doc-check (SPDX line-1 + 100% AST doc coverage).
+#   2. `test`          — Cross-platform unit, integration, conformance, lit,
+#                        and doctest suites on Linux, macOS, and Windows.
+#   3. `coverage`      — Full `rook-quality check-all` gate including nightly
+#                        `cargo llvm-cov --branch` asserted at exact 100.00%
+#                        functions, lines, regions, and branches.
+#   4. `build-release` — Multi-target release binaries, archives, & SHA-256
+#                        checksums (only on git tags beginning with `v`).
+#   5. `release`       — Publishes artifacts & checksums to GitHub Releases
+#                        (only on git tags beginning with `v`).
+
+name: CI & Release
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 1
+
+jobs:
+  # ============================================================================
+  # Job 1: Static Analysis, Formatting, License Firewall, & 100% Doc Gate
+  # ============================================================================
+  lint:
+    name: Lint, Docs, & License Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+
+      - name: Check formatting (rustfmt)
+        run: cargo fmt --all -- --check
+
+      - name: Audit licenses, banned crates, sources, and advisories (cargo-deny)
+        run: cargo deny check advisories licenses bans sources
+
+      - name: Run Clippy at maximum workspace strictness
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+      - name: Verify Rustdoc builds cleanly with zero warnings
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps --locked
+
+      - name: Verify SPDX headers & 100% file/item/argument doc coverage (rook-doc-check)
+        run: cargo test --locked -p rook-doc-check --test doc_check_tests
+
+  # ============================================================================
+  # Job 2: Cross-Platform Unit, Integration, Conformance, & Doctest Suites
+  # ============================================================================
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+          - windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace unit, integration, conformance, and lit tests (Unix)
+        if: runner.os != 'Windows'
+        run: cargo test --workspace --all-targets --all-features --locked
+
+      - name: Run workspace doctests (Unix)
+        if: runner.os != 'Windows'
+        run: cargo test --workspace --doc --all-features --locked
+
+      - name: Build all libraries and binaries and run portable tests (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          cargo build --workspace --lib --bins --all-features --locked
+          cargo test --workspace --all-features --locked --exclude rook-doc-check --exclude rook-cran-harvest --exclude rook-oracle --exclude rook-lit --exclude rook-quality
+          cargo test --workspace --doc --all-features --locked
+
+  # ============================================================================
+  # Job 3: End-to-End `rook-quality check-all` & 100.00% Branch Coverage Gate
+  # ============================================================================
+  coverage:
+    name: 100% Coverage & Quality Gate (rook-quality)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust nightly toolchain for branch coverage
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: llvm-tools-preview
+
+      - name: Install Rust stable toolchain (default)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-llvm-cov and cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov,cargo-deny
+
+      - name: Run unified quality gate (rook-quality check-all)
+        run: cargo run --locked -p rook-quality -- check-all
+
+      - name: Export LCOV report artifact
+        if: always()
+        run: cargo +nightly llvm-cov report --lcov --output-path lcov.info
+
+      - name: Upload LCOV coverage artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lcov-coverage-report
+          path: lcov.info
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # ============================================================================
+  # Job 4: Build Multi-Platform Release Archives (Tags starting with `v` only)
+  # ============================================================================
+  build-release:
+    name: Build Release (${{ matrix.target }})
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs:
+      - lint
+      - test
+      - coverage
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain for target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build all workspace release binaries
+        run: cargo build --workspace --bins --release --locked --target ${{ matrix.target }}
+
+      - name: Stage and package release archive (Unix)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          PKG_NAME="rook-${TAG}-${TARGET}"
+          STAGE_DIR="dist/${PKG_NAME}"
+          mkdir -p "${STAGE_DIR}/bin"
+
+          # Discover every binary target declared in the workspace dynamically
+          # (packages `rook-quality` today and automatically includes `rook` /
+          # `rook-fc1` once `rook-driver` is added).
+          BIN_NAMES="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json, sys; meta = json.load(sys.stdin); print("\n".join(sorted({t["name"] for p in meta["packages"] for t in p["targets"] if "bin" in t["kind"]})))')"
+
+          for bin in ${BIN_NAMES}; do
+            cp "target/${TARGET}/release/${bin}" "${STAGE_DIR}/bin/${bin}"
+            chmod +x "${STAGE_DIR}/bin/${bin}"
+          done
+
+          for doc in LICENSE README.md ARCHITECTURE.md USAGE.md third_party/NOTICE; do
+            if [ -f "${doc}" ]; then
+              cp "${doc}" "${STAGE_DIR}/$(basename "${doc}")"
+            fi
+          done
+
+          tar -C dist -czf "dist/${PKG_NAME}.tar.gz" "${PKG_NAME}"
+          (
+            cd dist
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "${PKG_NAME}.tar.gz" > "${PKG_NAME}.tar.gz.sha256"
+            else
+              shasum -a 256 "${PKG_NAME}.tar.gz" > "${PKG_NAME}.tar.gz.sha256"
+            fi
+          )
+
+      - name: Stage and package release archive (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PkgName = "rook-$env:TAG-$env:TARGET"
+          $StageDir = "dist\$PkgName"
+          New-Item -ItemType Directory -Force -Path "$StageDir\bin" | Out-Null
+
+          $Meta = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+          $BinNames = $Meta.packages | ForEach-Object { $_.targets } |
+            Where-Object { $_.kind -contains "bin" } |
+            Select-Object -ExpandProperty name -Unique | Sort-Object
+
+          foreach ($Bin in $BinNames) {
+            Copy-Item "target\$env:TARGET\release\$Bin.exe" "$StageDir\bin\$Bin.exe"
+          }
+
+          foreach ($Doc in @("LICENSE", "README.md", "ARCHITECTURE.md", "USAGE.md", "third_party\NOTICE")) {
+            if (Test-Path $Doc) {
+              Copy-Item $Doc "$StageDir\$(Split-Path -Leaf $Doc)"
+            }
+          }
+
+          $ArchivePath = "dist\$PkgName.zip"
+          Compress-Archive -Path $StageDir -DestinationPath $ArchivePath -Force
+          $Hash = (Get-FileHash -Algorithm SHA256 -Path $ArchivePath).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText("$PWD\$ArchivePath.sha256", "$Hash  $PkgName.zip`n")
+
+      - name: Upload staged release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            dist/rook-${{ github.ref_name }}-${{ matrix.target }}.${{ matrix.archive }}
+            dist/rook-${{ github.ref_name }}-${{ matrix.target }}.${{ matrix.archive }}.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  # ============================================================================
+  # Job 5: Publish GitHub Release (Tags starting with `v` only)
+  # ============================================================================
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs:
+      - build-release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate consolidated SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          cat *.sha256 | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Rook ${{ github.ref_name }}
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          fail_on_unmatched_files: true
+          files: |
+            release-assets/*.tar.gz
+            release-assets/*.zip
+            release-assets/*.sha256
+            release-assets/SHA256SUMS.txt

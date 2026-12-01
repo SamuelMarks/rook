@@ -1,0 +1,89 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+[workspace]
+resolver = "2"
+members = [
+    "crates/rook-error",
+    "crates/rook-source",
+    "crates/rook-core",
+    "crates/rook-lexer",
+    "crates/rook-ast",
+    "crates/rook-parser",
+    "crates/rook-unparser",
+    "crates/rook-sema",
+    "crates/rook-hlrir",
+    "crates/rook-rir",
+    "crates/tools/rook-doc-check",
+    "crates/tools/rook-cov-check",
+    "crates/tools/rook-quality",
+    "crates/tools/rook-lit",
+    "crates/tools/rook-cran-harvest",
+    "crates/tools/rook-oracle",
+    "crates/tools/rook-spec-gen",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0 WITH LLVM-exception"
+readme = "README.md"
+repository = "https://github.com/rook-lang/rook"
+keywords = ["r", "compiler", "llvm", "mlir"]
+categories = ["compilers"]
+
+[workspace.dependencies]
+derive_more = { version = "2", default-features = false, features = ["std", "display", "error", "from"] }
+rayon = { version = "1.10", default-features = false }
+regex = { version = "1.11", default-features = false, features = ["std", "perf"] }
+serde_json = { version = "1", default-features = false, features = ["std"] }
+syn = { version = "2", default-features = false, features = ["full", "parsing"] }
+rook-error = { path = "crates/rook-error", version = "0.1.0" }
+rook-source = { path = "crates/rook-source", version = "0.1.0" }
+rook-core = { path = "crates/rook-core", version = "0.1.0" }
+rook-lexer = { path = "crates/rook-lexer", version = "0.1.0" }
+rook-ast = { path = "crates/rook-ast", version = "0.1.0" }
+rook-parser = { path = "crates/rook-parser", version = "0.1.0" }
+rook-unparser = { path = "crates/rook-unparser", version = "0.1.0" }
+rook-sema = { path = "crates/rook-sema", version = "0.1.0" }
+rook-hlrir = { path = "crates/rook-hlrir", version = "0.1.0" }
+rook-doc-check = { path = "crates/tools/rook-doc-check", version = "0.1.0" }
+rook-cov-check = { path = "crates/tools/rook-cov-check", version = "0.1.0" }
+
+[workspace.lints.rust]
+missing_docs = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "deny"
+private_intra_doc_links = "deny"
+bare_urls = "deny"
+missing_crate_level_docs = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+nursery = { level = "deny", priority = -1 }
+cargo = { level = "deny", priority = -1 }
+multiple_crate_versions = "allow"
+missing_docs_in_private_items = "deny"
+missing_errors_doc = "deny"
+missing_panics_doc = "deny"
+missing_safety_doc = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+panic_in_result_fn = "deny"
+unwrap_in_result = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"
+fallible_impl_from = "deny"
+dbg_macro = "deny"
+as_conversions = "deny"
+cast_possible_truncation = "deny"
+cast_possible_wrap = "deny"
+cast_sign_loss = "deny"
+cast_precision_loss = "deny"
+arithmetic_side_effects = "deny"
+wildcard_enum_match_arm = "deny"

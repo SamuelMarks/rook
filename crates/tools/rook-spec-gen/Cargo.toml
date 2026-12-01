@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+[package]
+name = "rook-spec-gen"
+description = "Clean-room Room-1 / Room-2 behavioral specification card validator and lit test generator for rook."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+readme = "../../../README.md"
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+rook-error.workspace = true
+
+[lints]
+workspace = true

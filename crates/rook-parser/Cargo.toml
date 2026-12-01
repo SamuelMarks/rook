@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+[package]
+name = "rook-parser"
+description = "Resilient 18-tier Pratt and recursive-descent R 4.x parser for rook."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+rook-ast.workspace = true
+rook-core.workspace = true
+rook-error.workspace = true
+rook-lexer.workspace = true
+rook-source.workspace = true
+
+[dev-dependencies]
+rook-lit = { path = "../tools/rook-lit", version = "0.1.0" }
+
+[lints]
+workspace = true

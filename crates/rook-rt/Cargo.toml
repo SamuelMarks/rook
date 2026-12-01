@@ -1,0 +1,59 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+[package]
+name = "rook-rt"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0 WITH LLVM-exception"
+readme = "../../README.md"
+repository = "https://github.com/rook-lang/rook"
+keywords = ["r", "compiler", "llvm", "mlir"]
+categories = ["compilers"]
+description = "Clean-room R runtime library (flang-rt equivalent) with #[repr(C)] Sexp/VecHeader, COW refcounting, cycle collector, NA_real_ kernels, unwind-safe conditions, S3/S4, and BLAS/LAPACK."
+
+[dependencies]
+regex = { version = "1.11", default-features = false, features = ["std", "perf"] }
+rook-core = { path = "../rook-core", version = "0.1.0" }
+rook-error = { path = "../rook-error", version = "0.1.0" }
+rook-source = { path = "../rook-source", version = "0.1.0" }
+
+[workspace]
+
+[lints.rust]
+missing_docs = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.rustdoc]
+broken_intra_doc_links = "deny"
+private_intra_doc_links = "deny"
+bare_urls = "deny"
+missing_crate_level_docs = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+nursery = { level = "deny", priority = -1 }
+cargo = { level = "deny", priority = -1 }
+multiple_crate_versions = "allow"
+missing_docs_in_private_items = "deny"
+missing_errors_doc = "deny"
+missing_panics_doc = "deny"
+missing_safety_doc = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+panic_in_result_fn = "deny"
+unwrap_in_result = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"
+fallible_impl_from = "deny"
+dbg_macro = "deny"
+as_conversions = "deny"
+cast_possible_truncation = "deny"
+cast_possible_wrap = "deny"
+cast_sign_loss = "deny"
+cast_precision_loss = "deny"
+arithmetic_side_effects = "deny"
+wildcard_enum_match_arm = "deny"

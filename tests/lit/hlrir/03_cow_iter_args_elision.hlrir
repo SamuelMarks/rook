@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+# RUN: %rook_fc1 --opt-hlrir %s | FileCheck %s
+#
+# Domain 12.3: Verifies that `Unique` (`unique`) Copy-On-Modify ownership typestate is preserved
+# across loop-carried `hlrir.scf.for` SSA `iter_args`, turning `hlrir.subassign` into `in_place=true`.
+
+# CHECK-LABEL: hlrir.func #fn1 "fill_loop"
+# CHECK: %v4 : !hlrir.tensor<int, len(4), no_na, unclassed, unique> = hlrir.scf.for %v2 to %v3 iter_args(%v1) {
+# CHECK: ^bb2(%v5 : !hlrir.index, %v6 : !hlrir.tensor<int, len(4), no_na, unclassed, unique>):
+# CHECK: hlrir.subassign single %v6[%v7] <- %v7 in_place=true
+# CHECK: hlrir.return %v4
+
+hlrir.module {
+  hlrir.func #fn1 "fill_loop" -> !hlrir.tensor<int, len(4), no_na, unclassed, unique> purity=closed_well_behaved {
+  ^bb1():
+    %v1 : !hlrir.tensor<int, len(4), no_na, unclassed, unique> = hlrir.const_vec int [int 0L, int 0L, int 0L, int 0L]
+    %v2 : !hlrir.tensor<int, scalar, no_na, unclassed, unique> = hlrir.const_scalar int 1L
+    %v3 : !hlrir.tensor<int, scalar, no_na, unclassed, unique> = hlrir.const_scalar int 4L
+    %v4 : !hlrir.tensor<int, len(4), no_na, unclassed, shared> = hlrir.scf.for %v2 to %v3 iter_args(%v1) {
+    ^bb2(%v5 : !hlrir.index, %v6 : !hlrir.tensor<int, len(4), no_na, unclassed, shared>):
+      %v7 : !hlrir.tensor<int, scalar, no_na, unclassed, unique> = hlrir.const_scalar int 9L
+      %v8 : !hlrir.tensor<int, len(4), no_na, unclassed, unique> = hlrir.subassign single %v6[%v7] <- %v7 in_place=false
+      hlrir.yield (%v8)
+    }
+    hlrir.return %v4
+  }
+}

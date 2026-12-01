@@ -1,0 +1,474 @@
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//! Unified workspace error core (`rook-error`).
+//!
+//! In compliance with Rook's strict architectural mandate, the entire workspace uses
+//! **one** unified error enum [`RookError`] powered by `derive_more` (`Display`, `Error`,
+//! `From`), completely eliminating `anyhow`, `thiserror`, `eyre`, and trait-object errors.
+
+/// Stable diagnostic error codes (`E0001`..).
+pub mod code;
+/// Multi-span pure-Rust diagnostic snippet rendering.
+pub mod render;
+/// Source coordinate and span primitives shared across all crates.
+pub mod span_types;
+
+pub use code::DiagnosticCode;
+pub use render::{
+    EmptySourceProvider, ResolvedLine, SourceProvider, render_diagnostic, render_span_label,
+};
+pub use span_types::{BytePos, ColumnNumber, FileId, LineCol, LineNumber, Span, SpanLabel};
+
+use derive_more::{Display, Error, From};
+use std::path::PathBuf;
+
+/// Canonical result alias used across every crate, tool, and test in the `rook` workspace.
+pub type RookResult<T> = core::result::Result<T, RookError>;
+
+/// Strongly-typed host I/O error payload carrying optional filesystem path provenance.
+#[derive(Debug, Display, Error)]
+#[display("I/O error{}: {source}", Self::fmt_optional_path(path.as_ref()))]
+pub struct IoFailure {
+    /// Optional filesystem path involved in the failed I/O operation.
+    pub path: Option<PathBuf>,
+    /// Underlying standard library I/O error.
+    #[error(source)]
+    pub source: std::io::Error,
+}
+
+impl IoFailure {
+    /// Formats an optional path suffix for [`IoFailure`] display messages.
+    ///
+    /// # Arguments
+    /// * `path` - Optional filesystem path reference.
+    ///
+    /// # Returns
+    /// Formatted `" ('<path>')"` string when `Some`, or empty string when `None`.
+    fn fmt_optional_path(path: Option<&PathBuf>) -> String {
+        path.map_or_else(String::new, |p| format!(" ('{}')", p.display()))
+    }
+}
+
+/// Single unified error enum covering every compiler, runtime, and tooling layer in `rook`.
+#[derive(Debug, Display, Error, From)]
+pub enum RookError {
+    /// Span construction failed because `start > end`.
+    #[display("invalid span bounds in {file}: start {start} exceeds end {end}")]
+    InvalidSpanBounds {
+        /// File where the invalid span was requested.
+        file: FileId,
+        /// Requested starting offset.
+        start: BytePos,
+        /// Requested ending offset (`< start`).
+        end: BytePos,
+    },
+
+    /// Attempted to combine two spans originating from different source files.
+    #[display("cannot merge spans from distinct files ({left} vs {right})")]
+    SpanFileMismatch {
+        /// File of the left-hand span.
+        left: FileId,
+        /// File of the right-hand span.
+        right: FileId,
+    },
+
+    /// Byte offset exceeded the length of the target source file.
+    #[display("byte offset {offset} is out of bounds for {file} (len {len})")]
+    SourceOffsetOutOfBounds {
+        /// File whose bounds were exceeded.
+        file: FileId,
+        /// Out-of-range byte offset.
+        offset: BytePos,
+        /// Actual byte length of the file.
+        len: u32,
+    },
+
+    /// Byte offset fell in the middle of a multi-byte UTF-8 code point.
+    #[display("byte offset {offset} in {file} does not lie on a UTF-8 character boundary")]
+    SourceNotCharBoundary {
+        /// File containing the multi-byte character.
+        file: FileId,
+        /// Non-boundary byte offset.
+        offset: BytePos,
+    },
+
+    /// Source file byte size exceeded the configured `u32` or `SourceMap` limit.
+    #[display(
+        "source file '{name}' ({size} bytes) exceeds maximum allowed size ({max_bytes} bytes)"
+    )]
+    SourceFileTooLarge {
+        /// Logical name or path of the oversized file.
+        name: String,
+        /// Observed size in bytes.
+        size: usize,
+        /// Configured maximum size in bytes.
+        max_bytes: u32,
+    },
+
+    /// Source map reached its configured file count capacity.
+    #[display("source map capacity of {max_files} files exceeded while adding '{name}'")]
+    SourceMapCapacityExceeded {
+        /// Name of the file that could not be inserted.
+        name: String,
+        /// Configured maximum number of files.
+        max_files: u32,
+    },
+
+    /// Queried a [`FileId`] that is not registered in the [`SourceProvider`].
+    #[display("unknown source file identifier {file}")]
+    UnknownFileId {
+        /// Unregistered file identifier.
+        file: FileId,
+    },
+
+    /// Queried a raw symbol identifier that does not exist in the interner.
+    #[display("unknown interned symbol identifier #{raw_id}")]
+    UnknownSymbolId {
+        /// Raw 1-based symbol identifier that was not found.
+        raw_id: u32,
+    },
+
+    /// Symbol interner reached its configured maximum symbol count.
+    #[display("symbol interner capacity of {max_symbols} symbols exceeded")]
+    SymbolTableCapacityExceeded {
+        /// Configured maximum symbol count.
+        max_symbols: u32,
+    },
+
+    /// Underlying filesystem or stream I/O error with optional path context.
+    #[display("{_0}")]
+    #[from]
+    Io(
+        /// Wrapped I/O error payload.
+        IoFailure,
+    ),
+
+    /// Lexer encountered an unexpected or invalid character sequence.
+    #[display("unexpected character '{ch}'")]
+    LexerUnexpectedCharacter {
+        /// Offending character or byte description.
+        ch: char,
+        /// Location of the offending character.
+        span: Span,
+    },
+
+    /// Lexer reached end-of-file before a delimited string or identifier closed.
+    #[display("unterminated {kind}")]
+    LexerUnterminatedLiteral {
+        /// Description of the unterminated construct (e.g., `"raw string"`).
+        kind: &'static str,
+        /// Opening delimiter span.
+        span: Span,
+    },
+
+    /// Lexer encountered a malformed numeric or escape sequence literal.
+    #[display("malformed literal: {reason}")]
+    LexerMalformedLiteral {
+        /// Detailed explanation of why the literal is invalid.
+        reason: String,
+        /// Span of the malformed token.
+        span: Span,
+    },
+
+    /// Parser encountered an unexpected token in the token stream.
+    #[display("unexpected token {found}, expected {expected}")]
+    ParserUnexpectedToken {
+        /// Description of the token found.
+        found: String,
+        /// Description of the expected grammar construct.
+        expected: String,
+        /// Span of the unexpected token.
+        span: Span,
+    },
+
+    /// Parser detected an unclosed or mismatched delimiter pair.
+    #[display("mismatched delimiter: expected '{expected}' to close '{opening}'")]
+    ParserMismatchedDelimiter {
+        /// Opening delimiter symbol.
+        opening: char,
+        /// Span where the opening delimiter appeared.
+        open_span: Span,
+        /// Expected closing delimiter symbol.
+        expected: char,
+        /// Span where the mismatch or EOF occurred.
+        close_span: Span,
+    },
+
+    /// Parser rejected an invalid left-hand side target in an assignment expression.
+    #[display("invalid assignment target: {reason}")]
+    ParserInvalidAssignmentTarget {
+        /// Explanation of why the target cannot be assigned to.
+        reason: &'static str,
+        /// Span of the invalid LHS expression.
+        span: Span,
+    },
+
+    /// Flang-style round-trip unparsing produced a non-equivalent AST.
+    #[display("unparser round-trip mismatch: {detail}")]
+    UnparserRoundTripMismatch {
+        /// Structural difference summary.
+        detail: String,
+        /// Span in the original source where divergence occurred.
+        span: Span,
+    },
+
+    /// Static semantic analysis error (`rook-sema`).
+    #[display("semantic error: {message}")]
+    Sema {
+        /// Human-readable semantic diagnostic message.
+        message: String,
+        /// Primary source span.
+        span: Span,
+    },
+
+    /// Intermediate representation (`HLRIR` / `RIR`) verification or parse failure.
+    #[display("{stage} IR error: {message}")]
+    Ir {
+        /// IR stage name (`"HLRIR"` or `"RIR"`).
+        stage: &'static str,
+        /// Detailed verification or parse failure message.
+        message: String,
+        /// Optional originating source span.
+        span: Option<Span>,
+    },
+
+    /// MLIR or LLVM backend / JIT compilation failure (`rook-codegen`).
+    #[display("codegen error: {message}")]
+    Codegen {
+        /// Backend failure description.
+        message: String,
+    },
+
+    /// Runtime evaluation condition / error (`rook-rt`).
+    #[display("runtime error: {message}")]
+    Runtime {
+        /// R runtime error message.
+        message: String,
+        /// Optional call-site span.
+        span: Option<Span>,
+    },
+
+    /// Workspace quality gate violation (`rook-doc-check`, `rook-cov-check`, `rook-quality`).
+    #[display("quality gate [{tool}] failed: {message}")]
+    ToolQualityGate {
+        /// Name of the quality tool reporting the violation.
+        tool: &'static str,
+        /// Detailed list or description of violations.
+        message: String,
+    },
+
+    /// `rook-lit` directive syntax error inside a test file.
+    #[display("lit directive error in '{}' at line {line}: {message}", path.display())]
+    LitDirective {
+        /// Path of the malformed test file.
+        path: PathBuf,
+        /// One-based line number of the invalid directive.
+        line: u32,
+        /// Reason the directive was rejected.
+        message: String,
+    },
+
+    /// `rook-lit` command execution or `FileCheck` assertion failure.
+    #[display("lit check failed in '{}': {message}", path.display())]
+    LitCheckFailure {
+        /// Path of the failing test file.
+        path: PathBuf,
+        /// Detailed diff or failure explanation.
+        message: String,
+    },
+}
+
+impl From<std::io::Error> for RookError {
+    /// Converts a bare [`std::io::Error`] into [`RookError::Io`] without a path attachment.
+    ///
+    /// # Arguments
+    /// * `source` - Underlying standard I/O error.
+    ///
+    /// # Returns
+    /// [`RookError::Io`] wrapping `source` with `path: None`.
+    fn from(source: std::io::Error) -> Self {
+        Self::from(IoFailure { path: None, source })
+    }
+}
+
+impl RookError {
+    /// Constructs a [`RookError::Io`] annotated with the filesystem `path` that failed.
+    ///
+    /// # Arguments
+    /// * `path` - Filesystem path involved in the I/O operation.
+    /// * `source` - Underlying standard I/O error.
+    ///
+    /// # Returns
+    /// Path-annotated [`RookError::Io`].
+    #[must_use]
+    pub fn io_with_path(path: impl Into<PathBuf>, source: std::io::Error) -> Self {
+        Self::from(IoFailure {
+            path: Some(path.into()),
+            source,
+        })
+    }
+
+    /// Returns the deterministic [`DiagnosticCode`] corresponding to this error variant.
+    ///
+    /// # Returns
+    /// Stable [`DiagnosticCode`] (`E0001`..`E0702`).
+    #[must_use]
+    pub const fn code(&self) -> DiagnosticCode {
+        match self {
+            Self::InvalidSpanBounds { .. } => DiagnosticCode::InvalidSpanBounds,
+            Self::SpanFileMismatch { .. } => DiagnosticCode::SpanFileMismatch,
+            Self::SourceOffsetOutOfBounds { .. } => DiagnosticCode::SourceOffsetOutOfBounds,
+            Self::SourceNotCharBoundary { .. } => DiagnosticCode::SourceNotCharBoundary,
+            Self::SourceFileTooLarge { .. } => DiagnosticCode::SourceFileTooLarge,
+            Self::SourceMapCapacityExceeded { .. } => DiagnosticCode::SourceMapCapacityExceeded,
+            Self::UnknownFileId { .. } => DiagnosticCode::UnknownFileId,
+            Self::UnknownSymbolId { .. } => DiagnosticCode::UnknownSymbolId,
+            Self::SymbolTableCapacityExceeded { .. } => DiagnosticCode::SymbolTableCapacityExceeded,
+            Self::Io(_) => DiagnosticCode::IoFailure,
+            Self::LexerUnexpectedCharacter { .. } => DiagnosticCode::LexerUnexpectedCharacter,
+            Self::LexerUnterminatedLiteral { .. } => DiagnosticCode::LexerUnterminatedLiteral,
+            Self::LexerMalformedLiteral { .. } => DiagnosticCode::LexerMalformedLiteral,
+            Self::ParserUnexpectedToken { .. } => DiagnosticCode::ParserUnexpectedToken,
+            Self::ParserMismatchedDelimiter { .. } => DiagnosticCode::ParserMismatchedDelimiter,
+            Self::ParserInvalidAssignmentTarget { .. } => {
+                DiagnosticCode::ParserInvalidAssignmentTarget
+            }
+            Self::UnparserRoundTripMismatch { .. } => DiagnosticCode::UnparserRoundTripMismatch,
+            Self::Sema { .. } => DiagnosticCode::SemaResolutionError,
+            Self::Ir { .. } => DiagnosticCode::IrVerificationFailed,
+            Self::Codegen { .. } => DiagnosticCode::CodegenError,
+            Self::Runtime { .. } => DiagnosticCode::RuntimeError,
+            Self::ToolQualityGate { .. } => DiagnosticCode::ToolQualityGateFailed,
+            Self::LitDirective { .. } => DiagnosticCode::LitDirectiveError,
+            Self::LitCheckFailure { .. } => DiagnosticCode::LitCheckFailed,
+        }
+    }
+
+    /// Extracts ordered primary and secondary [`SpanLabel`] annotations for snippet rendering.
+    ///
+    /// # Returns
+    /// Vector of [`SpanLabel`] entries associated with this error (empty if non-spanned).
+    #[must_use]
+    pub fn labels(&self) -> Vec<SpanLabel> {
+        match self {
+            Self::LexerUnexpectedCharacter { span, .. }
+            | Self::LexerMalformedLiteral { span, .. }
+            | Self::ParserUnexpectedToken { span, .. }
+            | Self::ParserInvalidAssignmentTarget { span, .. }
+            | Self::UnparserRoundTripMismatch { span, .. }
+            | Self::Sema { span, .. } => vec![SpanLabel::primary(*span, "here")],
+            Self::LexerUnterminatedLiteral { kind, span } => {
+                vec![SpanLabel::primary(
+                    *span,
+                    format!("unclosed {kind} starts here"),
+                )]
+            }
+            Self::ParserMismatchedDelimiter {
+                opening,
+                open_span,
+                expected,
+                close_span,
+            } => vec![
+                SpanLabel::secondary(*open_span, format!("opening '{opening}' here")),
+                SpanLabel::primary(*close_span, format!("expected '{expected}' here")),
+            ],
+            Self::Ir {
+                span: Some(span), ..
+            }
+            | Self::Runtime {
+                span: Some(span), ..
+            } => vec![SpanLabel::primary(*span, "originated here")],
+            Self::InvalidSpanBounds { .. }
+            | Self::SpanFileMismatch { .. }
+            | Self::SourceOffsetOutOfBounds { .. }
+            | Self::SourceNotCharBoundary { .. }
+            | Self::SourceFileTooLarge { .. }
+            | Self::SourceMapCapacityExceeded { .. }
+            | Self::UnknownFileId { .. }
+            | Self::UnknownSymbolId { .. }
+            | Self::SymbolTableCapacityExceeded { .. }
+            | Self::Io(_)
+            | Self::Ir { span: None, .. }
+            | Self::Codegen { .. }
+            | Self::Runtime { span: None, .. }
+            | Self::ToolQualityGate { .. }
+            | Self::LitDirective { .. }
+            | Self::LitCheckFailure { .. } => Vec::new(),
+        }
+    }
+
+    /// Returns an optional actionable remediation hint for the user.
+    ///
+    /// # Returns
+    /// `Some(&'static str)` when a concrete fix suggestion applies, otherwise `None`.
+    #[must_use]
+    pub const fn hint(&self) -> Option<&'static str> {
+        match self {
+            Self::LexerUnterminatedLiteral { .. } => {
+                Some("add the matching closing quote or raw-string delimiter before end-of-file")
+            }
+            Self::ParserMismatchedDelimiter { .. } => {
+                Some("ensure every '(', '[', '[[', and '{' is closed in LIFO order")
+            }
+            Self::ParserInvalidAssignmentTarget { .. } => Some(
+                "assign to a symbol, string name, or valid replacement call such as `x[i] <- v`",
+            ),
+            Self::InvalidSpanBounds { .. }
+            | Self::SpanFileMismatch { .. }
+            | Self::SourceOffsetOutOfBounds { .. }
+            | Self::SourceNotCharBoundary { .. }
+            | Self::SourceFileTooLarge { .. }
+            | Self::SourceMapCapacityExceeded { .. }
+            | Self::UnknownFileId { .. }
+            | Self::UnknownSymbolId { .. }
+            | Self::SymbolTableCapacityExceeded { .. }
+            | Self::Io(_)
+            | Self::LexerUnexpectedCharacter { .. }
+            | Self::LexerMalformedLiteral { .. }
+            | Self::ParserUnexpectedToken { .. }
+            | Self::UnparserRoundTripMismatch { .. }
+            | Self::Sema { .. }
+            | Self::Ir { .. }
+            | Self::Codegen { .. }
+            | Self::Runtime { .. }
+            | Self::ToolQualityGate { .. }
+            | Self::LitDirective { .. }
+            | Self::LitCheckFailure { .. } => None,
+        }
+    }
+
+    /// Renders this error into a complete multi-span diagnostic string using `sources`.
+    ///
+    /// # Arguments
+    /// * `sources` - Source map provider for resolving spans into file snippets.
+    ///
+    /// # Returns
+    /// Formatted diagnostic report string.
+    #[must_use]
+    pub fn render(&self, sources: &dyn SourceProvider) -> String {
+        render_diagnostic(self, sources)
+    }
+}
+
+/// Evaluates `condition` without panicking, returning [`RookError::ToolQualityGate`] when `false`.
+///
+/// Used across `rook` tools, invariants, and panic-free `RookResult<()>` test suites.
+///
+/// # Arguments
+/// * `condition` - Boolean predicate expected to hold.
+/// * `message` - Diagnostic description emitted if `condition` is `false`.
+///
+/// # Returns
+/// `Ok(())` when `condition` is `true`.
+///
+/// # Errors
+/// Returns [`RookError::ToolQualityGate`] when `condition` is `false`.
+pub fn ensure(condition: bool, message: &str) -> RookResult<()> {
+    if condition {
+        Ok(())
+    } else {
+        Err(RookError::ToolQualityGate {
+            tool: "ensure",
+            message: message.to_owned(),
+        })
+    }
+}

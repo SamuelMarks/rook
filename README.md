@@ -1,0 +1,223 @@
+# Rook
+
+[![License](https://img.shields.io/badge/license-Apache--2.0%20WITH%20LLVM--exception-blue.svg)](LICENSE)
+[![Rust Edition](https://img.shields.io/badge/rust-2024%20edition-orange.svg)](Cargo.toml)
+[![Coverage Target](https://img.shields.io/badge/coverage-100%25%20fn%2Fline%2Fregion%2Fbranch-brightgreen.svg)](crates/tools/rook-cov-check/src/lib.rs)
+[![Doc Coverage](https://img.shields.io/badge/docs-100%25%20SPDX%20%26%20AST%20verified-brightgreen.svg)](crates/tools/rook-doc-check/src/lib.rs)
+
+**`rook`** is a clean-room **R 4.x frontend, static semantic analyzer, high-level optimizer, and planned MLIR/LLVM compiler and runtime** written in Rust (Edition 2024). Its multi-stage IR architecture takes direct inspiration from **LLVM Flang (`f18`)**, adapting Flang's lossless prescanner/unparser, semantic analysis, `HLFIR`, `FIR`, and runtime layering to R's 1-based column-major vectors, Copy-On-Modify (COW) value semantics, lazy promises, and Non-Standard Evaluation (NSE).
+
+Every line of code, test fixture, and specification in `rook` is built under a strict **clean-room legal firewall** and licensed under **`Apache-2.0 WITH LLVM-exception`**.
+
+---
+
+## Table of Contents
+
+- [Project Status & Roadmap](#project-status--roadmap)
+- [Design Pillars & Engineering Mandates](#design-pillars--engineering-mandates)
+- [Compiler Pipeline at a Glance](#compiler-pipeline-at-a-glance)
+- [Workspace Crate Map](#workspace-crate-map)
+- [Implemented Highlights](#implemented-highlights)
+- [Quick Start](#quick-start)
+- [Conformance & Verification Suites](#conformance--verification-suites)
+- [CI/CD & Tagged Releases](#cicd--tagged-releases)
+- [Documentation Index](#documentation-index)
+- [License & Clean-Room Provenance](#license--clean-room-provenance)
+
+---
+
+## Project Status & Roadmap
+
+`rook` is organized into 11 tracked phases. **Phases 1 through 6 are implemented** with 16 workspace crates, 156 conformance and `FileCheck` lit suites, and automated 100% documentation and 100% branch-coverage quality gates. Phases 7 through 11 cover mid-level bufferization (`rook-rir`), the runtime (`rook-rt`), MLIR/LLVM code generation (`rook-codegen`), and the end-user driver CLI (`rook-driver`).
+
+| Phase | Scope | Primary Crates | Status |
+|---|---|---|---|
+| **Phase 1** | Workspace foundation, `RookError`, spans, deterministic interning, & quality gates | `rook-error`, `rook-source`, `rook-core`, `rook-doc-check`, `rook-cov-check`, `rook-quality` | **Implemented** |
+| **Phase 2** | Clean-room test infrastructure (`lit`/`FileCheck`, SPDX harvester, black-box oracle, spec cards) | `rook-lit`, `rook-cran-harvest`, `rook-oracle`, `rook-spec-gen` | **Implemented** |
+| **Phase 3** | 12-domain clean-room conformance corpus (Domains 01, 02, & 12 HLRIR suites active) | `tests/conformance/`, `tests/lit/hlrir/`, `specs/` | **In Progress** (Domains 01, 02, 12 HLRIR complete; Domains 03–11 pending runtime) |
+| **Phase 4** | Lossless prescanner/lexer, flat arena AST, 18-tier Pratt parser, & Flang-style unparser | `rook-lexer`, `rook-ast`, `rook-parser`, `rook-unparser` | **Implemented** |
+| **Phase 5** | Lexical scope graph, NSE purity, promise strictness, 5-axis lattice, & replacement canonicalizer | `rook-sema` | **Implemented** |
+| **Phase 6** | High-Level R IR (`HLRIR`), typestate verifier, `.hlrir` printer/parser, lowering, & 4 opt passes | `rook-hlrir` | **Implemented** |
+| **Phase 7** | Mid/Low-Level R IR (`RIR` — Flang `FIR` equivalent), bufferization, & fast/slow loop versioning | `rook-rir` *(planned)* | **Planned** |
+| **Phase 8** | Clean-room C-ABI runtime (`Sexp`, saturating COW, `NA_real_`, promises, S3/S4, BLAS/LAPACK) | `rook-rt` *(planned)* | **Planned** |
+| **Phase 9** | Safe MLIR (`melior`) lowering (`linalg`/`scf`/`vector`), LLVM AOT emission, & ORC JIT | `rook-codegen` *(planned)* | **Planned** |
+| **Phase 10** | User-facing compiler CLI (`rook build/run/check/fmt/repl`) & developer frontend (`rook-fc1`) | `rook-driver` *(planned)* | **Planned** |
+| **Phase 11** | Full 12-domain conformance sign-off, numerical benchmarks, & final legal audit | Workspace-wide | **Planned** |
+
+---
+
+## Design Pillars & Engineering Mandates
+
+Every crate, tool, and integration test in `rook` is mechanically gated by non-negotiable engineering standards enforced by [`Cargo.toml`](Cargo.toml), [`clippy.toml`](clippy.toml), [`deny.toml`](deny.toml), and [`rook-quality`](crates/tools/rook-quality/src/lib.rs):
+
+1. **Flang-Style Multi-Stage IR Architecture**: Separating lossless CST/AST unparsing (`rook-unparser`), semantic analysis (`rook-sema`), whole-vector value-typed `HLRIR` (`rook-hlrir`), and planned explicit-memory `RIR` + MLIR/LLVM lets high-level R optimizations (elemental fusion, promise unboxing, COW elision) happen cleanly before bufferization.
+2. **Strict Clean-Room Licensing Firewall**: Licensed exclusively under `Apache-2.0 WITH LLVM-exception`. Zero code, comments, or tests may be copied or adapted from GPL/LGPL/AGPL/GFDL codebases. `cargo-deny` enforces a permissive dependency allowlist, `rook-doc-check` enforces line-1 SPDX headers across all `.rs`, `.toml`, `.R`, `.hlrir`, `.rir`, and `.spec` files, and `rook-cran-harvest` rejects any GPL or dual-licensed upstream expressions while recording MIT/BSD/Apache provenance in [`third_party/NOTICE`](third_party/NOTICE).
+3. **100.00% Documentation Coverage**: Every `.rs` file requires `//!` crate/file docs; every module, struct, enum, variant, field, trait, constant, static, type alias, function, and method requires `///` docs; every parameterized callable requires an `# Arguments` section naming each parameter in backticks; every non-test fallible function returning `RookResult` / `Result` requires `# Returns` and `# Errors` sections. Verified mechanically by `syn`-based `rook-doc-check` and `RUSTDOCFLAGS="-D warnings"`.
+4. **100.00% Function, Line, Region, & Branch Test Coverage**: Enforced across the entire workspace (including doctests) via nightly `cargo +nightly llvm-cov --workspace --doctests --branch --json` parsed by `rook-cov-check` requiring exact integer equality `covered == count` on all four metrics.
+5. **Zero `unwrap`, Zero Panics, Zero Unchecked Indexing**: Workspace Clippy lints deny `unwrap_used`, `expect_used`, `panic`, `panic_in_result_fn`, `unwrap_in_result`, `unreachable`, `todo`, `unimplemented`, `indexing_slicing`, `as_conversions`, lossy numeric casts, `arithmetic_side_effects`, `wildcard_enum_match_arm`, and `clippy::{all, pedantic, nursery, cargo}` — even inside test targets.
+6. **Single Unified Error Enum (`RookError`)**: `anyhow`, `thiserror`, `eyre`, `color-eyre`, `snafu`, and `failure` are banned via [`deny.toml`](deny.toml). Every crate uses `RookError` (powered by `derive_more`) and `RookResult<T>` from `rook-error`, complete with diagnostic codes `E0001`–`E0702` and a pure-Rust multi-span snippet renderer.
+7. **Strong Typing & Compile-Time Typestates**: All entity IDs are distinct 1-based `NonZeroU32` newtypes (`FileId`, `SymbolId`, `ExprId`, `ScopeId`, `SsaValId`, `BlockId`, etc.), R scalar domains model exact R semantics (`NA_real_` payload `1954`, `RInteger` `i32::MIN`, Kleene 3-valued `RLogical`), and `StageTagged<T, Stage>` enforces `Unresolved<AstModule> -> Resolved<SemaModule> -> Unverified<HlModule> -> Verified<HlModule>` at compile time.
+
+---
+
+## Compiler Pipeline at a Glance
+
+```mermaid
+flowchart LR
+    Src["R 4.x Source (UTF-8)"] --> SM["rook-source (SourceMap, LineIndex, SymbolInterner)"]
+    SM --> Lex["rook-lexer (Context-Sensitive Lossless Tokens)"]
+    Lex --> Parse["rook-parser (18-Tier Pratt Parser)"]
+    Parse --> Ast["rook-ast (Flat AstArena)"]
+
+    Ast --> Unparse["rook-unparser (Canonical & Lossless Round-Trip)"]
+    Ast --> Sema["rook-sema (Scopes, Purity, Promises, 5-Axis Lattice)"]
+    Sema --> Hlrir["rook-hlrir (Whole-Vector SSA + 4 Verified Passes)"]
+
+    subgraph Planned["Planned Backend & Runtime (Phases 7-10)"]
+        direction LR
+        Rir["rook-rir (Explicit Buffers & Fast/Slow Loops)"]
+        Cg["rook-codegen (MLIR linalg/scf/vector -> LLVM AOT & ORC JIT)"]
+        Rt["rook-rt (C-ABI Sexp, COW, NA_real_, S3/S4, BLAS)"]
+        Rir --> Cg
+        Cg --> Rt
+    end
+
+    Hlrir -.->|"Phase 7 Bufferization"| Rir
+```
+
+For deep crate dependency DAGs, typestate/COW state machines, HLRIR arena diagrams, and planned fast/slow loop-versioning designs, see [`ARCHITECTURE.md`](ARCHITECTURE.md).
+
+---
+
+## Workspace Crate Map
+
+The workspace currently comprises **16 crates**: **9 compiler library crates** and **7 verification/conformance tooling crates** (including the `rook-quality` CLI binary).
+
+### Compiler Library Crates (`crates/`)
+
+| Crate | Path | Responsibility | Key Types & Entrypoints |
+|---|---|---|---|
+| **`rook-error`** | [`crates/rook-error`](crates/rook-error) | Unified `RookError` enum (`derive_more`), `E0001`–`E0702` codes, span coordinates, & multi-span snippet renderer | `RookError`, `RookResult<T>`, `DiagnosticCode`, `Span`, `SpanLabel`, `SourceProvider`, `render_diagnostic` |
+| **`rook-source`** | [`crates/rook-source`](crates/rook-source) | Virtual/disk `SourceMap`, `O(log N)` UTF-8 `LineIndex`, & deterministic FNV-1a `SymbolInterner` | `SourceMap`, `SourceFile`, `LineIndex`, `SymbolInterner`, `SymbolId` |
+| **`rook-core`** | [`crates/rook-core`](crates/rook-core) | 14 `NonZeroU32` entity IDs, `Rank`/`DimExtent`, clean-room R scalars, pipeline typestates, & COW state machine | `RLogical`, `RInteger`, `RDouble`, `RComplex`, `RRaw`, `InternedStr`, `StageTagged`, `RefState` |
+| **`rook-lexer`** | [`crates/rook-lexer`](crates/rook-lexer) | Lossless trivia-preserving R 4.x prescanner with delimiter-stack newline & nested `]]]` handling | `lex_source`, `Token`, `TokenKind`, `reconstruct_lossless`, `format_token_stream` |
+| **`rook-ast`** | [`crates/rook-ast`](crates/rook-ast) | Flat `Vec`-backed `AstArena` (zero `Box<Expr>` recursion), 18-tier op tables, & structural equivalence | `AstModule`, `AstArena`, `ExprKind`, `format_ast_sexp`, `modules_structurally_eq` |
+| **`rook-parser`** | [`crates/rook-parser`](crates/rook-parser) | 18-tier Pratt & recursive-descent R 4.x parser, dangling-`else`, `|>`/`_` validation, & error recovery | `parse_source`, `parse_source_recovering`, `ParseOutcome` |
+| **`rook-unparser`** | [`crates/rook-unparser`](crates/rook-unparser) | Flang-inspired minimal-parenthesis canonical emitter & byte-exact lossless round-trip verifier | `unparse_canonical`, `unparse_lossless`, `verify_ast_roundtrip`, `verify_lossless_roundtrip` |
+| **`rook-sema`** | [`crates/rook-sema`](crates/rook-sema) | Lexical `ScopeGraph` (`Variable` vs `Callable`), `ScopePurity`, 12 primitive guards, promise strictness, 5-axis lattice, & replacement canonicalization | `analyze_module`, `resolve_ast_with_imports`, `SemaModule`, `RTypeLattice`, `CanonicalReplacement` |
+| **`rook-hlrir`** | [`crates/rook-hlrir`](crates/rook-hlrir) | High-Level R IR (29 SSA ops), typestate `HlVerifier`, `.hlrir` assembly printer/parser, lowering, & 4 passes | `lower_sema_module`, `optimize_hlrir`, `verify_hlrir`, `print_hlrir`, `parse_hlrir` |
+
+### Tooling & Verification Crates (`crates/tools/`)
+
+| Crate | Path | Targets | Responsibility |
+|---|---|---|---|
+| **`rook-quality`** | [`crates/tools/rook-quality`](crates/tools/rook-quality) | **Bin** (`rook-quality`) + Lib | Single-command 6-gate local/CI quality runner (`check-all`) |
+| **`rook-doc-check`** | [`crates/tools/rook-doc-check`](crates/tools/rook-doc-check) | Lib | `syn`-based SPDX line-1 & 100% file/item/argument/Result doc verifier |
+| **`rook-cov-check`** | [`crates/tools/rook-cov-check`](crates/tools/rook-cov-check) | Lib | `llvm-cov --branch --json` parser enforcing exact 100.00% fn/line/region/branch coverage |
+| **`rook-lit`** | [`crates/tools/rook-lit`](crates/tools/rook-lit) | Lib | Pure-Rust LLVM `lit` & `FileCheck` harness with `rayon` parallel sandboxing |
+| **`rook-cran-harvest`** | [`crates/tools/rook-cran-harvest`](crates/tools/rook-cran-harvest) | Lib | SPDX-verified permissive (`MIT`/`Apache-2.0`/`BSD`/`CC0`) test harvester & `NOTICE` recorder |
+| **`rook-oracle`** | [`crates/tools/rook-oracle`](crates/tools/rook-oracle) | Lib | Clean-room `SplitMix64` R expression synthesizer & offline black-box `Rscript` golden test freezer |
+| **`rook-spec-gen`** | [`crates/tools/rook-spec-gen`](crates/tools/rook-spec-gen) | Lib | Room-1 behavioral `.spec` card validator & deterministic `rook-lit` test generator |
+
+---
+
+## Implemented Highlights
+
+- **Exact R 4.x Lexical & Syntactic Fidelity**: Supports R 4.0+ balanced raw strings (`r"---(...)---"`), hexadecimal floats (`0x1.fp-3`), octal/hex/Unicode escapes, backtick identifiers, `%infix%` operators, nested `]]]` splitting (`a[[b[1]]]`), 18 precedence tiers (with non-associative relational checks), `brace_depth`-aware dangling-`else` resolution, R 4.1+ `\(x) ...` lambdas, native pipes `|>` with `_` placeholder rules, and multi-error statement-boundary recovery.
+- **Mechanically Verified Round-Trip Unparsing**: Both byte-exact lossless unparsing and minimal-parenthesis canonical unparsing (`parse(unparse(ast)) == ast`) are verified across 103 valid `.R` conformance files (`tree-sitter-r`, `posit-dev/air`, and Domain 02) plus a deterministic **10,000-AST property fuzzer**.
+- **R-Faithful Static Semantics (`rook-sema`)**: Implements R's dual `Variable` vs. `Callable` symbol lookup (`c <- 42L; c(1L, 2L)` skips non-callable `c` and resolves `base::c`), classifies scopes into `ClosedWellBehaved`, `ReadsFrameOnly`, or `DynamicNseEscape`, tracks 12 `GuardedPrimitive`s for base shadowing, computes promise `DemandClass` & `EffectSummary` to prove safe `PromiseBox` bypass, propagates a 5-axis monotone `RTypeLattice`, and canonicalizes nested LHS replacements (`attr(x, "k")$m[[2]] <- v`) without leaking `*tmp*` into `ls()`.
+- **High-Level Vector & Promise Optimizer (`rook-hlrir`)**: Arena-backed SSA IR with compile-time verified `Verified<HlModule>` passes:
+  1. **Constant Folding & Fact Propagation** (`fold_constants_and_propagate_facts`) — folds scalars preserving `NA_real_` (`1954`) and checked `i32` overflow, eliminates constant `scf.if`, refines shapes and `GuaranteedNoNa`.
+  2. **Promise Inlining & Unboxing** (`inline_and_elide_promises`) — converts pure/strict `!hlrir.promise<T>` parameters into direct eager SSA values while preserving `sym="..."` metadata for `substitute()`.
+  3. **Elemental Loop Fusion** (`fuse_elementals`) — merges producer-consumer `hlrir.elemental` regions (`a + b * c`, `sqrt(x * x + y * y)`) into a single kernel with zero intermediate vector allocation.
+  4. **Functional-to-InPlace COW Elision** (`elide_cow_copies`) — preserves `UniqueOwned` provenance across straight-line code and `hlrir.scf.for` `iter_args`, rewriting `hlrir.subassign` (`in_place=true`) and `hlrir.elemental` (`in_place=K`).
+- **Bit-Exact Clean-Room R Scalar Domains (`rook-core`)**: Distinguishes `NA_real_` (`0x7ff8_0000_0000_07a2`, payload `1954`) from quiet `NaN` identically across `x86_64` and `aarch64`, reserves `i32::MIN` as `NA_integer_` with overflow detection and floor `%/%`/`%%`, implements Kleene 3-valued logic on `RLogical`, and keeps `NA_character_` distinct from `"NA"`.
+
+---
+
+## Quick Start
+
+### Prerequisites
+
+- **Rust `stable`** toolchain with `rustfmt`, `clippy`, and `llvm-tools-preview` (automatically selected by [`rust-toolchain.toml`](rust-toolchain.toml)).
+- **For the full `rook-quality` coverage gate**:
+  - Rust `nightly` toolchain with `llvm-tools-preview`: `rustup toolchain install nightly --component llvm-tools-preview`
+  - `cargo-deny`: `cargo install --locked cargo-deny`
+  - `cargo-llvm-cov`: `cargo install --locked cargo-llvm-cov`
+
+### Build, Test, & Verify Quality Gates
+
+```sh
+# 1. Run all unit, integration, conformance, and HLRIR FileCheck tests
+cargo test --workspace --all-targets --all-features --locked
+
+# 2. Run all documentation tests
+cargo test --workspace --doc --all-features --locked
+
+# 3. Run the complete 6-step quality gate (doc-check, fmt, cargo-deny, clippy, rustdoc, 100% branch llvm-cov)
+cargo run --locked -p rook-quality -- check-all
+```
+
+### Minimal Rust Embedding Example
+
+```rust
+use rook_core::{FileId, Unresolved};
+use rook_error::RookResult;
+use rook_hlrir::{lower_sema_module, optimize_hlrir, print_hlrir};
+use rook_parser::parse_source;
+use rook_sema::analyze_module;
+use rook_source::SymbolInterner;
+
+fn compile_r_to_hlrir(src: &str) -> RookResult<String> {
+    let mut interner = SymbolInterner::new();
+    let ast = parse_source(FileId::MIN, src, &mut interner)?;
+    let resolved = analyze_module(Unresolved::new(ast), &mut interner)?;
+    let lowered = lower_sema_module(&resolved, &mut interner)?;
+    let optimized = optimize_hlrir(lowered)?;
+    print_hlrir(optimized.inner(), &interner)
+}
+```
+
+See [`USAGE.md`](USAGE.md) for complete Rust embedding recipes, `.hlrir` assembly reference, `rook-quality` troubleshooting, `rook-lit` / `rook-spec-gen` / `rook-cran-harvest` / `rook-oracle` guides, and planned Phase 10 CLI usage.
+
+---
+
+## Conformance & Verification Suites
+
+| Suite | Location | Contents | Verification Mechanism |
+|---|---|---|---|
+| **Crate Unit & Integration Tests** | `crates/*/tests/*.rs` & `crates/tools/*/tests/*.rs` | 61 compiler tests + 24 tool tests (85 total, all panic-free returning `RookResult<()>`) | `cargo test` + 100.00% fn/line/region/branch `rook-cov-check` |
+| **Domain 01: Lexer Conformance** | [`tests/conformance/01_lexer/`](tests/conformance/01_lexer) | 5 `.R` suites (whitespace/UTF-8, context-sensitive newlines, numeric literals, strings/raw strings, identifiers/keywords/ops) | Lossless byte-exact round-trip + `rook-lit` `FileCheck` |
+| **Domain 02: Parser & Unparser** | [`tests/conformance/02_parser/`](tests/conformance/02_parser) | 148 `.R` suites: 4 hand-authored (`18`-tier precedence, dangling `else`, lambdas/pipes, replacements), 55 `tree-sitter-r` (MIT), 44 `posit-dev/air` (MIT), 45 negative syntax rejections | `FileCheck` S-exp AST + canonical & lossless round-trip + 10,000-AST fuzzer |
+| **Domain 12: HLRIR Optimization `lit`** | [`tests/lit/hlrir/`](tests/lit/hlrir) | 3 `.hlrir` `FileCheck` suites (elemental fusion, promise strictness unboxing, COW `scf.for` `iter_args` elision) | In-process `parse_hlrir -> verify_hlrir -> optimize_hlrir -> print_hlrir -> verify_filecheck` |
+| **Room-1 Spec Cards** | [`specs/`](specs) | Clean-room behavioral specification cards (e.g., [`specs/domain_03/na_real_payload.spec`](specs/domain_03/na_real_payload.spec)) | Validated & compiled via `rook-spec-gen` |
+
+---
+
+## CI/CD & Tagged Releases
+
+GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs automatically on pushes/PRs to `main`/`master` and on version tags matching `v*`:
+
+- **`lint`**: `rustfmt`, `cargo-deny` (`advisories licenses bans sources`), `clippy -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc`, and `rook-doc-check`.
+- **`test`**: Full workspace & doctest suite on `ubuntu-latest` and `macos-latest`, plus portable compiler-crate tests and binary build verification on `windows-latest`.
+- **`coverage`**: End-to-end `cargo run --locked -p rook-quality -- check-all` enforcing exact 100.00% branch coverage plus LCOV report artifact upload.
+- **`build-release` & `release`** *(triggered only on tags starting with `v`, gated on `lint`, `test`, and `coverage`)*: Builds release binaries across 5 targets (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`), stages `.tar.gz`/`.zip` archives with documentation and notices, generates per-archive `.sha256` and consolidated `SHA256SUMS.txt`, and publishes to GitHub Releases.
+
+---
+
+## Documentation Index
+
+| Document | Purpose |
+|---|---|
+| [`ARCHITECTURE.md`](ARCHITECTURE.md) | Deep architectural blueprint, 8 Mermaid diagrams, crate dependency DAG, data structures, 18-tier precedence table, 5-axis lattice, HLRIR ops & passes, and planned Phases 7–10 backend design |
+| [`USAGE.md`](USAGE.md) | Hands-on guide for building, testing, running `rook-quality`, embedding all compiler & tool crates in Rust, writing `.hlrir` / `rook-lit` / `.spec` files, diagnostic codes, and planned CLI |
+| [`third_party/NOTICE`](third_party/NOTICE) | Provenance and MIT license attributions for harvested conformance corpora (`tree-sitter-r`, `posit-dev/air`) |
+| [`LICENSE`](LICENSE) | Full `Apache-2.0 WITH LLVM-exception` license text |
+
+---
+
+## License & Clean-Room Provenance
+
+`rook` is licensed under the **Apache License, Version 2.0 with LLVM Exceptions** (`Apache-2.0 WITH LLVM-exception`). See [`LICENSE`](LICENSE) for full terms and [`third_party/NOTICE`](third_party/NOTICE) for upstream permissive test suite attributions.
+
+> **Clean-Room Policy**: Contributors must never consult, copy, translate, or port code, comments, or tests from GPL/LGPL/AGPL/GFDL R implementations or documentation. All contributions must pass `cargo run --locked -p rook-quality -- check-all` with 100% doc coverage, 100% branch coverage, and zero Clippy or `cargo-deny` violations.

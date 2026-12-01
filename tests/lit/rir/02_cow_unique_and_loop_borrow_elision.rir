@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+# RUN: %rook_fc1 --opt-rir %s | FileCheck %s
+#
+# Domain 12.4b: Verifies COW `rir.ensure_unique` elision on single-use `unique` descriptors and
+# loop-invariant borrow `rir.retain` / `rir.release` elision inside `rir.scf.for` bodies.
+
+# CHECK-LABEL: rir.func #fn1 "cow_loop_borrow"
+# CHECK: rir.scf.for %v2 to %v3 iter_args(%v1) {
+# CHECK-NOT: rir.retain
+# CHECK-NOT: rir.ensure_unique
+# CHECK: rir.subassign single %v5[%v4] <- %v6
+# CHECK-NOT: rir.release
+# CHECK: rir.return %v8
+
+rir.module {
+  rir.func #fn1 "cow_loop_borrow" -> !rir.vec_box<i32, rank(1), unique, no_na=true, obj=false, attrs=false> purity=closed_well_behaved {
+  ^bb1(%v1 : !rir.vec_box<i32, rank(1), unique, no_na=true, obj=false, attrs=false>, %v10 : !rir.vec_box<i32, rank(1), borrowed, no_na=true, obj=false, attrs=false>):
+    %v2 : !rir.index = rir.const_index 1
+    %v3 : !rir.index = rir.const_index 4
+    %v8 : !rir.vec_box<i32, rank(1), unique, no_na=true, obj=false, attrs=false> = rir.scf.for %v2 to %v3 iter_args(%v1) {
+    ^bb2(%v4 : !rir.index, %v5 : !rir.vec_box<i32, rank(1), unique, no_na=true, obj=false, attrs=false>):
+      rir.retain %v10
+      %v6 : !rir.vec_box<i32, rank(1), unique, no_na=true, obj=false, attrs=false> = rir.subset single %v10[%v4]
+      %v7 : !rir.vec_box<i32, rank(1), unique, no_na=true, obj=false, attrs=false> = rir.ensure_unique %v5
+      %v9 : !rir.vec_box<i32, rank(1), unique, no_na=true, obj=false, attrs=false> = rir.subassign single %v7[%v4] <- %v6
+      rir.release %v10
+      rir.yield (%v9)
+    }
+    rir.return %v8
+  }
+}

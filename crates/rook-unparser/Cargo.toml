@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+[package]
+name = "rook-unparser"
+description = "Flang-inspired canonical minimal-parenthesis and lossless R 4.x unparser for rook."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+rook-ast.workspace = true
+rook-core.workspace = true
+rook-error.workspace = true
+rook-lexer.workspace = true
+rook-parser.workspace = true
+rook-source.workspace = true
+
+[dev-dependencies]
+rook-cran-harvest = { path = "../tools/rook-cran-harvest", version = "0.1.0" }
+rook-lit = { path = "../tools/rook-lit", version = "0.1.0" }
+
+[lints]
+workspace = true

@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+# RUN: %rook_fc1 --opt-hlrir %s | FileCheck %s
+#
+# Domain 12.2: Verifies that pure/strict promise arguments are unboxed and inlined into direct
+# eager SSA values with zero `hlrir.promise.create` / `hlrir.promise.force` allocations remaining.
+
+# CHECK-LABEL: hlrir.func #fn1 "caller"
+# CHECK-NOT: hlrir.promise.create
+# CHECK: hlrir.call direct(#fn2)
+# CHECK-LABEL: hlrir.func #fn2 "callee"
+# CHECK: ^bb[[BB:[0-9]+]](%v4 : !hlrir.tensor<int, scalar, no_na, unclassed, unique>):
+# CHECK-NOT: hlrir.promise.force
+# CHECK: hlrir.return %v4
+
+hlrir.module {
+  hlrir.func #fn1 "caller" -> !hlrir.tensor<int, scalar, no_na, unclassed, unique> purity=closed_well_behaved {
+  ^bb1():
+    %v1 : !hlrir.promise<int, scalar, no_na, unclassed, unique> = hlrir.promise.create {
+    ^bb2():
+      %v2 : !hlrir.tensor<int, scalar, no_na, unclassed, unique> = hlrir.const_scalar int 40L
+      hlrir.yield (%v2)
+    }
+    %v3 : !hlrir.tensor<int, scalar, no_na, unclassed, unique> = hlrir.call direct(#fn2) (%v1)
+    hlrir.return %v3
+  }
+  hlrir.func #fn2 "callee" -> !hlrir.tensor<int, scalar, no_na, unclassed, unique> purity=closed_well_behaved {
+  ^bb3(%v4 : !hlrir.promise<int, scalar, no_na, unclassed, unique>):
+    %v5 : !hlrir.tensor<int, scalar, no_na, unclassed, unique> = hlrir.promise.force %v4
+    hlrir.return %v5
+  }
+}

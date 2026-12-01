@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+[package]
+name = "rook-quality"
+description = "Single-command quality gate runner executing fmt, cargo-deny, clippy, rustdoc, rook-doc-check, and 100% branch rook-cov-check."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+readme = "../../../README.md"
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+rook-cov-check.workspace = true
+rook-doc-check.workspace = true
+rook-error.workspace = true
+
+[lints]
+workspace = true

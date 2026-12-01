@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+[package]
+name = "rook-error"
+description = "Unified RookError enum, span coordinates, diagnostic codes, and snippet renderer for rook."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+derive_more.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,409 @@
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//! Integration and branch-coverage tests for `rook-error`.
+
+use core::error::Error as _;
+use core::num::NonZeroU32;
+use rook_error::{
+    BytePos, ColumnNumber, EmptySourceProvider, FileId, LineCol, LineNumber, ResolvedLine,
+    RookError, RookResult, SourceProvider, Span, SpanLabel, ensure, render_span_label,
+};
+use std::path::PathBuf;
+
+/// Mock single-file [`SourceProvider`] for exercising snippet rendering in `rook-error` tests.
+struct MockSource {
+    /// Registered file identifier.
+    file: FileId,
+    /// Registered logical file name.
+    name: &'static str,
+    /// Registered UTF-8 text (single line).
+    text: &'static str,
+}
+
+impl SourceProvider for MockSource {
+    /// Resolves `pos` against the single-line mock buffer.
+    ///
+    /// # Arguments
+    /// * `file` - Queried file identifier.
+    /// * `pos` - Queried byte offset.
+    ///
+    /// # Returns
+    /// `Some(ResolvedLine)` when `file == self.file` and `pos` is in range, else `None`.
+    fn resolve_line(&self, file: FileId, pos: BytePos) -> Option<ResolvedLine<'_>> {
+        if file != self.file {
+            return None;
+        }
+        let prefix = self.text.get(..pos.as_usize())?;
+        let col_u32 = u32::try_from(prefix.chars().count()).ok()?.checked_add(1)?;
+        let line_col = LineCol::new(LineNumber::MIN, ColumnNumber::from_raw(col_u32)?);
+        let end = BytePos::try_from_usize(self.text.len())?;
+        let line_bounds = Span::try_new(file, BytePos::ZERO, end).ok()?;
+        Some(ResolvedLine {
+            file_name: self.name,
+            full_source: self.text,
+            line_col,
+            line_bounds,
+            line_text: self.text,
+        })
+    }
+}
+
+/// Asserts code, source chain, and snippet rendering for a batch of [`RookError`] samples.
+///
+/// # Arguments
+/// * `samples` - Slice of `(error, expected_code, expects_io_source)` tuples.
+/// * `mock` - Mock source provider used for snippet rendering.
+///
+/// # Returns
+/// `Ok(())` if all variants match expectations.
+///
+/// # Errors
+/// Returns [`RookError::ToolQualityGate`] on any mismatch.
+fn verify_error_batch(
+    samples: &[(RookError, &'static str, bool)],
+    mock: &MockSource,
+) -> RookResult<()> {
+    for (err, expected_code, has_source) in samples {
+        ensure(err.code().as_str() == *expected_code, "code str")?;
+        ensure(err.code().to_string() == *expected_code, "code display")?;
+        ensure(err.source().is_some() == *has_source, "error source")?;
+        ensure(err.render(mock).contains(expected_code), "mock render")?;
+        ensure(
+            err.render(&EmptySourceProvider).contains(expected_code),
+            "empty render",
+        )?;
+    }
+    Ok(())
+}
+
+/// Verifies `ensure` true and false branches.
+#[test]
+fn ensure_covers_true_and_false_branches() -> RookResult<()> {
+    ensure(true, "ok")?;
+    ensure(ensure(false, "boom").is_err(), "false must error")
+}
+
+/// Verifies all coordinate newtypes and [`Span`] validation/merging branches.
+#[test]
+fn span_and_coordinate_primitives_cover_all_branches() -> RookResult<()> {
+    ensure(FileId::from_raw(0).is_none(), "zero FileId invalid")?;
+    let f1 = FileId::from_non_zero(NonZeroU32::MIN);
+    let f2 = FileId::from_raw(2).ok_or(RookError::UnknownSymbolId { raw_id: 0 })?;
+    ensure(f1 == FileId::MIN, "f1 == MIN")?;
+    ensure(f1 != f2, "distinct file ids")?;
+    ensure(f1.raw() == 1, "raw == 1")?;
+    ensure(f1.to_string() == "file#1", "FileId display")?;
+
+    ensure(BytePos::default() == BytePos::ZERO, "default BytePos")?;
+    let b4 = BytePos::new(4);
+    ensure(b4.raw() == 4, "b4 raw")?;
+    ensure(b4.as_usize() == 4, "b4 usize")?;
+    ensure(b4.to_string() == "4", "b4 display")?;
+    ensure(
+        BytePos::try_from_usize(10) == Some(BytePos::new(10)),
+        "try_from_usize ok",
+    )?;
+    ensure(BytePos::try_from_usize(usize::MAX).is_none(), "usize::MAX")?;
+    ensure(b4.checked_add(3) == Some(BytePos::new(7)), "checked_add ok")?;
+    ensure(BytePos::new(u32::MAX).checked_add(1).is_none(), "overflow")?;
+
+    ensure(LineNumber::from_raw(0).is_none(), "line 0")?;
+    ensure(ColumnNumber::from_raw(0).is_none(), "col 0")?;
+    let ln = LineNumber::from_raw(3).ok_or(RookError::UnknownSymbolId { raw_id: 0 })?;
+    let col = ColumnNumber::from_raw(5).ok_or(RookError::UnknownSymbolId { raw_id: 0 })?;
+    ensure(ln.raw() == 3, "ln raw")?;
+    ensure(col.raw() == 5, "col raw")?;
+    ensure(LineCol::new(ln, col).to_string() == "3:5", "LineCol fmt")?;
+
+    let pt = Span::point(f1, b4);
+    ensure(pt.is_empty(), "point span empty")?;
+    ensure(pt.len_bytes() == 0, "point len 0")?;
+    ensure(pt.file() == f1, "pt file")?;
+    ensure(pt.start() == b4, "pt start")?;
+    ensure(pt.end() == b4, "pt end")?;
+    ensure(pt.to_string() == "file#1:4..4", "pt fmt")?;
+
+    let s_early = Span::try_new(f1, BytePos::new(1), BytePos::new(3))?;
+    let s_late = Span::try_new(f1, BytePos::new(2), BytePos::new(8))?;
+    ensure(!s_early.is_empty(), "non-empty span")?;
+    ensure(s_early.len_bytes() == 2, "len 2")?;
+    ensure(s_early.merge(s_late)? == s_late.merge(s_early)?, "merge")?;
+    ensure(
+        Span::try_new(f1, BytePos::new(9), BytePos::new(2)).is_err(),
+        "reversed span bounds",
+    )?;
+    ensure(
+        s_early.merge(Span::point(f2, BytePos::ZERO)).is_err(),
+        "cross-file span merge",
+    )
+}
+
+/// Verifies [`EmptySourceProvider`] returns `None`.
+#[test]
+fn empty_source_provider_returns_none() -> RookResult<()> {
+    let empty = EmptySourceProvider;
+    ensure(
+        empty.resolve_line(FileId::MIN, BytePos::ZERO).is_none(),
+        "empty resolve_line",
+    )
+}
+
+/// Verifies source and I/O variants of [`RookError`].
+#[test]
+fn source_and_io_error_variants_cover_all_arms() -> RookResult<()> {
+    let f1 = FileId::MIN;
+    let f2 = FileId::from_raw(2).ok_or(RookError::UnknownSymbolId { raw_id: 0 })?;
+    let mock = MockSource {
+        file: f1,
+        name: "demo.R",
+        text: "x <- (1 + 2]",
+    };
+    let bare_io: RookError = std::io::Error::other("disk offline").into();
+    let path_io = RookError::io_with_path("missing.R", std::io::Error::other("not found"));
+    ensure(path_io.to_string().contains("('missing.R')"), "io path")?;
+
+    let batch = vec![
+        (
+            RookError::InvalidSpanBounds {
+                file: f1,
+                start: BytePos::new(5),
+                end: BytePos::new(2),
+            },
+            "E0001",
+            false,
+        ),
+        (
+            RookError::SpanFileMismatch {
+                left: f1,
+                right: f2,
+            },
+            "E0002",
+            false,
+        ),
+        (
+            RookError::SourceOffsetOutOfBounds {
+                file: f1,
+                offset: BytePos::new(50),
+                len: 12,
+            },
+            "E0003",
+            false,
+        ),
+        (
+            RookError::SourceNotCharBoundary {
+                file: f1,
+                offset: BytePos::new(1),
+            },
+            "E0004",
+            false,
+        ),
+        (
+            RookError::SourceFileTooLarge {
+                name: "huge.R".into(),
+                size: 100,
+                max_bytes: 50,
+            },
+            "E0005",
+            false,
+        ),
+        (
+            RookError::SourceMapCapacityExceeded {
+                name: "extra.R".into(),
+                max_files: 4,
+            },
+            "E0006",
+            false,
+        ),
+        (RookError::UnknownFileId { file: f2 }, "E0007", false),
+        (RookError::UnknownSymbolId { raw_id: 99 }, "E0008", false),
+        (
+            RookError::SymbolTableCapacityExceeded { max_symbols: 8 },
+            "E0009",
+            false,
+        ),
+        (bare_io, "E0010", true),
+        (path_io, "E0010", true),
+    ];
+    verify_error_batch(&batch, &mock)
+}
+
+/// Verifies lexer, parser, unparser, and semantic variants of [`RookError`].
+#[test]
+fn frontend_error_variants_cover_all_arms() -> RookResult<()> {
+    let f1 = FileId::MIN;
+    let span = Span::try_new(f1, BytePos::new(5), BytePos::new(8))?;
+    let zero_span = Span::point(f1, BytePos::new(12));
+    let overflow_span = Span::try_new(f1, BytePos::new(9), BytePos::new(99))?;
+    let mock = MockSource {
+        file: f1,
+        name: "demo.R",
+        text: "x <- (1 + 2]",
+    };
+
+    let batch = vec![
+        (
+            RookError::LexerUnexpectedCharacter { ch: '@', span },
+            "E0100",
+            false,
+        ),
+        (
+            RookError::LexerUnterminatedLiteral {
+                kind: "raw string",
+                span: zero_span,
+            },
+            "E0101",
+            false,
+        ),
+        (
+            RookError::LexerMalformedLiteral {
+                reason: "bad hex".into(),
+                span: overflow_span,
+            },
+            "E0102",
+            false,
+        ),
+        (
+            RookError::ParserUnexpectedToken {
+                found: "']'".into(),
+                expected: "')'".into(),
+                span,
+            },
+            "E0200",
+            false,
+        ),
+        (
+            RookError::ParserMismatchedDelimiter {
+                opening: '(',
+                open_span: Span::try_new(f1, BytePos::new(5), BytePos::new(6))?,
+                expected: ')',
+                close_span: Span::try_new(f1, BytePos::new(11), BytePos::new(12))?,
+            },
+            "E0201",
+            false,
+        ),
+        (
+            RookError::ParserInvalidAssignmentTarget {
+                reason: "literal",
+                span,
+            },
+            "E0202",
+            false,
+        ),
+        (
+            RookError::UnparserRoundTripMismatch {
+                detail: "diff".into(),
+                span,
+            },
+            "E0250",
+            false,
+        ),
+        (
+            RookError::Sema {
+                message: "bad pipe".into(),
+                span,
+            },
+            "E0300",
+            false,
+        ),
+    ];
+    verify_error_batch(&batch, &mock)
+}
+
+/// Verifies IR, codegen, runtime, and tooling variants of [`RookError`].
+#[test]
+fn backend_runtime_and_tool_error_variants_cover_all_arms() -> RookResult<()> {
+    let f1 = FileId::MIN;
+    let f2 = FileId::from_raw(2).ok_or(RookError::UnknownSymbolId { raw_id: 0 })?;
+    let span = Span::try_new(f1, BytePos::new(5), BytePos::new(8))?;
+    let mock = MockSource {
+        file: f1,
+        name: "demo.R",
+        text: "x <- (1 + 2]",
+    };
+
+    let batch = vec![
+        (
+            RookError::Ir {
+                stage: "HLRIR",
+                message: "dom".into(),
+                span: Some(span),
+            },
+            "E0400",
+            false,
+        ),
+        (
+            RookError::Ir {
+                stage: "RIR",
+                message: "term".into(),
+                span: None,
+            },
+            "E0400",
+            false,
+        ),
+        (
+            RookError::Codegen {
+                message: "mlir".into(),
+            },
+            "E0500",
+            false,
+        ),
+        (
+            RookError::Runtime {
+                message: "unbound".into(),
+                span: Some(span),
+            },
+            "E0600",
+            false,
+        ),
+        (
+            RookError::Runtime {
+                message: "stack".into(),
+                span: None,
+            },
+            "E0600",
+            false,
+        ),
+        (
+            RookError::ToolQualityGate {
+                tool: "doc",
+                message: "missing".into(),
+            },
+            "E0700",
+            false,
+        ),
+        (
+            RookError::LitDirective {
+                path: PathBuf::from("t.R"),
+                line: 2,
+                message: "bad".into(),
+            },
+            "E0701",
+            false,
+        ),
+        (
+            RookError::LitCheckFailure {
+                path: PathBuf::from("t.R"),
+                message: "fail".into(),
+            },
+            "E0702",
+            false,
+        ),
+    ];
+    verify_error_batch(&batch, &mock)?;
+
+    let unmapped = RookError::Sema {
+        message: "other file".into(),
+        span: Span::point(f2, BytePos::ZERO),
+    }
+    .render(&mock);
+    ensure(unmapped.contains("file#2:0..0"), "unmapped file fallback")?;
+
+    let oob = RookError::Sema {
+        message: "oob".into(),
+        span: Span::point(f1, BytePos::new(999)),
+    }
+    .render(&mock);
+    ensure(oob.contains("file#1:999..999"), "oob pos fallback")?;
+
+    let empty_lbl = render_span_label(&SpanLabel::primary(span, ""), &mock);
+    ensure(empty_lbl.contains("^^^"), "empty message primary carets")
+}

@@ -1,0 +1,204 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+#
+# Root .gitignore for the `rook` clean-room R compiler workspace
+# (Rust / Cargo, MLIR / LLVM, R oracle & conformance tooling, coverage, IDEs, OS)
+
+# ==============================================================================
+# 1. Rust & Cargo Build Artifacts
+# ==============================================================================
+/target/
+**/target/
+**/*.rs.bk
+*.pdb
+*.d
+.cargo/config.local.toml
+rusty-tags.vi
+# Note: Cargo.lock is intentionally tracked because the workspace builds
+# executable binaries (`rook-quality`, and planned `rook` / `rook-fc1` drivers)
+# and requires reproducible CI/release builds.
+
+# ==============================================================================
+# 2. Coverage, Profiling, Fuzzing, & Benchmarks
+# ==============================================================================
+*.profraw
+*.profdata
+default_*.profraw
+lcov.info
+coverage.json
+coverage.xml
+cobertura.xml
+tarpaulin-report.*
+*.gcda
+*.gcno
+*.gcov
+callgrind.out.*
+massif.out.*
+perf.data
+perf.data.old
+flamegraph.svg
+dhat-heap.json
+criterion/
+fuzz/artifacts/
+fuzz/corpus/
+fuzz/hfuzz_workspace/
+
+# ==============================================================================
+# 3. LLVM, MLIR, C/C++, & Native Compilation Artifacts
+# ==============================================================================
+*.o
+*.obj
+*.lo
+*.a
+*.la
+*.lib
+*.so
+*.so.*
+*.dylib
+*.dll
+*.exe
+*.out
+*.bc
+*.ll
+*.s
+*.asm
+*.dSYM/
+*.mlir.tmp
+*.hlrir.tmp
+*.rir.tmp
+/build/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+compile_commands.json
+
+# ==============================================================================
+# 4. R, `rook-oracle`, `rook-lit`, & Temporary Test Sandboxes
+# ==============================================================================
+.Rhistory
+.RData
+.RDataTmp
+.Rapp.history
+.Rproj.user/
+*.Rproj
+Rplots.pdf
+Rplots*.pdf
+.Renviron.local
+.Rprofile.local
+lit_sandbox*/
+lit_case_*/
+oracle_tmp*/
+*.tmp
+*.temp
+*.bak
+*.orig
+*.rej
+
+# ==============================================================================
+# 5. Packaging, Release Staging, & Local Documentation Exports
+# ==============================================================================
+/dist/
+/release/
+/doc/
+*.tar.gz
+*.tgz
+*.tar.xz
+*.tar.zst
+*.zip
+*.sha256
+SHA256SUMS
+SHA256SUMS.txt
+
+# ==============================================================================
+# 6. Local Environment, Secrets, & Runtime Logs
+# ==============================================================================
+.env
+.env.*
+!.env.example
+*.log
+*.pid
+*.seed
+*.sock
+*.pem
+*.key
+*.crt
+
+# ==============================================================================
+# 7. Editors, IDEs, & Language Server Caches
+# ==============================================================================
+# Visual Studio Code
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json.example
+*.code-workspace
+
+# JetBrains (RustRover / CLion / IntelliJ)
+.idea/
+*.iml
+*.ipr
+*.iws
+cmake-build-*/
+
+# Fleet, Zed, Helix, Eclipse, Sublime
+.fleet/
+.zed/
+.helix/
+.project
+.classpath
+.settings/
+*.sublime-project
+*.sublime-workspace
+
+# Vim / Neovim / Emacs
+*.swp
+*.swo
+*.swn
+*~
+\#*#
+.\#*
+.nvimlog
+Session.vim
+.netrwhist
+
+# Tag & LSP index files
+tags
+TAGS
+.tags
+GTAGS
+GRTAGS
+GPATH
+.cache/
+.clangd/
+.ccls-cache/
+
+# ==============================================================================
+# 8. Operating System Metadata
+# ==============================================================================
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+Icon?
+._*
+.DocumentRevisions-V100
+.fseventsd
+.Spotlight-V100
+.TemporaryItems
+.Trashes
+.VolumeIcon.icns
+.com.apple.timemachine.donotpresent
+.AppleDB
+.AppleDesktop
+
+# Linux / Freedesktop
+.directory
+.Trash-*
+.nfs*
+
+# Windows
+Thumbs.db
+Thumbs.db:encryptable
+ehthumbs.db
+ehthumbs_vista.db
+Desktop.ini
+$RECYCLE.BIN/
+*.lnk

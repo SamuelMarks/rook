@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+[package]
+name = "rook-source"
+description = "Strongly-typed source files, byte spans, O(log N) line maps, and deterministic symbol interning for rook."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+rook-error.workspace = true
+
+[lints]
+workspace = true

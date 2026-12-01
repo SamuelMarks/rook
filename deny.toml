@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+unused-allowed-license = "allow"
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "Zlib",
+    "CC0-1.0",
+]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+deny = [
+    { name = "anyhow", reason = "Forbidden by rook mandate: use the single RookError enum with derive_more." },
+    { name = "thiserror", reason = "Forbidden by rook mandate: use the single RookError enum with derive_more." },
+    { name = "eyre", reason = "Forbidden by rook mandate: use the single RookError enum with derive_more." },
+    { name = "color-eyre", reason = "Forbidden by rook mandate: use the single RookError enum with derive_more." },
+    { name = "snafu", reason = "Forbidden by rook mandate: use the single RookError enum with derive_more." },
+    { name = "failure", reason = "Forbidden by rook mandate: use the single RookError enum with derive_more." },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

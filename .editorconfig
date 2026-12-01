@@ -1,0 +1,105 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+#
+# Root EditorConfig for the `rook` clean-room R compiler workspace
+# https://editorconfig.org
+
+root = true
+
+# ==============================================================================
+# Global Defaults
+# ==============================================================================
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+indent_style = space
+indent_size = 4
+max_line_length = 100
+
+# ==============================================================================
+# Rust Sources (Aligned with rustfmt defaults & rook workspace lints)
+# ==============================================================================
+[*.rs]
+indent_style = space
+indent_size = 4
+max_line_length = 100
+
+# ==============================================================================
+# R Sources, HLRIR / RIR / MLIR Assembly, & Behavioral Specification Cards
+# ==============================================================================
+[*.{R,r,hlrir,rir,mlir}]
+indent_style = space
+indent_size = 2
+max_line_length = 100
+
+[*.spec]
+indent_style = space
+indent_size = 2
+max_line_length = 120
+
+# Preserve exact whitespace and trailing-newline semantics in conformance
+# fixtures so editors never perturb lossless lexer/unparser test inputs.
+[tests/conformance/**/*.R]
+trim_trailing_whitespace = false
+insert_final_newline = unset
+max_line_length = off
+
+# ==============================================================================
+# Configuration, Manifests, CI Workflows, & Structured Data
+# ==============================================================================
+[*.toml]
+indent_style = space
+indent_size = 4
+max_line_length = 100
+
+[*.{yml,yaml,json,jsonc}]
+indent_style = space
+indent_size = 2
+max_line_length = 120
+
+# ==============================================================================
+# Documentation (Markdown)
+# ==============================================================================
+[*.md]
+indent_style = space
+indent_size = 2
+# Preserve intentional two-space Markdown hard line breaks
+trim_trailing_whitespace = false
+max_line_length = off
+
+# ==============================================================================
+# Shell, Python, & Build Systems
+# ==============================================================================
+[*.{sh,bash,zsh}]
+indent_style = space
+indent_size = 2
+max_line_length = 100
+
+[*.py]
+indent_style = space
+indent_size = 4
+max_line_length = 100
+
+[{Makefile,*.mk}]
+indent_style = tab
+indent_size = 4
+max_line_length = off
+
+[*.{bat,cmd,ps1}]
+end_of_line = crlf
+indent_style = space
+indent_size = 2
+
+# ==============================================================================
+# C / C++ / CMake (Future MLIR / LLVM / Runtime FFI Boundaries)
+# ==============================================================================
+[*.{c,h,cc,cpp,cxx,hh,hpp,hxx}]
+indent_style = space
+indent_size = 2
+max_line_length = 100
+
+[{CMakeLists.txt,*.cmake}]
+indent_style = space
+indent_size = 2
+max_line_length = 100

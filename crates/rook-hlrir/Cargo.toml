@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+[package]
+name = "rook-hlrir"
+description = "High-Level R IR (HLRIR — Flang HLFIR equivalent): arena SSA, typestate verifier, printer/parser, lowering, and optimization passes."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+rook-ast.workspace = true
+rook-core.workspace = true
+rook-error.workspace = true
+rook-sema.workspace = true
+rook-source.workspace = true
+
+[dev-dependencies]
+rook-lit = { path = "../tools/rook-lit", version = "0.1.0" }
+rook-parser.workspace = true
+
+[lints]
+workspace = true

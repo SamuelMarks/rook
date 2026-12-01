@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+# Upstream-Source: r-lib/tree-sitter-r (MIT)
+# Upstream-Case: literals.txt :: Hexadecimal
+# RUN: %rook_fc1 --unparse %s
+
+# `x` vs `X`
+0x123
+0X123
+
+# Numbers and letters
+0xDEAD
+0XDEAD
+0x1f2F3
+0X1f2F3
+
+# `p` vs `P`
+0x0p0
+0x0P0
+0x0p123
+0x0P123
+
+# `+` and `-`
+0x0p+0
+0x0p-0
+0x0p+123
+0x0p-123
+
+# Decimal point
+0x.
+0x1.
+0x.1
+0x1.1
+
+# Decimal point with exponent
+0x.p1
+0x1.p1
+0x.1p1
+0x1.1p1
+
+# As integers
+0x123L
+0X123L
+0xDEADL
+0XDEADL
+0x0p0L
+0x0P0L
+0x0p+0L
+0x0p-0L
+0x.L
+0x1.L
+0x.1L
+0x1.1L

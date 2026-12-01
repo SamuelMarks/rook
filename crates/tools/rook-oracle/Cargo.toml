@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+[package]
+name = "rook-oracle"
+description = "Clean-room grammar-guided R program generator and black-box Rscript golden lit test synthesizer."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+readme = "../../../README.md"
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+rook-error.workspace = true
+
+[lints]
+workspace = true

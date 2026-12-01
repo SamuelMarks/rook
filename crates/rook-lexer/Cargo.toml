@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+[package]
+name = "rook-lexer"
+description = "Lossless trivia-preserving R 4.x prescanner and context-sensitive tokenizer for rook."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+rook-core.workspace = true
+rook-error.workspace = true
+rook-source.workspace = true
+
+[dev-dependencies]
+rook-lit = { path = "../tools/rook-lit", version = "0.1.0" }
+
+[lints]
+workspace = true

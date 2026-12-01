@@ -1,0 +1,228 @@
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//! R 4.x assignment target, native pipe (`|>`), and `_` placeholder validators.
+
+use crate::cursor::ParsedExpr;
+use rook_ast::{ArgLabel, AssignOp, AstArena, ExprKind};
+use rook_core::ExprId;
+use rook_error::{RookError, RookResult};
+use std::collections::BTreeSet;
+
+/// Validates the target expression of an assignment (`<-`, `<<-`, `=`, `->`, `->>`, `:=`).
+///
+/// `AssignOp::ColonEq` (`:=`) accepts general expressions for `rlang` / `data.table` NSE idioms,
+/// whereas standard R assignments require an identifier, string name, or recursive replacement
+/// expression (`x[i]`, `x[[i]]`, `x$k`, `x@s`, or `f(target, ...)`).
+///
+/// # Arguments
+/// * `arena` - [`AstArena`] owning `target_id`.
+/// * `op` - [`AssignOp`] flavor.
+/// * `target_id` - Syntactic target [`ExprId`].
+///
+/// # Returns
+/// `Ok(())` if `target_id` is a valid assignment/replacement target.
+///
+/// # Errors
+/// Returns [`RookError::ParserInvalidAssignmentTarget`] if `target_id` cannot be assigned to,
+/// or [`RookError::Ir`] if `target_id` is out of bounds.
+pub fn validate_assign_target(arena: &AstArena, op: AssignOp, target_id: ExprId) -> RookResult<()> {
+    if op == AssignOp::ColonEq {
+        return Ok(());
+    }
+    let node = arena.expr(target_id)?;
+    if is_valid_replacement_target(arena, target_id)? {
+        Ok(())
+    } else {
+        Err(RookError::ParserInvalidAssignmentTarget {
+            reason: "target must be a symbol, string literal, or valid replacement call/subset",
+            span: node.span,
+        })
+    }
+}
+
+/// Recursively checks whether `expr_id` is a valid R assignment or replacement target.
+///
+/// # Arguments
+/// * `arena` - [`AstArena`] owning `expr_id`.
+/// * `expr_id` - Candidate target [`ExprId`].
+///
+/// # Returns
+/// `Ok(true)` if valid target, `Ok(false)` otherwise.
+///
+/// # Errors
+/// Propagates invalid handle errors.
+fn is_valid_replacement_target(arena: &AstArena, expr_id: ExprId) -> RookResult<bool> {
+    let node = arena.expr(expr_id)?;
+    match &node.kind {
+        ExprKind::Ident { .. }
+        | ExprKind::String(_)
+        | ExprKind::Namespace { .. }
+        | ExprKind::Ellipsis
+        | ExprKind::DotDotN(_) => Ok(true),
+        ExprKind::Member { base, .. } | ExprKind::Subset { base, .. } => {
+            is_valid_replacement_target(arena, *base)
+        }
+        ExprKind::Call { callee, args } => {
+            let callee_ok = is_valid_replacement_callee(arena, *callee)?;
+            if !callee_ok {
+                return Ok(false);
+            }
+            let Some(&first_arg_id) = args.first() else {
+                return Ok(false);
+            };
+            let first_arg = arena.arg(first_arg_id)?;
+            let Some(first_val) = first_arg.value else {
+                return Ok(false);
+            };
+            is_valid_replacement_target(arena, first_val)
+        }
+        ExprKind::Null
+        | ExprKind::Logical(_)
+        | ExprKind::Integer(_)
+        | ExprKind::Double(_)
+        | ExprKind::ComplexImag(_)
+        | ExprKind::NaComplex
+        | ExprKind::NaCharacter
+        | ExprKind::Placeholder
+        | ExprKind::Unary { .. }
+        | ExprKind::Binary { .. }
+        | ExprKind::Pipe { .. }
+        | ExprKind::Assign { .. }
+        | ExprKind::Lambda { .. }
+        | ExprKind::Block { .. }
+        | ExprKind::If { .. }
+        | ExprKind::While { .. }
+        | ExprKind::Repeat { .. }
+        | ExprKind::For { .. }
+        | ExprKind::Break
+        | ExprKind::Next => Ok(false),
+    }
+}
+
+/// Checks whether `callee_id` can name a replacement function `f<-` (`Ident`, `String`, `Namespace`, `Member`).
+///
+/// # Arguments
+/// * `arena` - [`AstArena`] owning `callee_id`.
+/// * `callee_id` - Callee [`ExprId`].
+///
+/// # Returns
+/// `Ok(true)` if `callee_id` is a valid replacement callee form.
+///
+/// # Errors
+/// Propagates invalid handle errors.
+fn is_valid_replacement_callee(arena: &AstArena, callee_id: ExprId) -> RookResult<bool> {
+    let callee = arena.expr(callee_id)?;
+    Ok(matches!(
+        callee.kind,
+        ExprKind::Ident { .. }
+            | ExprKind::String(_)
+            | ExprKind::Namespace { .. }
+            | ExprKind::Member { .. }
+    ))
+}
+
+/// Validates R 4.1+ native pipe (`|>`) right-hand side call and `_` placeholder rules.
+///
+/// Enforces:
+/// 1. `rhs` must be an unparenthesized [`ExprKind::Call`].
+/// 2. At most one top-level argument in `rhs` may be [`ExprKind::Placeholder`] (`_`).
+/// 3. Any top-level `_` argument must carry an explicit `Ident` or `String` tag (`a = _`).
+///
+/// # Arguments
+/// * `arena` - [`AstArena`] owning `rhs`.
+/// * `valid_placeholders` - Set where a validated `_` [`ExprId`] is registered.
+/// * `rhs` - Parsed right-hand side of `|>`.
+///
+/// # Returns
+/// `Ok(())` when `rhs` satisfies all R 4.1+ native pipe invariants.
+///
+/// # Errors
+/// Returns [`RookError::ParserUnexpectedToken`] on non-call RHS or invalid `_` usage,
+/// or [`RookError::Ir`] on invalid handles.
+pub fn validate_pipe_rhs(
+    arena: &AstArena,
+    valid_placeholders: &mut BTreeSet<ExprId>,
+    rhs: ParsedExpr,
+) -> RookResult<()> {
+    let rhs_node = arena.expr(rhs.id)?;
+    if rhs.parenthesized {
+        return Err(RookError::ParserUnexpectedToken {
+            found: "parenthesized expression".to_owned(),
+            expected: "unparenthesized function call on right-hand side of '|>'".to_owned(),
+            span: rhs_node.span,
+        });
+    }
+    let ExprKind::Call { args, .. } = &rhs_node.kind else {
+        return Err(RookError::ParserUnexpectedToken {
+            found: "non-call expression".to_owned(),
+            expected: "function call on right-hand side of '|>'".to_owned(),
+            span: rhs_node.span,
+        });
+    };
+
+    let mut matched_placeholder: Option<ExprId> = None;
+    for &arg_id in args {
+        let arg = arena.arg(arg_id)?;
+        let Some(val_id) = arg.value else {
+            continue;
+        };
+        let val_node = arena.expr(val_id)?;
+        if val_node.kind != ExprKind::Placeholder {
+            continue;
+        }
+        if !matches!(
+            arg.label,
+            Some(ArgLabel::Ident { .. } | ArgLabel::String(_))
+        ) {
+            return Err(RookError::ParserUnexpectedToken {
+                found: "'_'".to_owned(),
+                expected: "named argument ('name = _') for pipe placeholder".to_owned(),
+                span: val_node.span,
+            });
+        }
+        if matched_placeholder.is_some() {
+            return Err(RookError::ParserUnexpectedToken {
+                found: "'_'".to_owned(),
+                expected: "at most one '_' placeholder in '|>' right-hand side call".to_owned(),
+                span: val_node.span,
+            });
+        }
+        matched_placeholder = Some(val_id);
+    }
+
+    if let Some(ph_id) = matched_placeholder {
+        let _ = valid_placeholders.insert(ph_id);
+    }
+    Ok(())
+}
+
+/// Rejects any [`ExprKind::Placeholder`] allocated since `start_expr_idx` that was not
+/// consumed by an enclosing `|>` right-hand side named argument.
+///
+/// # Arguments
+/// * `arena` - [`AstArena`] to inspect.
+/// * `valid_placeholders` - Set of legal `_` [`ExprId`] handles.
+/// * `start_expr_idx` - Zero-based expression index marking the beginning of the statement.
+///
+/// # Returns
+/// `Ok(())` when no stray `_` placeholder exists.
+///
+/// # Errors
+/// Returns [`RookError::ParserUnexpectedToken`] pointing at the first stray `_`.
+pub fn check_unconsumed_placeholders(
+    arena: &AstArena,
+    valid_placeholders: &BTreeSet<ExprId>,
+    start_expr_idx: usize,
+) -> RookResult<()> {
+    for (idx, node) in arena.expr_slice().iter().enumerate().skip(start_expr_idx) {
+        let expr_id = ExprId::from_zero_index(idx).unwrap_or(ExprId::MIN);
+        if node.kind == ExprKind::Placeholder && !valid_placeholders.contains(&expr_id) {
+            return Err(RookError::ParserUnexpectedToken {
+                found: "'_'".to_owned(),
+                expected: "valid expression ('_' is only allowed as a named '|>' RHS argument)"
+                    .to_owned(),
+                span: node.span,
+            });
+        }
+    }
+    Ok(())
+}

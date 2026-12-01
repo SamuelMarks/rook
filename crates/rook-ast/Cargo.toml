@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+[package]
+name = "rook-ast"
+description = "Arena-indexed strongly-typed R 4.x CST/AST representation and structural equivalence for rook."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+rook-core.workspace = true
+rook-error.workspace = true
+rook-lexer.workspace = true
+rook-source.workspace = true
+
+[lints]
+workspace = true
