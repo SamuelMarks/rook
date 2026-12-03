@@ -4,6 +4,7 @@
 [![Rust Edition](https://img.shields.io/badge/rust-2024%20edition-orange.svg)](Cargo.toml)
 [![Coverage Target](https://img.shields.io/badge/coverage-100%25%20fn%2Fline%2Fregion%2Fbranch-brightgreen.svg)](crates/tools/rook-cov-check/src/lib.rs)
 [![Doc Coverage](https://img.shields.io/badge/docs-100%25%20SPDX%20%26%20AST%20verified-brightgreen.svg)](crates/tools/rook-doc-check/src/lib.rs)
+[![CI & Release](https://github.com/SamuelMarks/rook/actions/workflows/ci.yml/badge.svg)](https://github.com/SamuelMarks/rook/actions/workflows/ci.yml)
 
 **`rook`** is a clean-room **R 4.x compiler, optimizer, runtime, and CLI toolchain** written in Rust (Edition 2024). Its multi-stage IR architecture takes direct inspiration from **LLVM Flang (`f18`)**, adapting Flang's lossless prescanner/unparser, semantic analysis, `HLFIR`, `FIR`, MLIR/LLVM lowering, and runtime layering to R's 1-based column-major vectors, Copy-On-Modify (COW) value semantics, lazy promises, and Non-Standard Evaluation (NSE).
 
@@ -13,7 +14,6 @@ Every line of code, test fixture, and specification in `rook` is built under a s
 
 ## Table of Contents
 
-- [Project Status & Roadmap](#project-status--roadmap)
 - [Design Pillars & Engineering Mandates](#design-pillars--engineering-mandates)
 - [Compiler Pipeline at a Glance](#compiler-pipeline-at-a-glance)
 - [Workspace Crate Map](#workspace-crate-map)
@@ -23,26 +23,6 @@ Every line of code, test fixture, and specification in `rook` is built under a s
 - [CI/CD & Tagged Releases](#cicd--tagged-releases)
 - [Documentation Index](#documentation-index)
 - [License & Clean-Room Provenance](#license--clean-room-provenance)
-
----
-
-## Project Status & Roadmap
-
-`rook` is organized into 11 tracked phases. **All 11 phases are implemented** across **22 workspace crates**, 215+ conformance and `FileCheck` lit suites (plus 45 negative syntax suites and 7 clean-room R numerical benchmarks), and automated **100.00% documentation** and **100.00% function/line/region/branch coverage** quality gates.
-
-| Phase | Scope | Primary Crates | Status |
-|---|---|---|---|
-| **Phase 1** | Workspace foundation, `RookError`, spans, deterministic interning, & quality gates | `rook-error`, `rook-source`, `rook-core`, `rook-doc-check`, `rook-cov-check`, `rook-quality` | **Implemented** |
-| **Phase 2** | Clean-room test infrastructure (`lit`/`FileCheck`, SPDX harvester, black-box oracle, spec cards) | `rook-lit`, `rook-cran-harvest`, `rook-oracle`, `rook-spec-gen` | **Implemented** |
-| **Phase 3** | 12-domain clean-room conformance corpus (Domains 01–12 `.R`, `.hlrir`, `.rir`, `.mlir`, `.ll` suites) | `tests/conformance/`, `tests/lit/`, `specs/` | **Implemented** |
-| **Phase 4** | Lossless prescanner/lexer, flat arena AST, 18-tier Pratt parser, & Flang-style unparser | `rook-lexer`, `rook-ast`, `rook-parser`, `rook-unparser` | **Implemented** |
-| **Phase 5** | Lexical scope graph, NSE purity, promise strictness, 5-axis lattice, & replacement canonicalizer | `rook-sema` | **Implemented** |
-| **Phase 6** | High-Level R IR (`HLRIR`), typestate verifier, `.hlrir` printer/parser, lowering, & 4 opt passes | `rook-hlrir` | **Implemented** |
-| **Phase 7** | Mid/Low-Level R IR (`RIR` — Flang `FIR` equivalent), bufferization, & fast/slow loop versioning | `rook-rir` | **Implemented** |
-| **Phase 8** | Clean-room C-ABI runtime (`Sexp`, saturating COW, `CompactSeq`, `NA_real_`, promises, S3/S4, linalg) & R evaluator | `rook-rt`, `rook-eval` | **Implemented** |
-| **Phase 9** | MLIR (`linalg`/`scf`/`vector`/`arith`), LLVM IR & target assembly emission, AOT linking, & JIT engine | `rook-codegen` | **Implemented** |
-| **Phase 10** | User-facing compiler CLI (`rook build/run/check/fmt/repl`) & developer frontend (`rook-fc1`) | `rook-driver` | **Implemented** |
-| **Phase 11** | Full 12-domain conformance sign-off, `-O3` numerical benchmarks, & final legal audit | `rook-bench`, `benches/` | **Implemented** |
 
 ---
 

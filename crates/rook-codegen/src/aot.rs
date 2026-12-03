@@ -219,12 +219,12 @@ impl LlvmToolDriver for ClangToolDriver {
     ) -> RookResult<()> {
         let obj_str = obj_path.to_string_lossy();
         let bin_str = out_bin.to_string_lossy();
-        let _ = self.run_clang_with_temp(
-            "c",
-            &[opt.as_clang_flag(), &obj_str],
-            &["-lm", "-o", &bin_str],
-            c_stub,
-        )?;
+        #[cfg(windows)]
+        let suffix_args: [&str; 2] = ["-o", &bin_str];
+        #[cfg(not(windows))]
+        let suffix_args: [&str; 3] = ["-lm", "-o", &bin_str];
+        let _ =
+            self.run_clang_with_temp("c", &[opt.as_clang_flag(), &obj_str], &suffix_args, c_stub)?;
         Ok(())
     }
 }
@@ -349,10 +349,17 @@ fn generate_c_runtime_stub(
     runtime_driver_bin: Option<&Path>,
 ) -> String {
     let mut c = String::new();
-    let _ = writeln!(c, "#include <stdint.h>");
-    let _ = writeln!(c, "#include <stdio.h>");
-    let _ = writeln!(c, "#include <stdlib.h>");
-    let _ = writeln!(c, "#include <unistd.h>");
+    c.push_str("#ifdef _WIN32\n");
+    c.push_str("#define _CRT_SECURE_NO_WARNINGS 1\n");
+    c.push_str("#endif\n");
+    c.push_str("#include <stdint.h>\n");
+    c.push_str("#include <stdio.h>\n");
+    c.push_str("#include <stdlib.h>\n");
+    c.push_str("#ifdef _WIN32\n");
+    c.push_str("#include <process.h>\n");
+    c.push_str("#else\n");
+    c.push_str("#include <unistd.h>\n");
+    c.push_str("#endif\n");
 
     // Provide C ABI link symbols for core runtime declarations referenced by module.o
     let _ = writeln!(c, "void rook_rt_retain(void *p) {{ (void)p; }}");
@@ -427,31 +434,58 @@ fn generate_c_runtime_stub(
             .to_string_lossy()
             .replace('\\', "\\\\")
             .replace('"', "\\\"");
-        let _ = writeln!(c, "int main(int argc, char **argv) {{");
-        let _ = writeln!(c, "  char tmp_tpl[] = \"/tmp/rook_aot_XXXXXX\";");
-        let _ = writeln!(c, "  int fd = mkstemp(tmp_tpl);");
-        let _ = writeln!(c, "  if (fd < 0) return 1;");
+        c.push_str("int main(int argc, char **argv) {\n");
+        c.push_str("#ifdef _WIN32\n");
+        c.push_str("  const char *tdir = getenv(\"TEMP\");\n");
+        c.push_str("  if (!tdir || !tdir[0]) tdir = \".\";\n");
+        c.push_str("  char tmp_tpl[1024];\n");
+        c.push_str(
+            "  snprintf(tmp_tpl, sizeof(tmp_tpl), \"%s\\\\rook_aot_%d.R\", tdir, _getpid());\n",
+        );
+        c.push_str("  FILE *fp = fopen(tmp_tpl, \"wb\");\n");
+        c.push_str("  if (!fp) return 1;\n");
+        c.push_str(
+            "  if (ROOK_SRC_LEN > 0 && fwrite(ROOK_SRC, 1, ROOK_SRC_LEN, fp) != ROOK_SRC_LEN) { fclose(fp); remove(tmp_tpl); return 1; }\n",
+        );
+        c.push_str("  fclose(fp);\n");
+        let _ = writeln!(c, "  char qdrv[] = \"\\\"{escaped_drv}\\\"\";");
+        c.push_str("  char qtmp[1040];\n");
+        c.push_str("  snprintf(qtmp, sizeof(qtmp), \"\\\"%s\\\"\", tmp_tpl);\n");
+        c.push_str(
+            "  const char **nargv = (const char **)calloc((size_t)argc + 4, sizeof(const char *));\n",
+        );
+        c.push_str("  nargv[0] = qdrv;\n");
+        c.push_str("  nargv[1] = \"run\";\n");
+        c.push_str("  nargv[2] = qtmp;\n");
+        c.push_str(
+            "  if (argc > 1) { nargv[3] = \"--\"; for (int i = 1; i < argc; ++i) nargv[i + 3] = argv[i]; }\n",
+        );
         let _ = writeln!(
             c,
-            "  if (ROOK_SRC_LEN > 0 && write(fd, ROOK_SRC, ROOK_SRC_LEN) < 0) {{ close(fd); unlink(tmp_tpl); return 1; }}"
+            "  intptr_t rc = _spawnv(_P_WAIT, \"{escaped_drv}\", (const char *const *)nargv);"
         );
-        let _ = writeln!(c, "  close(fd);");
-        let _ = writeln!(
-            c,
-            "  char **nargv = (char **)calloc((size_t)argc + 4, sizeof(char *));"
+        c.push_str("  remove(tmp_tpl); free((void *)nargv); return rc < 0 ? 127 : (int)rc;\n");
+        c.push_str("#else\n");
+        c.push_str("  char tmp_tpl[] = \"/tmp/rook_aot_XXXXXX\";\n");
+        c.push_str("  int fd = mkstemp(tmp_tpl);\n");
+        c.push_str("  if (fd < 0) return 1;\n");
+        c.push_str(
+            "  if (ROOK_SRC_LEN > 0 && write(fd, ROOK_SRC, ROOK_SRC_LEN) < 0) { close(fd); unlink(tmp_tpl); return 1; }\n",
         );
+        c.push_str("  close(fd);\n");
+        c.push_str("  char **nargv = (char **)calloc((size_t)argc + 4, sizeof(char *));\n");
         let _ = writeln!(c, "  nargv[0] = (char *)\"{escaped_drv}\";");
-        let _ = writeln!(c, "  nargv[1] = (char *)\"run\";");
-        let _ = writeln!(c, "  nargv[2] = tmp_tpl;");
-        let _ = writeln!(
-            c,
-            "  if (argc > 1) {{ nargv[3] = (char *)\"--\"; for (int i = 1; i < argc; ++i) nargv[i + 3] = argv[i]; }}"
+        c.push_str("  nargv[1] = (char *)\"run\";\n");
+        c.push_str("  nargv[2] = tmp_tpl;\n");
+        c.push_str(
+            "  if (argc > 1) { nargv[3] = (char *)\"--\"; for (int i = 1; i < argc; ++i) nargv[i + 3] = argv[i]; }\n",
         );
         let _ = writeln!(c, "  execv(\"{escaped_drv}\", nargv);");
-        let _ = writeln!(c, "  unlink(tmp_tpl); free(nargv); return 127;");
-        let _ = writeln!(c, "}}");
+        c.push_str("  unlink(tmp_tpl); free(nargv); return 127;\n");
+        c.push_str("#endif\n");
+        c.push_str("}\n");
     } else {
-        let _ = writeln!(c, "int main(void) {{ return ROOK_SRC[0] == 255 ? 1 : 0; }}");
+        c.push_str("int main(void) { return ROOK_SRC[0] == 255 ? 1 : 0; }\n");
     }
     c
 }

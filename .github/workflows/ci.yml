@@ -57,7 +57,7 @@ jobs:
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          components: rustfmt, clippy, llvm-tools-preview
 
       - name: Restore Cargo cache
         uses: Swatinem/rust-cache@v2
@@ -103,6 +103,8 @@ jobs:
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy, llvm-tools-preview
 
       - name: Restore Cargo cache
         uses: Swatinem/rust-cache@v2
@@ -115,12 +117,17 @@ jobs:
         if: runner.os != 'Windows'
         run: cargo test --workspace --doc --all-features --locked
 
-      - name: Build all libraries and binaries and run portable tests (Windows)
+      - name: Build all libraries and binaries (Windows)
         if: runner.os == 'Windows'
-        run: |
-          cargo build --workspace --lib --bins --all-features --locked
-          cargo test --workspace --all-features --locked --exclude rook-doc-check --exclude rook-cran-harvest --exclude rook-oracle --exclude rook-lit --exclude rook-quality
-          cargo test --workspace --doc --all-features --locked
+        run: cargo build --workspace --lib --bins --all-features --locked
+
+      - name: Run portable workspace tests (Windows)
+        if: runner.os == 'Windows'
+        run: cargo test --workspace --all-features --locked --exclude rook-doc-check --exclude rook-cran-harvest --exclude rook-oracle --exclude rook-lit --exclude rook-quality
+
+      - name: Run workspace doctests (Windows)
+        if: runner.os == 'Windows'
+        run: cargo test --workspace --doc --all-features --locked
 
   # ============================================================================
   # Job 3: End-to-End `rook-quality check-all` & 100.00% Branch Coverage Gate
@@ -140,7 +147,7 @@ jobs:
       - name: Install Rust stable toolchain (default)
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          components: rustfmt, clippy, llvm-tools-preview
 
       - name: Restore Cargo cache
         uses: Swatinem/rust-cache@v2
@@ -155,7 +162,14 @@ jobs:
 
       - name: Export LCOV report artifact
         if: always()
-        run: cargo +nightly llvm-cov report --lcov --output-path lcov.info
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: |
+          if compgen -G "target/llvm-cov-target/*.profraw" > /dev/null; then
+            cargo +nightly llvm-cov report --lcov --output-path lcov.info
+          else
+            echo "No llvm-cov profraw files found; skipping LCOV export."
+          fi
 
       - name: Upload LCOV coverage artifact
         if: always()

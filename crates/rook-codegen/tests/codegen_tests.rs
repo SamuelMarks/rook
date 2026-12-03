@@ -1472,16 +1472,16 @@ fn aot_object_and_standalone_executable_compile_and_run() -> RookResult<()> {
     ensure(obj_path.exists(), ".o object file created")?;
 
     // Standalone binary without runtime_driver_bin (both empty and non-empty r_source)
-    let bin_plain = tmp_dir.join("probe_plain");
+    let bin_plain = tmp_dir.join(format!("probe_plain{}", std::env::consts::EXE_SUFFIX));
     aot.emit_standalone_executable(&mlir_ext, &bin_plain, "1 + 1\n", None)?;
     let st_plain = Command::new(&bin_plain)
         .status()
         .map_err(|e| rook_error::RookError::io_with_path(&bin_plain, e))?;
     ensure(st_plain.success(), "standalone native executable exited 0")?;
 
-    // Standalone binary WITH runtime_driver_bin ("/usr/bin/true" exits 0 on execv!)
-    let bin_drv = tmp_dir.join("probe_drv");
-    aot.emit_standalone_executable(&mlir_ext, &bin_drv, "", Some(Path::new("/usr/bin/true")))?;
+    // Standalone binary WITH runtime_driver_bin (`bin_plain` exits 0 across Unix and Windows!)
+    let bin_drv = tmp_dir.join(format!("probe_drv{}", std::env::consts::EXE_SUFFIX));
+    aot.emit_standalone_executable(&mlir_ext, &bin_drv, "", Some(&bin_plain))?;
     let st_drv = Command::new(&bin_drv)
         .arg("--sample-arg")
         .status()

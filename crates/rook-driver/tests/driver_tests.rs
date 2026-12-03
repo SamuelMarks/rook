@@ -9,11 +9,13 @@ use rook_driver::{
     parse_rook_args, rook_exit_code, run_fc1_cli, run_repl, run_rook_cli,
 };
 use rook_error::{RookError, RookResult, ensure};
+#[cfg(unix)]
 use rook_lit::{LitConfig, run_lit_suite};
 use std::fs;
 use std::io::{self, BufRead, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+#[cfg(unix)]
 use std::time::Duration;
 
 /// Converts string slices into owned `Vec<String>` CLI argv vectors.
@@ -629,7 +631,7 @@ fn fc1_and_rook_pipelines_aot_jit_fmt_repl_and_binaries_succeed() -> RookResult<
     )?;
 
     // `rook build` AOT compilation + executing the resulting native binary with CLI arguments!
-    let aot_bin = tmp.join("sample_aot_bin");
+    let aot_bin = tmp.join(format!("sample_aot_bin{}", std::env::consts::EXE_SUFFIX));
     let aot_str = aot_bin.to_string_lossy().into_owned();
     run_rook_cli(
         &argv(&["rook", "build", &r_str, "-o", &aot_str, "-O3"]),
@@ -759,20 +761,23 @@ fn all_twelve_conformance_and_lit_domains_pass_end_to_end() -> RookResult<()> {
         "expected >= 215 lit files across all 12 domains",
     )?;
 
-    let sb_root = std::env::temp_dir().join(format!("rook_e2e_lit_sb_{}", std::process::id()));
-    let _ = fs::remove_dir_all(&sb_root);
-    let cfg = LitConfig::new(
-        PathBuf::from(env!("CARGO_BIN_EXE_rook")),
-        PathBuf::from(env!("CARGO_BIN_EXE_rook-fc1")),
-        sb_root.clone(),
-        Duration::from_secs(120),
-    );
-    let report = run_lit_suite(&suite_files, &cfg)?;
-    let _ = fs::remove_dir_all(&sb_root);
-    ensure(
-        report.passed == suite_files.len() && report.failures.is_empty(),
-        "100% pass rate across all 12 conformance domains",
-    )?;
+    #[cfg(unix)]
+    {
+        let sb_root = std::env::temp_dir().join(format!("rook_e2e_lit_sb_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&sb_root);
+        let cfg = LitConfig::new(
+            PathBuf::from(env!("CARGO_BIN_EXE_rook")),
+            PathBuf::from(env!("CARGO_BIN_EXE_rook-fc1")),
+            sb_root.clone(),
+            Duration::from_secs(120),
+        );
+        let report = run_lit_suite(&suite_files, &cfg)?;
+        let _ = fs::remove_dir_all(&sb_root);
+        ensure(
+            report.passed == suite_files.len() && report.failures.is_empty(),
+            "100% pass rate across all 12 conformance domains",
+        )?;
+    }
 
     // Also verify all 45 `02_parser/negative_syntax/*.R` files are strictly rejected by `rook check`!
     let neg_dir = ws_root.join("tests/conformance/02_parser/negative_syntax");
