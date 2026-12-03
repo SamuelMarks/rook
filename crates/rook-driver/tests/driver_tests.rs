@@ -1,0 +1,804 @@
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//! Comprehensive unit, integration, 100% branch-coverage, and end-to-end 12-domain `rook-lit`
+//! conformance tests for `rook-driver` (`rook` and `rook-fc1`).
+#![allow(clippy::too_many_lines)]
+
+use rook_codegen::{ClangToolDriver, OptLevel};
+use rook_driver::{
+    Fc1Action, FmtMode, InputFormat, PassStage, RookCommand, fc1_exit_code, parse_fc1_args,
+    parse_rook_args, rook_exit_code, run_fc1_cli, run_repl, run_rook_cli,
+};
+use rook_error::{RookError, RookResult, ensure};
+use rook_lit::{LitConfig, run_lit_suite};
+use std::fs;
+use std::io::{self, BufRead, Cursor, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::time::Duration;
+
+/// Converts string slices into owned `Vec<String>` CLI argv vectors.
+///
+/// # Arguments
+/// * `items` - Slice of CLI tokens.
+///
+/// # Returns
+/// Owned `Vec<String>`.
+fn argv(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| (*s).to_owned()).collect()
+}
+
+/// Mock [`Write`] stream failing on the `fail_on_call`-th write/flush operation (`1`-based).
+struct FailingWriter {
+    /// Remaining permitted operations before returning `BrokenPipe`.
+    remaining_ok: usize,
+}
+
+impl Write for FailingWriter {
+    /// Writes `buf` or fails once `remaining_ok == 0`.
+    ///
+    /// # Arguments
+    /// * `buf` - Bytes to write.
+    ///
+    /// # Returns
+    /// Written byte count.
+    ///
+    /// # Errors
+    /// Returns [`io::ErrorKind::BrokenPipe`] when `remaining_ok == 0`.
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.remaining_ok == 0 {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "mock write fail"));
+        }
+        self.remaining_ok = self.remaining_ok.saturating_sub(1);
+        Ok(buf.len())
+    }
+
+    /// Flushes the stream or fails once `remaining_ok == 0`.
+    ///
+    /// # Returns
+    /// `Ok(())` when `remaining_ok > 0`.
+    ///
+    /// # Errors
+    /// Returns [`io::ErrorKind::BrokenPipe`] when `remaining_ok == 0`.
+    fn flush(&mut self) -> io::Result<()> {
+        if self.remaining_ok == 0 {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "mock flush fail"));
+        }
+        self.remaining_ok = self.remaining_ok.saturating_sub(1);
+        Ok(())
+    }
+}
+
+/// Mock [`BufRead`] returning an I/O error immediately on `fill_buf` / `read_line`.
+struct FailingReader;
+
+impl Read for FailingReader {
+    /// Always fails with [`io::ErrorKind::UnexpectedEof`].
+    ///
+    /// # Arguments
+    /// * `_buf` - Unused buffer.
+    ///
+    /// # Returns
+    /// Always `Err`.
+    ///
+    /// # Errors
+    /// Returns [`io::ErrorKind::UnexpectedEof`].
+    fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+        Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "mock read fail",
+        ))
+    }
+}
+
+impl BufRead for FailingReader {
+    /// Always fails with [`io::ErrorKind::UnexpectedEof`].
+    ///
+    /// # Returns
+    /// Always `Err`.
+    ///
+    /// # Errors
+    /// Returns [`io::ErrorKind::UnexpectedEof`].
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "mock fill_buf fail",
+        ))
+    }
+
+    /// No-op consume implementation.
+    ///
+    /// # Arguments
+    /// * `_amt` - Consumed byte count.
+    fn consume(&mut self, _amt: usize) {}
+}
+
+/// Recursively collects test files under `dir` whose extension is in `exts`, skipping `negative_syntax`.
+///
+/// # Arguments
+/// * `dir` - Root directory to traverse.
+/// * `exts` - Accepted extensions (`"R"`, `"hlrir"`, `"rir"`, `"mlir"`, `"ll"`).
+/// * `out` - Output path accumulator.
+///
+/// # Returns
+/// `Ok(())` on success.
+///
+/// # Errors
+/// Returns [`RookError::Io`] if directory reading fails.
+fn collect_lit_files(dir: &Path, exts: &[&str], out: &mut Vec<PathBuf>) -> RookResult<()> {
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+        .map_err(|e| RookError::io_with_path(dir, e))?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .collect();
+    entries.sort();
+    for p in entries {
+        if p.is_dir() {
+            if p.file_name().and_then(|s| s.to_str()) == Some("negative_syntax") {
+                continue;
+            }
+            collect_lit_files(&p, exts, out)?;
+        } else if let Some(ext) = p.extension().and_then(|s| s.to_str())
+            && exts.contains(&ext)
+        {
+            out.push(p);
+        }
+    }
+    Ok(())
+}
+
+/// Exercises every CLI flag, option, and error path in `cli.rs` (`parse_fc1_args` & `parse_rook_args`).
+#[test]
+fn cli_parsers_cover_all_flags_opt_levels_and_error_branches() -> RookResult<()> {
+    // 1. `rook-fc1` flags & optimization levels (`-O0`..`-O3`)
+    for (flags, expected_act, expected_opt) in [
+        (
+            &["rook-fc1", "--emit-tokens", "-O0", "a.R"][..],
+            Fc1Action::EmitTokens,
+            OptLevel::O0,
+        ),
+        (
+            &["rook-fc1", "--emit-ast", "-O1", "a.R"][..],
+            Fc1Action::EmitAst,
+            OptLevel::O1,
+        ),
+        (
+            &["rook-fc1", "--unparse", "-O2", "a.R"][..],
+            Fc1Action::Unparse { lossless: false },
+            OptLevel::O2,
+        ),
+        (
+            &["rook-fc1", "--unparse", "--lossless", "-O3", "a.R"][..],
+            Fc1Action::Unparse { lossless: true },
+            OptLevel::O3,
+        ),
+        (
+            &["rook-fc1", "--emit-sema", "a.R"][..],
+            Fc1Action::EmitSema,
+            OptLevel::O3,
+        ),
+        (
+            &["rook-fc1", "--emit-hlrir", "a.R"][..],
+            Fc1Action::EmitHlrir {
+                stage: PassStage::Raw,
+            },
+            OptLevel::O3,
+        ),
+        (
+            &["rook-fc1", "--opt-hlrir", "a.hlrir"][..],
+            Fc1Action::EmitHlrir {
+                stage: PassStage::Optimized,
+            },
+            OptLevel::O3,
+        ),
+        (
+            &["rook-fc1", "--emit-rir", "a.R"][..],
+            Fc1Action::EmitRir {
+                stage: PassStage::Raw,
+            },
+            OptLevel::O3,
+        ),
+        (
+            &["rook-fc1", "--opt-rir", "a.rir"][..],
+            Fc1Action::EmitRir {
+                stage: PassStage::Optimized,
+            },
+            OptLevel::O3,
+        ),
+        (
+            &["rook-fc1", "--emit-mlir", "a.R"][..],
+            Fc1Action::EmitMlir,
+            OptLevel::O3,
+        ),
+        (
+            &["rook-fc1", "--emit-llvm", "a.R"][..],
+            Fc1Action::EmitLlvm,
+            OptLevel::O3,
+        ),
+        (
+            &["rook-fc1", "--emit-asm", "a.R"][..],
+            Fc1Action::EmitAsm,
+            OptLevel::O3,
+        ),
+    ] {
+        let parsed = parse_fc1_args(&argv(flags))?;
+        ensure(parsed.action == expected_act, "fc1 action match")?;
+        ensure(parsed.opt_level == expected_opt, "fc1 opt_level match")?;
+    }
+
+    for bad_fc1 in [
+        &["rook-fc1"][..],
+        &["rook-fc1", "a.R"][..],
+        &["rook-fc1", "--emit-tokens"][..],
+        &["rook-fc1", "--unknown-flag", "a.R"][..],
+        &["rook-fc1", "--emit-tokens", "--emit-ast", "a.R"][..],
+        &["rook-fc1", "--emit-ast", "a.R", "b.R"][..],
+    ] {
+        ensure(
+            parse_fc1_args(&argv(bad_fc1)).is_err(),
+            "expected fc1 arg error",
+        )?;
+    }
+
+    // 2. `rook` subcommands (`build`, `run`, `check`, `fmt`, `repl`) & error branches
+    let b_cmd = parse_rook_args(&argv(&["rook", "build", "in.R", "-o", "out.bin", "-O3"]))?;
+    ensure(
+        b_cmd
+            == RookCommand::Build {
+                input: PathBuf::from("in.R"),
+                output: PathBuf::from("out.bin"),
+                opt_level: OptLevel::O3,
+            },
+        "build command",
+    )?;
+    let r_cmd = parse_rook_args(&argv(&[
+        "rook", "run", "-O1", "in.R", "--", "--flag", "val",
+    ]))?;
+    ensure(
+        r_cmd
+            == RookCommand::Run {
+                input: PathBuf::from("in.R"),
+                opt_level: OptLevel::O1,
+                trailing_args: vec!["--flag".to_owned(), "val".to_owned()],
+            },
+        "run command",
+    )?;
+    let c_cmd = parse_rook_args(&argv(&["rook", "check", "in.R"]))?;
+    ensure(
+        c_cmd
+            == RookCommand::Check {
+                input: PathBuf::from("in.R"),
+            },
+        "check command",
+    )?;
+    for (f_args, expected_mode) in [
+        (&["rook", "fmt", "in.R"][..], FmtMode::PrintStdout),
+        (
+            &["rook", "fmt", "--write", "in.R"][..],
+            FmtMode::WriteInPlace,
+        ),
+        (
+            &["rook", "fmt", "--check", "in.R"][..],
+            FmtMode::CheckFormatted,
+        ),
+    ] {
+        let f_cmd = parse_rook_args(&argv(f_args))?;
+        ensure(
+            f_cmd
+                == RookCommand::Fmt {
+                    input: PathBuf::from("in.R"),
+                    mode: expected_mode,
+                },
+            "fmt command",
+        )?;
+    }
+    let repl_cmd = parse_rook_args(&argv(&["rook", "repl", "-O0"]))?;
+    ensure(
+        repl_cmd
+            == RookCommand::Repl {
+                opt_level: OptLevel::O0,
+            },
+        "repl command",
+    )?;
+
+    for bad_rook in [
+        &["rook"][..],
+        &["rook", "unknown"][..],
+        &["rook", "build"][..],
+        &["rook", "build", "in.R"][..],
+        &["rook", "build", "in.R", "-o"][..],
+        &["rook", "build", "in.R", "--bad", "-o", "out"][..],
+        &["rook", "build", "a.R", "b.R", "-o", "out"][..],
+        &["rook", "run"][..],
+        &["rook", "run", "--bad", "a.R"][..],
+        &["rook", "run", "a.R", "b.R"][..],
+        &["rook", "check"][..],
+        &["rook", "check", "a.R", "b.R"][..],
+        &["rook", "check", "--bad"][..],
+        &["rook", "fmt"][..],
+        &["rook", "fmt", "--bad", "a.R"][..],
+        &["rook", "fmt", "a.R", "b.R"][..],
+        &["rook", "repl", "extra"][..],
+    ] {
+        ensure(
+            parse_rook_args(&argv(bad_rook)).is_err(),
+            "expected rook arg error",
+        )?;
+    }
+
+    ensure(
+        InputFormat::from_path(Path::new("x.hlrir")) == InputFormat::HlrirText,
+        "hlrir ext",
+    )?;
+    ensure(
+        InputFormat::from_path(Path::new("x.rir")) == InputFormat::RirText,
+        "rir ext",
+    )?;
+    ensure(
+        InputFormat::from_path(Path::new("x.R")) == InputFormat::RSource,
+        "R ext",
+    )?;
+    Ok(())
+}
+
+/// Exercises every pipeline stage in `rook-fc1`, every `rook` subcommand (`build`, `run`, `check`,
+/// `fmt`, `repl`), stream failure paths, exit codes, and real compiled `rook` & `rook-fc1` binaries!
+#[test]
+fn fc1_and_rook_pipelines_aot_jit_fmt_repl_and_binaries_succeed() -> RookResult<()> {
+    let tmp = std::env::temp_dir().join(format!("rook_driver_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp)?;
+
+    let r_path = tmp.join("sample.R");
+    fs::write(
+        &r_path,
+        "# header comment\nx <- c(1.0, 2.0, 3.0, 4.0)\ny <- x + 10.0\nprint(sum(y) + length(commandArgs()))\n",
+    )?;
+    let r_str = r_path.to_string_lossy().into_owned();
+
+    let hlrir_lit = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/lit/hlrir/01_elemental_fusion.hlrir");
+    let hlrir_str = hlrir_lit.to_string_lossy().into_owned();
+    let rir_lit = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/lit/rir/01_versioned_fast_slow_elemental.rir");
+    let rir_str = rir_lit.to_string_lossy().into_owned();
+    let mlir_lit =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/lit/mlir/01_linalg_matmul.mlir");
+    let mlir_str = mlir_lit.to_string_lossy().into_owned();
+
+    let clang = ClangToolDriver::default();
+
+    // 1. Run all `rook-fc1` inspection stages on `.R`, `.hlrir`, `.rir`, and `.mlir`
+    for fc1_case in [
+        vec!["rook-fc1", "--emit-tokens", &r_str],
+        vec!["rook-fc1", "--emit-ast", &r_str],
+        vec!["rook-fc1", "--unparse", &r_str],
+        vec!["rook-fc1", "--unparse", "--lossless", &r_str],
+        vec!["rook-fc1", "--emit-sema", &r_str],
+        vec!["rook-fc1", "--emit-hlrir", &r_str],
+        vec!["rook-fc1", "--opt-hlrir", &r_str],
+        vec!["rook-fc1", "--opt-hlrir", &hlrir_str],
+        vec!["rook-fc1", "--emit-rir", &r_str],
+        vec!["rook-fc1", "--opt-rir", &r_str],
+        vec!["rook-fc1", "--opt-rir", &rir_str],
+        vec!["rook-fc1", "--emit-mlir", &mlir_str],
+        vec!["rook-fc1", "--emit-mlir", "-O3", &r_str],
+        vec!["rook-fc1", "--emit-llvm", "-O2", &r_str],
+        vec!["rook-fc1", "--emit-asm", "-O1", &r_str],
+    ] {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = fc1_exit_code(&argv(&fc1_case), &clang, &mut out, &mut err);
+        ensure(
+            code == ExitCode::SUCCESS && !out.is_empty(),
+            "fc1 stage succeeded",
+        )?;
+    }
+
+    // `rook-fc1` error paths (wrong input format, missing file, writer failure, invalid syntax/IR)
+    let bad_r = tmp.join("bad.R");
+    fs::write(&bad_r, "1 +")?;
+    let bad_r_str = bad_r.to_string_lossy().into_owned();
+    let bad_hlrir = tmp.join("bad.hlrir");
+    fs::write(&bad_hlrir, "not_valid_hlrir")?;
+    let bad_hl_str = bad_hlrir.to_string_lossy().into_owned();
+    let bad_rir = tmp.join("bad.rir");
+    fs::write(&bad_rir, "not_valid_rir")?;
+    let bad_rir_str = bad_rir.to_string_lossy().into_owned();
+
+    for err_fc1 in [
+        vec!["rook-fc1"],
+        vec!["rook-fc1", "--emit-tokens", &hlrir_str],
+        vec!["rook-fc1", "--emit-ast", &hlrir_str],
+        vec!["rook-fc1", "--unparse", &hlrir_str],
+        vec!["rook-fc1", "--emit-sema", &hlrir_str],
+        vec!["rook-fc1", "--emit-hlrir", &rir_str],
+        vec!["rook-fc1", "--emit-tokens", "/nonexistent_rook_fc1_file.R"],
+        vec!["rook-fc1", "--emit-tokens", "\"unterm"],
+        vec!["rook-fc1", "--emit-ast", &bad_r_str],
+        vec!["rook-fc1", "--unparse", &bad_r_str],
+        vec!["rook-fc1", "--emit-sema", &bad_r_str],
+        vec!["rook-fc1", "--emit-hlrir", &bad_r_str],
+        vec!["rook-fc1", "--emit-hlrir", &bad_hl_str],
+        vec!["rook-fc1", "--emit-rir", &bad_rir_str],
+        vec!["rook-fc1", "--emit-mlir", &bad_r_str],
+        vec!["rook-fc1", "--emit-llvm", &bad_r_str],
+        vec!["rook-fc1", "--emit-asm", &bad_r_str],
+    ] {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = fc1_exit_code(&argv(&err_fc1), &clang, &mut out, &mut err);
+        ensure(code == ExitCode::FAILURE, "expected fc1 failure")?;
+    }
+    let unterm_r = tmp.join("unterm.R");
+    fs::write(&unterm_r, "\"unterminated")?;
+    let unterm_str = unterm_r.to_string_lossy().into_owned();
+    ensure(
+        run_fc1_cli(
+            &argv(&["rook-fc1", "--emit-tokens", &unterm_str]),
+            &clang,
+            &mut Vec::new(),
+        )
+        .is_err(),
+        "lexer error in --emit-tokens",
+    )?;
+    ensure(
+        run_fc1_cli(
+            &argv(&["rook-fc1", "--emit-tokens", &r_str]),
+            &clang,
+            &mut FailingWriter { remaining_ok: 0 },
+        )
+        .is_err(),
+        "fc1 writer error",
+    )?;
+
+    // 2. `rook check`, `rook fmt`, `rook run`, `rook build` (with real AOT binary execution!), and `rook repl`
+    let rook_exe = PathBuf::from(env!("CARGO_BIN_EXE_rook"));
+    let fc1_exe = PathBuf::from(env!("CARGO_BIN_EXE_rook-fc1"));
+
+    // `rook check`
+    let mut chk_out = Vec::new();
+    let mut chk_err = Vec::new();
+    let mut empty_in = Cursor::new(Vec::<u8>::new());
+    ensure(
+        rook_exit_code(
+            &argv(&["rook", "check", &r_str]),
+            &clang,
+            Some(&rook_exe),
+            &mut empty_in,
+            &mut chk_out,
+            &mut chk_err,
+        ) == ExitCode::SUCCESS,
+        "rook check ok",
+    )?;
+    ensure(
+        rook_exit_code(
+            &argv(&["rook", "check", &bad_r_str]),
+            &clang,
+            Some(&rook_exe),
+            &mut empty_in,
+            &mut chk_out,
+            &mut chk_err,
+        ) == ExitCode::FAILURE,
+        "rook check rejects syntax error",
+    )?;
+    ensure(
+        rook_exit_code(
+            &argv(&["rook"]),
+            &clang,
+            None,
+            &mut empty_in,
+            &mut chk_out,
+            &mut chk_err,
+        ) == ExitCode::FAILURE,
+        "rook missing subcommand",
+    )?;
+    ensure(
+        rook_exit_code(
+            &argv(&["rook", "check", "/nonexistent_check.R"]),
+            &clang,
+            None,
+            &mut empty_in,
+            &mut chk_out,
+            &mut chk_err,
+        ) == ExitCode::FAILURE,
+        "rook check missing file",
+    )?;
+    ensure(
+        run_rook_cli(
+            &argv(&["rook", "check", &r_str]),
+            &clang,
+            None,
+            &mut empty_in,
+            &mut FailingWriter { remaining_ok: 0 },
+        )
+        .is_err(),
+        "rook check writer fail",
+    )?;
+
+    // `rook fmt` (`--check` fails before formatting, `PrintStdout`, `--write`, `--check` passes after!)
+    let fmt_file = tmp.join("messy.R");
+    fs::write(&fmt_file, "x<-1L+2L\n")?;
+    let fmt_str = fmt_file.to_string_lossy().into_owned();
+    ensure(
+        run_rook_cli(
+            &argv(&["rook", "fmt", "--check", &fmt_str]),
+            &clang,
+            None,
+            &mut empty_in,
+            &mut Vec::new(),
+        )
+        .is_err(),
+        "messy file fails fmt --check",
+    )?;
+    let mut printed_fmt = Vec::new();
+    run_rook_cli(
+        &argv(&["rook", "fmt", &fmt_str]),
+        &clang,
+        None,
+        &mut empty_in,
+        &mut printed_fmt,
+    )?;
+    ensure(!printed_fmt.is_empty(), "fmt printed canonical R")?;
+    ensure(
+        run_rook_cli(
+            &argv(&["rook", "fmt", &fmt_str]),
+            &clang,
+            None,
+            &mut empty_in,
+            &mut FailingWriter { remaining_ok: 0 },
+        )
+        .is_err(),
+        "fmt stdout writer error",
+    )?;
+    run_rook_cli(
+        &argv(&["rook", "fmt", "--write", &fmt_str]),
+        &clang,
+        None,
+        &mut empty_in,
+        &mut Vec::new(),
+    )?;
+    run_rook_cli(
+        &argv(&["rook", "fmt", "--check", &fmt_str]),
+        &clang,
+        None,
+        &mut empty_in,
+        &mut Vec::new(),
+    )?;
+    ensure(
+        run_rook_cli(
+            &argv(&["rook", "fmt", &bad_r_str]),
+            &clang,
+            None,
+            &mut empty_in,
+            &mut Vec::new(),
+        )
+        .is_err(),
+        "fmt syntax error",
+    )?;
+    ensure(
+        run_rook_cli(
+            &argv(&["rook", "fmt", "/nonexistent_fmt.R"]),
+            &clang,
+            None,
+            &mut empty_in,
+            &mut Vec::new(),
+        )
+        .is_err(),
+        "fmt missing file",
+    )?;
+
+    // `rook run` (valid + trailing args, syntax error, runtime error, missing file, writer error)
+    let mut run_out = Vec::new();
+    run_rook_cli(
+        &argv(&["rook", "run", "-O2", &r_str, "--", "arg1", "arg2"]),
+        &clang,
+        Some(&rook_exe),
+        &mut empty_in,
+        &mut run_out,
+    )?;
+    ensure(
+        String::from_utf8_lossy(&run_out).contains("[1] 52"),
+        "rook run sum(y)=50 + 2 args == 52",
+    )?;
+    let rt_err_r = tmp.join("rt_err.R");
+    fs::write(&rt_err_r, "stop('boom')\n")?;
+    let rt_err_str = rt_err_r.to_string_lossy().into_owned();
+    for bad_run in [&bad_r_str, &rt_err_str, &"/nonexistent_run.R".to_owned()] {
+        ensure(
+            run_rook_cli(
+                &argv(&["rook", "run", bad_run]),
+                &clang,
+                None,
+                &mut empty_in,
+                &mut Vec::new(),
+            )
+            .is_err(),
+            "rook run error path",
+        )?;
+    }
+    ensure(
+        run_rook_cli(
+            &argv(&["rook", "run", &r_str]),
+            &clang,
+            None,
+            &mut empty_in,
+            &mut FailingWriter { remaining_ok: 0 },
+        )
+        .is_err(),
+        "rook run writer error",
+    )?;
+
+    // `rook build` AOT compilation + executing the resulting native binary with CLI arguments!
+    let aot_bin = tmp.join("sample_aot_bin");
+    let aot_str = aot_bin.to_string_lossy().into_owned();
+    run_rook_cli(
+        &argv(&["rook", "build", &r_str, "-o", &aot_str, "-O3"]),
+        &clang,
+        Some(&rook_exe),
+        &mut empty_in,
+        &mut Vec::new(),
+    )?;
+    let aot_exec = Command::new(&aot_bin)
+        .args(["alpha", "beta", "gamma"])
+        .output()?;
+    ensure(
+        aot_exec.status.success() && String::from_utf8_lossy(&aot_exec.stdout).contains("[1] 53"),
+        "AOT binary ran and printed [1] 53",
+    )?;
+    for bad_build in [&bad_r_str, &"/nonexistent_build.R".to_owned()] {
+        ensure(
+            run_rook_cli(
+                &argv(&["rook", "build", bad_build, "-o", &aot_str]),
+                &clang,
+                None,
+                &mut empty_in,
+                &mut Vec::new(),
+            )
+            .is_err(),
+            "rook build error path",
+        )?;
+    }
+
+    // `rook repl` (persistent `.GlobalEnv`, blank line, syntax/runtime diagnostic recovery, `:q`, and EOF)
+    let repl_script = b"\nk_pers <- 40L\nk_pers + 2L\n1 +\nstop('repl_err')\n:q\n";
+    let mut repl_cursor = Cursor::new(repl_script.as_slice());
+    let mut repl_out = Vec::new();
+    run_rook_cli(
+        &argv(&["rook", "repl", "-O2"]),
+        &clang,
+        None,
+        &mut repl_cursor,
+        &mut repl_out,
+    )?;
+    let repl_text = String::from_utf8_lossy(&repl_out);
+    ensure(
+        repl_text.contains("[1] 42") && repl_text.contains("repl_err"),
+        "REPL persistent state + diagnostic recovery",
+    )?;
+
+    // REPL clean EOF path + stream failure branches
+    let mut eof_in = Cursor::new(&b""[..]);
+    run_repl(OptLevel::O0, &mut eof_in, &mut Vec::new())?;
+    ensure(
+        run_repl(
+            OptLevel::O0,
+            &mut Cursor::new(&b""[..]),
+            &mut FailingWriter { remaining_ok: 0 },
+        )
+        .is_err(),
+        "REPL prompt write fail",
+    )?;
+    ensure(
+        run_repl(
+            OptLevel::O0,
+            &mut Cursor::new(&b""[..]),
+            &mut FailingWriter { remaining_ok: 1 },
+        )
+        .is_err(),
+        "REPL prompt flush fail",
+    )?;
+    ensure(
+        run_repl(OptLevel::O0, &mut FailingReader, &mut Vec::new()).is_err(),
+        "REPL read_line fail",
+    )?;
+    ensure(
+        run_repl(
+            OptLevel::O0,
+            &mut Cursor::new(&b""[..]),
+            &mut FailingWriter { remaining_ok: 2 },
+        )
+        .is_err(),
+        "REPL EOF writeln fail",
+    )?;
+    ensure(
+        run_repl(
+            OptLevel::O0,
+            &mut Cursor::new(&b"1L + 1L\n"[..]),
+            &mut FailingWriter { remaining_ok: 2 },
+        )
+        .is_err(),
+        "REPL result write fail",
+    )?;
+    ensure(
+        run_repl(
+            OptLevel::O0,
+            &mut Cursor::new(&b"1 +\n"[..]),
+            &mut FailingWriter { remaining_ok: 2 },
+        )
+        .is_err(),
+        "REPL diagnostic write fail",
+    )?;
+
+    // Invoke real `rook` and `rook-fc1` binaries so `src/bin/rook.rs` and `src/bin/rook_fc1.rs` achieve 100% coverage!
+    let real_rook_ok = Command::new(&rook_exe).args(["check", &r_str]).output()?;
+    ensure(real_rook_ok.status.success(), "real rook binary check ok")?;
+    let real_fc1_ok = Command::new(&fc1_exe)
+        .args(["--emit-tokens", &r_str])
+        .output()?;
+    ensure(real_fc1_ok.status.success(), "real rook-fc1 binary ok")?;
+
+    let _ = fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+/// Runs the full parallel `rook-lit` harness across ALL 12 conformance and IR/codegen domains
+/// (`tests/conformance/01_lexer`..`11_cow_memory` + `tests/lit/{hlrir,rir,mlir}`) using the real
+/// `rook` and `rook-fc1` binaries, and verifies `rook check` rejects all 45 negative syntax files!
+#[test]
+fn all_twelve_conformance_and_lit_domains_pass_end_to_end() -> RookResult<()> {
+    let ws_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut suite_files = Vec::new();
+    collect_lit_files(&ws_root.join("tests/conformance"), &["R"], &mut suite_files)?;
+    collect_lit_files(
+        &ws_root.join("tests/lit"),
+        &["hlrir", "rir", "mlir", "ll"],
+        &mut suite_files,
+    )?;
+    ensure(
+        suite_files.len() >= 215,
+        "expected >= 215 lit files across all 12 domains",
+    )?;
+
+    let sb_root = std::env::temp_dir().join(format!("rook_e2e_lit_sb_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&sb_root);
+    let cfg = LitConfig::new(
+        PathBuf::from(env!("CARGO_BIN_EXE_rook")),
+        PathBuf::from(env!("CARGO_BIN_EXE_rook-fc1")),
+        sb_root.clone(),
+        Duration::from_secs(120),
+    );
+    let report = run_lit_suite(&suite_files, &cfg)?;
+    let _ = fs::remove_dir_all(&sb_root);
+    ensure(
+        report.passed == suite_files.len() && report.failures.is_empty(),
+        "100% pass rate across all 12 conformance domains",
+    )?;
+
+    // Also verify all 45 `02_parser/negative_syntax/*.R` files are strictly rejected by `rook check`!
+    let neg_dir = ws_root.join("tests/conformance/02_parser/negative_syntax");
+    let mut neg_files: Vec<PathBuf> = fs::read_dir(&neg_dir)
+        .map_err(|e| RookError::io_with_path(&neg_dir, e))?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("R"))
+        .collect();
+    neg_files.sort();
+    ensure(neg_files.len() >= 45, "expected 45 negative syntax files")?;
+    let clang = ClangToolDriver::default();
+    let mut empty_in = Cursor::new(Vec::<u8>::new());
+    for nf in &neg_files {
+        let nf_str = nf.to_string_lossy().into_owned();
+        ensure(
+            run_rook_cli(
+                &argv(&["rook", "check", &nf_str]),
+                &clang,
+                None,
+                &mut empty_in,
+                &mut Vec::new(),
+            )
+            .is_err(),
+            "negative_syntax file must fail `rook check`",
+        )?;
+    }
+    Ok(())
+}

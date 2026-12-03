@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+[package]
+name = "rook-driver"
+description = "Flang-inspired R 4.x compiler driver (`rook`) and developer frontend (`rook-fc1`)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "rook"
+path = "src/bin/rook.rs"
+
+[[bin]]
+name = "rook-fc1"
+path = "src/bin/rook_fc1.rs"
+
+[dependencies]
+rook-ast = { workspace = true }
+rook-codegen = { workspace = true }
+rook-core = { workspace = true }
+rook-error = { workspace = true }
+rook-eval = { workspace = true }
+rook-hlrir = { workspace = true }
+rook-lexer = { workspace = true }
+rook-parser = { workspace = true }
+rook-rir = { workspace = true }
+rook-rt = { workspace = true }
+rook-sema = { workspace = true }
+rook-source = { workspace = true }
+rook-unparser = { workspace = true }
+
+[dev-dependencies]
+rook-lit = { workspace = true }

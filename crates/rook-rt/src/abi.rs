@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-//! Stable `#[repr(C)]` value and vector-header layout (`Sexp`, `VecHeader`, `RefCountWord`)
-//! callable directly across the `extern "C"` `ABI` from `LLVM`-generated code.
+//! Stable `#[repr(C)]` value and vector-header layout (`rook-rt::abi`).
+//!
+//! Callable directly across the `extern "C"` `ABI` from `LLVM`-generated code.
 //!
 //! Architectural invariants:
 //! - [`Sexp`] is an exact 16-byte `#[repr(C)]` value passed in two 64-bit registers,
@@ -247,14 +248,13 @@ impl RefCountWord {
     /// `(next_word, outcome)` where `outcome` is [`ReleaseOutcome::Deallocate`] iff `self` was
     /// [`Self::UNIQUE`], and [`ReleaseOutcome::Retained`] otherwise.
     #[must_use]
-    pub const fn release(self) -> (Self, ReleaseOutcome) {
-        if self.0 <= 1 {
-            (Self::UNIQUE, ReleaseOutcome::Deallocate)
-        } else if self.0 == u32::MAX {
-            (Self::IMMORTAL, ReleaseOutcome::Retained)
-        } else {
-            (Self(self.0.saturating_sub(1)), ReleaseOutcome::Retained)
-        }
+    pub fn release(self) -> (Self, ReleaseOutcome) {
+        let outcome = self.to_ref_state().release();
+        let next = match outcome {
+            ReleaseOutcome::Retained(st) => Self::from_ref_state(st),
+            ReleaseOutcome::Deallocate => Self::UNIQUE,
+        };
+        (next, outcome)
     }
 }
 
@@ -590,7 +590,7 @@ impl Sexp {
     /// # Returns
     /// Immediate `IntScalar` [`Sexp`].
     #[must_use]
-    pub const fn int(val: RInteger) -> Self {
+    pub fn int(val: RInteger) -> Self {
         let bits = u64::from(val.raw_abi().cast_unsigned());
         Self {
             tag: SexpTag::IntScalar,
@@ -627,7 +627,7 @@ impl Sexp {
     /// # Returns
     /// Immediate `RawScalar` [`Sexp`].
     #[must_use]
-    pub const fn raw_byte(val: RRaw) -> Self {
+    pub fn raw_byte(val: RRaw) -> Self {
         Self {
             tag: SexpTag::RawScalar,
             flags: VecFlags::new(true, false),
@@ -645,7 +645,7 @@ impl Sexp {
     /// # Returns
     /// Immediate `StrScalar` [`Sexp`].
     #[must_use]
-    pub const fn str_scalar(val: InternedStr) -> Self {
+    pub fn str_scalar(val: InternedStr) -> Self {
         match val {
             InternedStr::Na => Self {
                 tag: SexpTag::StrScalar,
@@ -673,7 +673,7 @@ impl Sexp {
     /// # Returns
     /// `Vector`-tagged [`Sexp`].
     #[must_use]
-    pub const fn vector(id: VecId, flags: VecFlags) -> Self {
+    pub fn vector(id: VecId, flags: VecFlags) -> Self {
         Self {
             tag: SexpTag::Vector,
             flags,
@@ -691,7 +691,7 @@ impl Sexp {
     /// # Returns
     /// `CompactSeq`-tagged [`Sexp`].
     #[must_use]
-    pub const fn compact_seq(id: SeqId) -> Self {
+    pub fn compact_seq(id: SeqId) -> Self {
         Self {
             tag: SexpTag::CompactSeq,
             flags: VecFlags::new(true, false),
@@ -709,7 +709,7 @@ impl Sexp {
     /// # Returns
     /// `Environment`-tagged [`Sexp`].
     #[must_use]
-    pub const fn environment(id: EnvId) -> Self {
+    pub fn environment(id: EnvId) -> Self {
         Self {
             tag: SexpTag::Environment,
             flags: VecFlags::new(true, false),
@@ -727,7 +727,7 @@ impl Sexp {
     /// # Returns
     /// `Promise`-tagged [`Sexp`].
     #[must_use]
-    pub const fn promise(id: PromiseId) -> Self {
+    pub fn promise(id: PromiseId) -> Self {
         Self {
             tag: SexpTag::Promise,
             flags: VecFlags::new(false, false),
@@ -745,7 +745,7 @@ impl Sexp {
     /// # Returns
     /// `Closure`-tagged [`Sexp`].
     #[must_use]
-    pub const fn closure(id: ClosureId) -> Self {
+    pub fn closure(id: ClosureId) -> Self {
         Self {
             tag: SexpTag::Closure,
             flags: VecFlags::new(true, false),
@@ -763,7 +763,7 @@ impl Sexp {
     /// # Returns
     /// `S4Object`-tagged [`Sexp`].
     #[must_use]
-    pub const fn s4_object(id: S4ObjId) -> Self {
+    pub fn s4_object(id: S4ObjId) -> Self {
         Self {
             tag: SexpTag::S4Object,
             flags: VecFlags::new(true, true),
@@ -843,7 +843,7 @@ impl Sexp {
 /// # Returns
 /// [`Sexp::NULL`].
 #[must_use]
-pub extern "C" fn rook_rt_sexp_null() -> Sexp {
+pub const extern "C" fn rook_rt_sexp_null() -> Sexp {
     Sexp::NULL
 }
 
@@ -867,7 +867,7 @@ pub extern "C" fn rook_rt_sexp_from_int(raw: i32) -> Sexp {
 /// # Returns
 /// Immediate `DoubleScalar` [`Sexp`].
 #[must_use]
-pub extern "C" fn rook_rt_sexp_from_double_bits(bits: u64) -> Sexp {
+pub const extern "C" fn rook_rt_sexp_from_double_bits(bits: u64) -> Sexp {
     Sexp::double(RDouble::from_raw_bits(bits))
 }
 
@@ -879,7 +879,7 @@ pub extern "C" fn rook_rt_sexp_from_double_bits(bits: u64) -> Sexp {
 /// # Returns
 /// `true` iff `word == RefCountWord::UNIQUE`.
 #[must_use]
-pub extern "C" fn rook_rt_refcount_is_unique(word: RefCountWord) -> bool {
+pub const extern "C" fn rook_rt_refcount_is_unique(word: RefCountWord) -> bool {
     word.is_unique()
 }
 
@@ -891,7 +891,7 @@ pub extern "C" fn rook_rt_refcount_is_unique(word: RefCountWord) -> bool {
 /// # Returns
 /// Incremented [`RefCountWord`].
 #[must_use]
-pub extern "C" fn rook_rt_refcount_retain(word: RefCountWord) -> RefCountWord {
+pub const extern "C" fn rook_rt_refcount_retain(word: RefCountWord) -> RefCountWord {
     word.retain()
 }
 
@@ -915,7 +915,7 @@ pub extern "C" fn rook_rt_refcount_release(word: RefCountWord) -> AbiReleaseResu
 ///
 /// # Arguments
 /// * `header` - Mutable reference to a `#[repr(C)]` [`VecHeader`].
-pub extern "C" fn rook_rt_vec_header_retain(header: &mut VecHeader) {
+pub const extern "C" fn rook_rt_vec_header_retain(header: &mut VecHeader) {
     header.refcount = header.refcount.retain();
 }
 

@@ -107,6 +107,7 @@ pub struct QualityReport {
 #[must_use]
 pub fn build_gate_commands(workspace_root: &Path) -> (Vec<QualityCommand>, QualityCommand) {
     let cwd = workspace_root.to_path_buf();
+    let target_dir = cwd.join("target").to_string_lossy().into_owned();
     let pre = vec![
         QualityCommand {
             gate_name: "rustfmt",
@@ -145,7 +146,7 @@ pub fn build_gate_commands(workspace_root: &Path) -> (Vec<QualityCommand>, Quali
                 "-D".to_owned(),
                 "warnings".to_owned(),
             ],
-            env: Vec::new(),
+            env: vec![("CARGO_TARGET_DIR".to_owned(), target_dir.clone())],
             cwd: cwd.clone(),
         },
         QualityCommand {
@@ -157,7 +158,22 @@ pub fn build_gate_commands(workspace_root: &Path) -> (Vec<QualityCommand>, Quali
                 "--no-deps".to_owned(),
                 "--quiet".to_owned(),
             ],
-            env: vec![("RUSTDOCFLAGS".to_owned(), "-D warnings".to_owned())],
+            env: vec![
+                ("RUSTDOCFLAGS".to_owned(), "-D warnings".to_owned()),
+                ("CARGO_TARGET_DIR".to_owned(), target_dir.clone()),
+            ],
+            cwd: cwd.clone(),
+        },
+        QualityCommand {
+            gate_name: "llvm-cov-clean",
+            program: "cargo".to_owned(),
+            args: vec![
+                "+nightly".to_owned(),
+                "llvm-cov".to_owned(),
+                "clean".to_owned(),
+                "--workspace".to_owned(),
+            ],
+            env: vec![("CARGO_TARGET_DIR".to_owned(), target_dir.clone())],
             cwd: cwd.clone(),
         },
     ];
@@ -173,7 +189,7 @@ pub fn build_gate_commands(workspace_root: &Path) -> (Vec<QualityCommand>, Quali
             "--branch".to_owned(),
             "--json".to_owned(),
         ],
-        env: Vec::new(),
+        env: vec![("CARGO_TARGET_DIR".to_owned(), target_dir)],
         cwd,
     };
 

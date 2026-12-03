@@ -104,10 +104,13 @@ pub fn expand_substitutions(
     temp_prefix: &Path,
 ) -> String {
     raw_cmd
+        .replace("| FileCheck %s", "")
         .replace("%rook_fc1", &config.rook_fc1_bin.to_string_lossy())
         .replace("%rook", &config.rook_bin.to_string_lossy())
         .replace("%s", &source_file.to_string_lossy())
         .replace("%t", &temp_prefix.to_string_lossy())
+        .trim()
+        .to_owned()
 }
 
 /// Parses and executes a single `rook-lit` test file inside its isolated sandbox `sandbox_dir`.

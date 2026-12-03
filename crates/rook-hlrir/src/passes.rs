@@ -233,12 +233,8 @@ fn fuse_elementals_in_module(module: &mut HlModule) {
 /// * `func_root` - Enclosing function body [`RegionId`].
 /// * `bb_id` - Target [`BlockId`].
 fn fuse_elementals_in_block(module: &mut HlModule, func_root: RegionId, bb_id: BlockId) {
-    let mut changed = true;
-    while changed {
-        changed = false;
-        let uses = count_uses_in_region_tree(module, func_root);
+    loop {
         let insts = module.collect_block_insts(bb_id);
-
         let mut producers: BTreeMap<ValId, (InstId, Vec<ValId>, RegionId)> = BTreeMap::new();
         for inst in &insts {
             if let HlOp::Elemental {
@@ -251,8 +247,12 @@ fn fuse_elementals_in_block(module: &mut HlModule, func_root: RegionId, bb_id: B
                 producers.insert(first_result_val(inst), (inst.id, inputs.clone(), *body));
             }
         }
+        if producers.is_empty() {
+            return;
+        }
 
-        let mut fused_prod_inst: Option<InstId> = None;
+        let uses = count_uses_in_region_tree(module, func_root);
+        let mut dead_prods: BTreeSet<InstId> = BTreeSet::new();
         for cons_inst in &insts {
             let HlOp::Elemental {
                 inputs: cons_inputs,
@@ -271,15 +271,15 @@ fn fuse_elementals_in_block(module: &mut HlModule, func_root: RegionId, bb_id: B
                 &producers,
                 &uses,
             ) {
-                fused_prod_inst = Some(prod_iid);
-                changed = true;
-                break;
+                dead_prods.insert(prod_iid);
+                producers.remove(&first_result_val(cons_inst));
             }
         }
 
-        if let Some(dead_iid) = fused_prod_inst {
-            module.update_block(bb_id, |bb| bb.insts.retain(|&x| x != dead_iid));
+        if dead_prods.is_empty() {
+            return;
         }
+        module.update_block(bb_id, |bb| bb.insts.retain(|x| !dead_prods.contains(x)));
     }
 }
 
@@ -700,6 +700,7 @@ fn unbox_promotable_params_for_func(
         .unwrap_or(BlockId::MIN);
     let entry_params = module.block_params(entry_bb_id).to_vec();
     let mut site_args: Vec<(BlockId, InstId, Vec<ValId>)> = sites.to_vec();
+    let mut prefixes_by_bb: BTreeMap<BlockId, BTreeMap<InstId, Vec<InstId>>> = BTreeMap::new();
 
     for (p_idx, param) in entry_params.iter().enumerate() {
         let HlType::Promise(inner_lat) = &param.ty else {
@@ -722,7 +723,12 @@ fn unbox_promotable_params_for_func(
             let prom_arg = args.get(p_idx).copied().unwrap_or(ValId::MIN);
             let p_reg = pure_defs.get(&prom_arg).copied().unwrap_or(RegionId::MIN);
             let (cloned, eager_v) = clone_pure_promise_body(module, p_reg);
-            splice_before_inst(module, *call_bb, *call_iid, &cloned);
+            prefixes_by_bb
+                .entry(*call_bb)
+                .or_default()
+                .entry(*call_iid)
+                .or_default()
+                .extend(cloned);
             let _ = args.get_mut(p_idx).map(|slot| *slot = eager_v);
             let updated_args = args.clone();
             module.update_inst(*call_iid, |c_inst| {
@@ -733,26 +739,29 @@ fn unbox_promotable_params_for_func(
             });
         }
     }
+
+    for (bb_id, inst_prefixes) in prefixes_by_bb {
+        splice_prefixes_in_block(module, bb_id, &inst_prefixes);
+    }
 }
 
-/// Inserts `prefix_insts` immediately before `target_inst` inside `bb_id`.
+/// Inserts batched `inst_prefixes` immediately before their anchor instructions inside `bb_id`
+/// in a single `O(|bb|)` pass.
 ///
 /// # Arguments
 /// * `module` - Mutable [`HlModule`].
 /// * `bb_id` - Enclosing [`BlockId`].
-/// * `target_inst` - Anchor [`InstId`].
-/// * `prefix_insts` - Instructions to insert before `target_inst`.
-fn splice_before_inst(
+/// * `inst_prefixes` - Map from anchor [`InstId`] to instructions inserted immediately before it.
+fn splice_prefixes_in_block(
     module: &mut HlModule,
     bb_id: BlockId,
-    target_inst: InstId,
-    prefix_insts: &[InstId],
+    inst_prefixes: &BTreeMap<InstId, Vec<InstId>>,
 ) {
     let orig = module.block_insts(bb_id).to_vec();
-    let mut updated = Vec::with_capacity(orig.len().saturating_add(prefix_insts.len()));
+    let mut updated = Vec::with_capacity(orig.len());
     for iid in orig {
-        if iid == target_inst {
-            updated.extend_from_slice(prefix_insts);
+        if let Some(prefix) = inst_prefixes.get(&iid) {
+            updated.extend_from_slice(prefix);
         }
         updated.push(iid);
     }

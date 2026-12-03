@@ -164,6 +164,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "rook-bench"
+version = "0.1.0"
+dependencies = [
+ "rook-codegen",
+ "rook-core",
+ "rook-error",
+ "rook-eval",
+ "rook-hlrir",
+ "rook-lit",
+ "rook-rir",
+ "rook-rt",
+ "rook-source",
+]
+
+[[package]]
+name = "rook-codegen"
+version = "0.1.0"
+dependencies = [
+ "rook-core",
+ "rook-error",
+ "rook-hlrir",
+ "rook-lit",
+ "rook-parser",
+ "rook-rir",
+ "rook-rt",
+ "rook-sema",
+ "rook-source",
+]
+
+[[package]]
 name = "rook-core"
 version = "0.1.0"
 dependencies = [
@@ -195,10 +225,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "rook-driver"
+version = "0.1.0"
+dependencies = [
+ "rook-ast",
+ "rook-codegen",
+ "rook-core",
+ "rook-error",
+ "rook-eval",
+ "rook-hlrir",
+ "rook-lexer",
+ "rook-lit",
+ "rook-parser",
+ "rook-rir",
+ "rook-rt",
+ "rook-sema",
+ "rook-source",
+ "rook-unparser",
+]
+
+[[package]]
 name = "rook-error"
 version = "0.1.0"
 dependencies = [
  "derive_more",
+]
+
+[[package]]
+name = "rook-eval"
+version = "0.1.0"
+dependencies = [
+ "regex",
+ "rook-ast",
+ "rook-core",
+ "rook-error",
+ "rook-lexer",
+ "rook-lit",
+ "rook-parser",
+ "rook-rt",
+ "rook-source",
 ]
 
 [[package]]
@@ -271,6 +336,16 @@ dependencies = [
  "rook-lit",
  "rook-parser",
  "rook-sema",
+ "rook-source",
+]
+
+[[package]]
+name = "rook-rt"
+version = "0.1.0"
+dependencies = [
+ "regex",
+ "rook-core",
+ "rook-error",
  "rook-source",
 ]
 

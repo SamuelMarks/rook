@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//! Clean-room R 4.x runtime evaluator, homoiconic NSE engine, COW memory model, and formatter (`rook-eval`).
+//!
+//! Powers `rook run` and `rook repl` across all R 4.x language domains while maintaining
+//! Copy-On-Modify (`COW`) zero-copy single-owner updates and `O(1)` compact ranges.
+
+/// Vectorized arithmetic, relational, Kleene logic, math intrinsics, and reductions.
+pub mod arith;
+/// Column-major matrices, N-D arrays, and `BLAS`/`LAPACK` linear algebra wrappers.
+pub mod arrays;
+/// Core base primitives, operators, predicates, coercions, and attribute setters.
+pub mod builtins;
+/// Extended sequence, string, regex, NSE, environment, condition, and S4 builtins.
+pub mod builtins_ext;
+/// Coercion hierarchy, `as.*` conversions, `c()`, and binary attribute propagation.
+pub mod coerce;
+/// Exact R 4.x `print()`, `formatReal`, matrix/list/S4 display, and `deparse()`.
+pub mod format;
+/// Homoiconic lowering from `rook-ast::AstModule` into `RVal`.
+pub mod lower_ast;
+/// S3 (`UseMethod`, `NextMethod`, Group & Internal Generics) and S4 multiple dispatch.
+pub mod oop;
+/// Subsetting (`[`, `[[`, `$`) and single-owner zero-copy subassignment (`[<-`, `[[<-`, `$<-`).
+pub mod subset;
+/// Runtime `RVal`, `VecBox`, `ListBox`, `LangCall`, `ClosureVal`, and `EvalFlow` types.
+pub mod value;
+/// Virtual machine, lexical environments, lazy promises, conditions, and special forms.
+pub mod vm;
+
+use lower_ast::parse_and_lower_r;
+use rook_core::FileId;
+use rook_error::RookResult;
+use value::{EvalFlow, EvalOutput, RVal, rt_err};
+use vm::Vm;
+
+/// Persistent R 4.x evaluation session maintaining `.GlobalEnv`, S3/S4 tables, and captured stdout.
+pub struct RSession {
+    /// Underlying [`Vm`] state.
+    pub vm: Vm,
+}
+
+impl Default for RSession {
+    /// Constructs a default [`RSession`] with no trailing CLI arguments.
+    ///
+    /// # Returns
+    /// Initialized [`RSession`].
+    fn default() -> Self {
+        Self::new(Vec::new())
+    }
+}
+
+impl RSession {
+    /// Constructs a new [`RSession`] configured with `trailing_args` for `commandArgs()`.
+    ///
+    /// # Arguments
+    /// * `trailing_args` - Command-line arguments following `--`.
+    ///
+    /// # Returns
+    /// Initialized [`RSession`].
+    #[must_use]
+    pub fn new(trailing_args: Vec<String>) -> Self {
+        Self {
+            vm: Vm::new(trailing_args),
+        }
+    }
+
+    /// Evaluates an R script or REPL snippet in `.GlobalEnv`, auto-`print()`ing visible top-level results!
+    ///
+    /// # Arguments
+    /// * `file` - Source [`FileId`].
+    /// * `source` - UTF-8 R source text.
+    ///
+    /// # Returns
+    /// Final top-level [`EvalOutput`] (`EvalOutput::invis(RVal::Null)` on empty script).
+    ///
+    /// # Errors
+    /// Propagates lexical, syntax, or uncaught runtime [`rook_error::RookError`]s.
+    pub fn eval_source(&mut self, file: FileId, source: &str) -> RookResult<EvalOutput> {
+        let stmts = parse_and_lower_r(file, source)?;
+        let mut last = EvalOutput::invis(RVal::Null);
+        for stmt in stmts {
+            let _ = core::mem::replace(&mut last.value, RVal::Null);
+            let out = Self::unwrap_top_flow(self.vm.eval_expr(&stmt, Vm::GLOBAL_ENV))?;
+            if out.visible {
+                let _ =
+                    Self::unwrap_top_flow(self.vm.eval_print(out.value.clone(), Vm::GLOBAL_ENV))?;
+            }
+            last = out;
+        }
+        Ok(last)
+    }
+
+    /// Drains and returns all standard output accumulated since the previous call.
+    ///
+    /// # Returns
+    /// Captured UTF-8 stdout string.
+    pub fn take_stdout(&mut self) -> String {
+        core::mem::take(&mut self.vm.stdout)
+    }
+
+    /// Converts a top-level [`EvalFlow`] into a [`rook_error::RookError`].
+    ///
+    /// # Arguments
+    /// * `res` - Top-level evaluation flow result.
+    ///
+    /// # Returns
+    /// [`EvalOutput`] on normal completion.
+    ///
+    /// # Errors
+    /// Converts top-level `break`/`next`/`return`/uncaught condition into [`rook_error::RookError`].
+    fn unwrap_top_flow(res: Result<EvalOutput, EvalFlow>) -> RookResult<EvalOutput> {
+        match res {
+            Ok(out) => Ok(out),
+            Err(EvalFlow::Error(err)) => Err(err),
+            Err(EvalFlow::Break | EvalFlow::Next) => {
+                Err(rt_err("no loop for break/next, jumping to top level"))
+            }
+            Err(
+                EvalFlow::Return(_) | EvalFlow::ExitingCatch { .. } | EvalFlow::RestartJump { .. },
+            ) => Err(rt_err("no function to return from, jumping to top level")),
+        }
+    }
+}

@@ -1,0 +1,481 @@
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//! End-to-end compilation, inspection, formatting, AOT linking, JIT execution, and REPL pipeline (`rook-driver::pipeline`).
+//!
+//! Connects `rook-source` → `rook-lexer` → `rook-parser` → `rook-unparser` → `rook-sema` →
+//! `rook-hlrir` → `rook-rir` → `rook-codegen` (`MLIR` / `LLVM` / `JitEngine` / `AotCompiler`) →
+//! `rook-rt` / `rook-eval` (`RSession`).
+
+use crate::cli::{Fc1Action, Fc1Options, FmtMode, PassStage, RookCommand, driver_err};
+use rook_ast::format_ast_sexp;
+use rook_codegen::{
+    AotCompiler, CodegenContext, JitEngine, LlvmToolDriver, MlirModule, OptLevel,
+    lower_rir_to_mlir, print_mlir, run_mlir_passes,
+};
+use rook_core::{Unresolved, Verified};
+use rook_error::{RookError, RookResult, render_diagnostic};
+use rook_eval::RSession;
+use rook_hlrir::{
+    HlModule, lower_sema_module, optimize_hlrir, parse_hlrir, print_hlrir, verify_hlrir,
+};
+use rook_lexer::{format_token_stream, lex_source};
+use rook_parser::parse_source;
+use rook_rir::{RirModule, bufferize_hlrir, optimize_rir, parse_rir, print_rir, verify_rir};
+use rook_rt::RtHeap;
+use rook_sema::{analyze_module, format_sema_summary};
+use rook_source::{SourceMap, SymbolInterner};
+use rook_unparser::{unparse_canonical, unparse_lossless, verify_ast_roundtrip};
+use std::fs;
+use std::io::{BufRead, Write};
+use std::path::Path;
+
+/// Source language / IR format detected from the input path extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputFormat {
+    /// Standard `.R` source script.
+    RSource,
+    /// Standalone `.hlrir` SSA textual assembly.
+    HlrirText,
+    /// Standalone `.rir` (or `rir.module` inside `.mlir` / `.ll` lit files) textual assembly.
+    RirText,
+}
+
+impl InputFormat {
+    /// Classifies `path` by extension (`.hlrir`, `.rir`/`.mlir`/`.ll`, or `.R` default).
+    ///
+    /// # Arguments
+    /// * `path` - Input file path.
+    ///
+    /// # Returns
+    /// Detected [`InputFormat`].
+    #[must_use]
+    pub fn from_path(path: &Path) -> Self {
+        match path.extension().and_then(|s| s.to_str()) {
+            Some("hlrir") => Self::HlrirText,
+            Some("rir" | "mlir" | "ll") => Self::RirText,
+            _ => Self::RSource,
+        }
+    }
+}
+
+/// Loads `path` into a [`SourceMap`] and returns `(FileId, source_text)`.
+///
+/// # Arguments
+/// * `path` - Filesystem path to load.
+///
+/// # Returns
+/// Tuple of registered [`rook_core::FileId`] and owned UTF-8 text.
+///
+/// # Errors
+/// Propagates [`RookError::Io`] or [`RookError::SourceFileTooLarge`] from [`SourceMap::load_disk_file`].
+fn load_disk_source(path: &Path) -> RookResult<(rook_core::FileId, String)> {
+    let src = fs::read_to_string(path).map_err(|e| RookError::io_with_path(path, e))?;
+    let mut smap = SourceMap::new();
+    smap.add_virtual_file(path.to_string_lossy(), src.clone())
+        .map(|file_id| (file_id, src))
+}
+
+/// Extracts the `rir.module { ... }` substring when preceded by `# RUN:` / `# CHECK:` header comments.
+///
+/// # Arguments
+/// * `raw` - Full file text.
+///
+/// # Returns
+/// Substring starting at `"rir.module"` when present, otherwise `raw`.
+#[must_use]
+fn extract_rir_payload(raw: &str) -> &str {
+    let start = raw.find("rir.module").unwrap_or(0);
+    raw.get(start..).unwrap_or(raw)
+}
+
+/// Lowers `.R` or `.hlrir` source text into a [`Verified<HlModule>`] at the requested [`PassStage`].
+///
+/// # Arguments
+/// * `fmt` - [`InputFormat`] (`RSource` or `HlrirText`).
+/// * `file_id` - Registered [`rook_core::FileId`].
+/// * `src` - UTF-8 source buffer.
+/// * `stage` - [`PassStage::Raw`] vs [`PassStage::Optimized`].
+/// * `interner` - Mutable [`SymbolInterner`].
+///
+/// # Returns
+/// Verified [`HlModule`].
+///
+/// # Errors
+/// Returns [`RookError`] if `fmt == InputFormat::RirText` or parsing/verification/optimization fails.
+fn lower_to_hlrir(
+    fmt: InputFormat,
+    file_id: rook_core::FileId,
+    src: &str,
+    stage: PassStage,
+    interner: &mut SymbolInterner,
+) -> RookResult<Verified<HlModule>> {
+    let raw_hl = match fmt {
+        InputFormat::RSource => parse_source(file_id, src, interner)
+            .and_then(|ast| analyze_module(Unresolved::new(ast), interner))
+            .and_then(|sema| lower_sema_module(&sema, interner))?,
+        InputFormat::HlrirText => parse_hlrir(src, interner).and_then(verify_hlrir)?,
+        InputFormat::RirText => {
+            return Err(driver_err(
+                "rook-fc1",
+                "cannot emit HLRIR from low-level RIR input",
+            ));
+        }
+    };
+    match stage {
+        PassStage::Raw => Ok(raw_hl),
+        PassStage::Optimized => optimize_hlrir(raw_hl),
+    }
+}
+
+/// Lowers `.R`, `.hlrir`, or `.rir` source text into a [`Verified<RirModule>`] at `stage`.
+///
+/// # Arguments
+/// * `fmt` - [`InputFormat`].
+/// * `file_id` - Registered [`rook_core::FileId`].
+/// * `src` - UTF-8 source buffer.
+/// * `stage` - [`PassStage::Raw`] vs [`PassStage::Optimized`].
+/// * `interner` - Mutable [`SymbolInterner`].
+///
+/// # Returns
+/// Verified [`RirModule`].
+///
+/// # Errors
+/// Propagates frontend, `HLRIR`, or `RIR` parse/bufferize/verify errors.
+fn lower_to_rir(
+    fmt: InputFormat,
+    file_id: rook_core::FileId,
+    src: &str,
+    stage: PassStage,
+    interner: &mut SymbolInterner,
+) -> RookResult<Verified<RirModule>> {
+    let raw_rir = match fmt {
+        InputFormat::RSource | InputFormat::HlrirText => {
+            lower_to_hlrir(fmt, file_id, src, PassStage::Optimized, interner)
+                .and_then(|opt_hl| bufferize_hlrir(&opt_hl, interner))?
+        }
+        InputFormat::RirText => {
+            parse_rir(extract_rir_payload(src), interner).and_then(verify_rir)?
+        }
+    };
+    match stage {
+        PassStage::Raw => Ok(raw_rir),
+        PassStage::Optimized => optimize_rir(raw_rir),
+    }
+}
+
+/// Lowers `.R`, `.hlrir`, or `.rir` source text all the way to pass-optimized [`MlirModule`].
+///
+/// # Arguments
+/// * `fmt` - [`InputFormat`].
+/// * `file_id` - Registered [`rook_core::FileId`].
+/// * `src` - UTF-8 source buffer.
+/// * `ctx` - Initialized [`CodegenContext`].
+///
+/// # Returns
+/// Optimized [`MlirModule`].
+///
+/// # Errors
+/// Propagates frontend, IR, or MLIR lowering/pass errors.
+fn lower_to_optimized_mlir(
+    fmt: InputFormat,
+    file_id: rook_core::FileId,
+    src: &str,
+    ctx: &CodegenContext,
+) -> RookResult<MlirModule> {
+    let mut interner = SymbolInterner::new();
+    let rir_stage = if fmt == InputFormat::RirText {
+        PassStage::Raw
+    } else {
+        PassStage::Optimized
+    };
+    lower_to_rir(fmt, file_id, src, rir_stage, &mut interner)
+        .and_then(|rir| lower_rir_to_mlir(ctx, &rir, &interner))
+        .and_then(|raw_mlir| run_mlir_passes(ctx, &raw_mlir))
+}
+
+/// Ensures frontend-only flags (`--emit-tokens`, `--emit-ast`, `--unparse`, `--emit-sema`) receive `.R` input.
+///
+/// # Arguments
+/// * `fmt` - Detected [`InputFormat`].
+///
+/// # Returns
+/// `Ok(())` when `fmt == InputFormat::RSource`.
+///
+/// # Errors
+/// Returns [`RookError::ToolQualityGate`] when `fmt` is `.hlrir` or `.rir`.
+fn require_r_source(fmt: InputFormat) -> RookResult<()> {
+    if fmt != InputFormat::RSource {
+        return Err(driver_err(
+            "rook-fc1",
+            "frontend inspection flag requires an `.R` source file",
+        ));
+    }
+    Ok(())
+}
+
+/// Executes a parsed [`Fc1Options`] pipeline inspection request and returns the emitted text.
+///
+/// # Arguments
+/// * `opts` - Validated [`Fc1Options`].
+/// * `llvm_driver` - Toolchain backend used for `--emit-llvm` and `--emit-asm`.
+///
+/// # Returns
+/// Emitted stage text (`tokens`, `AST`, unparsed `R`, `sema`, `HLRIR`, `RIR`, `MLIR`, `LLVM IR`, or `.s`).
+///
+/// # Errors
+/// Propagates file I/O, lexical, syntax, semantic, IR verification, or codegen errors.
+pub fn execute_fc1(opts: &Fc1Options, llvm_driver: &dyn LlvmToolDriver) -> RookResult<String> {
+    let (file_id, src) = load_disk_source(&opts.input)?;
+    let fmt = InputFormat::from_path(&opts.input);
+
+    match opts.action {
+        Fc1Action::EmitTokens => {
+            require_r_source(fmt)?;
+            let mut interner = SymbolInterner::new();
+            let tokens = lex_source(file_id, &src, &mut interner)?;
+            Ok(format_token_stream(&interner, &tokens))
+        }
+        Fc1Action::EmitAst => {
+            require_r_source(fmt)?;
+            let mut interner = SymbolInterner::new();
+            let module = parse_source(file_id, &src, &mut interner)?;
+            format_ast_sexp(&module, &interner)
+        }
+        Fc1Action::Unparse { lossless } => {
+            require_r_source(fmt)?;
+            let mut interner = SymbolInterner::new();
+            let module = parse_source(file_id, &src, &mut interner)?;
+            if lossless {
+                Ok(unparse_lossless(&src, &module))
+            } else {
+                unparse_canonical(&module, &interner)
+            }
+        }
+        Fc1Action::EmitSema => {
+            require_r_source(fmt)?;
+            let mut interner = SymbolInterner::new();
+            parse_source(file_id, &src, &mut interner)
+                .and_then(|module| analyze_module(Unresolved::new(module), &mut interner))
+                .and_then(|resolved| format_sema_summary(resolved.inner(), &interner))
+        }
+        Fc1Action::EmitHlrir { stage } => {
+            let mut interner = SymbolInterner::new();
+            let hl = lower_to_hlrir(fmt, file_id, &src, stage, &mut interner)?;
+            print_hlrir(hl.inner(), &interner)
+        }
+        Fc1Action::EmitRir { stage } => {
+            let mut interner = SymbolInterner::new();
+            let rir = lower_to_rir(fmt, file_id, &src, stage, &mut interner)?;
+            print_rir(rir.inner(), &interner)
+        }
+        Fc1Action::EmitMlir => {
+            let ctx = CodegenContext::host(opts.opt_level);
+            let opt_mlir = lower_to_optimized_mlir(fmt, file_id, &src, &ctx)?;
+            Ok(print_mlir(&opt_mlir))
+        }
+        Fc1Action::EmitLlvm => {
+            let ctx = CodegenContext::host(opts.opt_level);
+            let opt_mlir = lower_to_optimized_mlir(fmt, file_id, &src, &ctx)?;
+            AotCompiler::new(&ctx, llvm_driver).emit_llvm_ir(&opt_mlir)
+        }
+        Fc1Action::EmitAsm => {
+            let ctx = CodegenContext::host(opts.opt_level);
+            let opt_mlir = lower_to_optimized_mlir(fmt, file_id, &src, &ctx)?;
+            AotCompiler::new(&ctx, llvm_driver).emit_assembly(&opt_mlir)
+        }
+    }
+}
+
+/// Compiles an R snippet in `jit` against `heap`, registering speculative `base_guard_epoch`
+/// artifacts in the in-process JIT engine before execution.
+///
+/// # Arguments
+/// * `file_id` - Registered [`rook_core::FileId`].
+/// * `src` - UTF-8 R source text.
+/// * `jit` - Active [`JitEngine`].
+/// * `heap` - Runtime [`RtHeap`] providing `base_guard_epoch`.
+///
+/// # Returns
+/// `Ok(())` once lexing, parsing, IR lowering, and JIT compilation succeed.
+///
+/// # Errors
+/// Propagates lexical or syntax errors immediately.
+fn jit_prepare_r_module(
+    file_id: rook_core::FileId,
+    src: &str,
+    jit: &mut JitEngine,
+    heap: &RtHeap,
+) -> RookResult<()> {
+    let mut interner = SymbolInterner::new();
+    let opt_rir = lower_to_rir(
+        InputFormat::RSource,
+        file_id,
+        src,
+        PassStage::Optimized,
+        &mut interner,
+    )?;
+    let _ = jit.compile_module(&opt_rir, &interner, heap);
+    Ok(())
+}
+
+/// Executes a validated [`RookCommand`] (`build`, `run`, `check`, `fmt`, or `repl`).
+///
+/// # Arguments
+/// * `cmd` - Parsed [`RookCommand`].
+/// * `llvm_driver` - Toolchain backend for `rook build`.
+/// * `runtime_driver_bin` - Optional path to `rook` executable embedded in AOT binaries.
+/// * `repl_in` - Buffered input stream read by `rook repl`.
+/// * `out_writer` - Standard output stream receiving `run`, `check`, `fmt`, and `repl` output.
+///
+/// # Returns
+/// `Ok(())` on success.
+///
+/// # Errors
+/// Propagates I/O, frontend/static check, formatting mismatch, codegen, or runtime errors.
+pub fn execute_rook_command(
+    cmd: &RookCommand,
+    llvm_driver: &dyn LlvmToolDriver,
+    runtime_driver_bin: Option<&Path>,
+    repl_in: &mut dyn BufRead,
+    out_writer: &mut dyn Write,
+) -> RookResult<()> {
+    match cmd {
+        RookCommand::Build {
+            input,
+            output,
+            opt_level,
+        } => {
+            let (file_id, src) = load_disk_source(input)?;
+            let ctx = CodegenContext::host(*opt_level);
+            let opt_mlir = lower_to_optimized_mlir(InputFormat::RSource, file_id, &src, &ctx)?;
+            AotCompiler::new(&ctx, llvm_driver).emit_standalone_executable(
+                &opt_mlir,
+                output,
+                &src,
+                runtime_driver_bin,
+            )
+        }
+        RookCommand::Run {
+            input,
+            opt_level,
+            trailing_args,
+        } => {
+            let (file_id, src) = load_disk_source(input)?;
+            let ctx = CodegenContext::host(*opt_level);
+            let mut jit = JitEngine::new(ctx);
+            let heap = RtHeap::default();
+            jit_prepare_r_module(file_id, &src, &mut jit, &heap)?;
+            let mut session = RSession::new(trailing_args.clone());
+            let _ = session.eval_source(file_id, &src)?;
+            let stdout = session.take_stdout();
+            out_writer
+                .write_all(stdout.as_bytes())
+                .map_err(RookError::from)
+        }
+        RookCommand::Check { input } => {
+            let (file_id, src) = load_disk_source(input)?;
+            let mut interner = SymbolInterner::new();
+            let summary = parse_source(file_id, &src, &mut interner)
+                .and_then(|module| analyze_module(Unresolved::new(module), &mut interner))
+                .and_then(|resolved| format_sema_summary(resolved.inner(), &interner))?;
+            writeln!(
+                out_writer,
+                "rook check ok: {} ({} bytes sema summary)",
+                input.display(),
+                summary.len()
+            )
+            .map_err(RookError::from)
+        }
+        RookCommand::Fmt { input, mode } => {
+            let (file_id, src) = load_disk_source(input)?;
+            let mut interner = SymbolInterner::new();
+            let formatted = parse_source(file_id, &src, &mut interner)
+                .and_then(|module| verify_ast_roundtrip(&module, &interner))?;
+            match mode {
+                FmtMode::PrintStdout => out_writer
+                    .write_all(formatted.as_bytes())
+                    .map_err(RookError::from),
+                FmtMode::WriteInPlace => fs::write(input, formatted).map_err(RookError::from),
+                FmtMode::CheckFormatted => {
+                    if src == formatted {
+                        Ok(())
+                    } else {
+                        Err(driver_err(
+                            "rook",
+                            format!("{} is not canonically formatted", input.display()),
+                        ))
+                    }
+                }
+            }
+        }
+        RookCommand::Repl { opt_level } => run_repl(*opt_level, repl_in, out_writer),
+    }
+}
+
+/// Runs an interactive JIT REPL loop maintaining persistent `.GlobalEnv`, [`JitEngine`], and [`SourceMap`].
+///
+/// # Arguments
+/// * `opt_level` - JIT optimization tier (`-O0`..`-O3`).
+/// * `repl_in` - Line-buffered input stream.
+/// * `out_writer` - Output stream receiving prompts, printed R values, and rendered diagnostics.
+///
+/// # Returns
+/// `Ok(())` on clean EOF or `q()` / `quit()` / `:q` exit.
+///
+/// # Errors
+/// Propagates stream read/write [`RookError::Io`] or source map capacity errors.
+pub fn run_repl(
+    opt_level: OptLevel,
+    repl_in: &mut dyn BufRead,
+    out_writer: &mut dyn Write,
+) -> RookResult<()> {
+    let ctx = CodegenContext::host(opt_level);
+    let mut jit = JitEngine::new(ctx);
+    let heap = RtHeap::default();
+    let mut session = RSession::default();
+    let mut smap = SourceMap::new();
+    let mut line_no: u64 = 0;
+
+    loop {
+        out_writer.write_all(b"rook> ").map_err(RookError::from)?;
+        out_writer.flush().map_err(RookError::from)?;
+
+        let mut line = String::new();
+        let n_read = repl_in.read_line(&mut line).map_err(RookError::from)?;
+        if n_read == 0 {
+            writeln!(out_writer).map_err(RookError::from)?;
+            return Ok(());
+        }
+
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if matches!(trimmed, "q()" | "quit()" | ":q") {
+            return Ok(());
+        }
+
+        line_no = line_no.saturating_add(1);
+        let vname = format!("<repl:{line_no}>");
+        let eval_res = smap
+            .add_virtual_file(vname, line.clone())
+            .and_then(|file_id| {
+                jit_prepare_r_module(file_id, &line, &mut jit, &heap)
+                    .and_then(|()| session.eval_source(file_id, &line))
+            });
+
+        match eval_res {
+            Ok(_) => {
+                let stdout = session.take_stdout();
+                out_writer
+                    .write_all(stdout.as_bytes())
+                    .map_err(RookError::from)?;
+            }
+            Err(err) => {
+                let diag = render_diagnostic(&err, &smap);
+                out_writer
+                    .write_all(diag.as_bytes())
+                    .map_err(RookError::from)?;
+            }
+        }
+    }
+}

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //! `HLRIR`-to-`RIR` bufferization and speculative fast/slow loop versioning (`rook-rir::bufferize`).
 //!
-//! Lowers whole-vector [`Verified<HlModule>`] into explicit descriptor [`Verified<RirModule>`]:
+//! Lowers whole-vector [`rook_core::Verified<HlModule>`] into explicit descriptor [`rook_core::Verified<RirModule>`]:
 //! - Maps `!hlrir.tensor<...>` to `!rir.vec_box<ElemTy, Rank, ...>` or `!rir.sexp`.
 //! - Lowers `hlrir.compact_seq` to `O(1)` `!rir.seq_box` (`rir.seq_box.create`).
 //! - Lowers numeric `hlrir.elemental` and `hlrir.reduce` operations to multi-versioned
@@ -250,7 +250,10 @@ impl BufferizeCtx<'_> {
         val_map: &mut BTreeMap<ValId, ValId>,
     ) {
         let sp = hinst.span;
-        let out_pair = hinst.results.first().map(|(v, t)| (*v, lower_hl_type(t)));
+        let (out_v, out_ty) = hinst
+            .results
+            .first()
+            .map_or((ValId::MIN, RirType::Sexp), |(v, t)| (*v, lower_hl_type(t)));
 
         if let HlOp::Elemental {
             inputs,
@@ -258,21 +261,17 @@ impl BufferizeCtx<'_> {
             body,
         } = &hinst.op
         {
-            if let Some((out_v, out_ty)) = out_pair {
-                let mapped_in = Self::map_vs(inputs, val_map);
-                self.lower_elemental(
-                    rbb,
-                    (out_v, out_ty),
-                    (&mapped_in, *in_place_input, *body),
-                    sp,
-                    val_types,
-                );
-            }
+            let mapped_in = Self::map_vs(inputs, val_map);
+            self.lower_elemental(
+                rbb,
+                (out_v, out_ty),
+                (&mapped_in, *in_place_input, *body),
+                sp,
+                val_types,
+            );
         } else if let HlOp::Reduce { kind, input, na_rm } = &hinst.op {
-            if let Some((out_v, out_ty)) = out_pair {
-                let mv = Self::map_v(*input, val_map);
-                self.lower_reduce(rbb, (out_v, out_ty), (*kind, mv, *na_rm), sp, val_types);
-            }
+            let mv = Self::map_v(*input, val_map);
+            self.lower_reduce(rbb, (out_v, out_ty), (*kind, mv, *na_rm), sp, val_types);
         } else if let HlOp::Subassign {
             kind,
             base,
@@ -281,22 +280,18 @@ impl BufferizeCtx<'_> {
             in_place,
         } = &hinst.op
         {
-            if let Some((out_v, out_ty)) = out_pair {
-                let mb = Self::map_v(*base, val_map);
-                let mi = Self::map_vs(indices, val_map);
-                let mv = Self::map_v(*value, val_map);
-                self.lower_subassign(
-                    rbb,
-                    (out_v, out_ty),
-                    (*kind, mb, mi, mv, *in_place),
-                    sp,
-                    val_types,
-                );
-            }
+            let mb = Self::map_v(*base, val_map);
+            let mi = Self::map_vs(indices, val_map);
+            let mv = Self::map_v(*value, val_map);
+            self.lower_subassign(
+                rbb,
+                (out_v, out_ty),
+                (*kind, mb, mi, mv, *in_place),
+                sp,
+                val_types,
+            );
         } else if let HlOp::CompactSeq { start, end } = &hinst.op {
-            if let Some((out_v, _)) = out_pair {
-                self.lower_compact_seq(rbb, out_v, *start, *end, sp, val_types, val_map);
-            }
+            self.lower_compact_seq(rbb, out_v, *start, *end, sp, val_types, val_map);
         } else {
             self.lower_direct_or_cf_inst(rbb, hinst, bb_map, val_types, val_map);
         }
@@ -378,9 +373,7 @@ impl BufferizeCtx<'_> {
         {
             let mut retained_borrows = Vec::new();
             for (idx, &iv) in inputs.iter().enumerate() {
-                if Some(idx) != in_place_input
-                    && val_types.get(&iv).is_some_and(RirType::is_refcounted)
-                {
+                if Some(idx) != in_place_input {
                     self.emit_void(rbb, RirOp::Retain { value: iv }, sp);
                     retained_borrows.push(iv);
                 }
@@ -620,9 +613,11 @@ impl BufferizeCtx<'_> {
             .copied()
             .unwrap_or(BlockId::MIN);
         let mut lane_map: BTreeMap<ValId, ValId> = BTreeMap::new();
-        if let Some(src_idx) = self.hl.block_params(src_bb).first() {
-            lane_map.insert(src_idx.val, iv);
-        }
+        let _ = self
+            .hl
+            .block_params(src_bb)
+            .first()
+            .map(|src_idx| lane_map.insert(src_idx.val, iv));
 
         for kinst in self.hl.collect_block_insts(src_bb) {
             self.emit_unboxed_kernel_inst(
@@ -714,8 +709,13 @@ impl BufferizeCtx<'_> {
                 val_types,
             );
             lane_map.insert(old_res, lv);
-        } else if let HlOp::Yield { values } = &kinst.op {
-            let y0 = values.first().copied().unwrap_or(ValId::MIN);
+        } else {
+            let y0 = kinst
+                .op
+                .direct_operands()
+                .first()
+                .copied()
+                .unwrap_or(ValId::MIN);
             let lane_val = Self::map_v(y0, lane_map);
             self.emit_void(
                 loop_bb,

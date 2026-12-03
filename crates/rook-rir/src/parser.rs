@@ -2,7 +2,7 @@
 //! Round-trip `.rir` textual assembly parser (`rook-rir::parser`).
 //!
 //! Parses `.rir` modules (skipping `#` directive/comment lines so standalone `rook-lit` test
-//! files parse directly) into [`Unverified<RirModule>`] ready for [`crate::verify::verify_rir`].
+//! files parse directly) into [`rook_core::Unverified<RirModule>`] ready for [`crate::verify::verify_rir`].
 
 use crate::ir::{
     RirBlockParam, RirBoxMeta, RirElemTy, RirModule, RirOp, RirRank, RirType, ValId, rir_err,
@@ -174,7 +174,7 @@ fn tokenize_rir(src: &str) -> RookResult<Vec<RirTok>> {
             i = next_i;
             continue;
         }
-        if let Some((punct, step)) = match_punct(bytes, i) {
+        if let Some((punct, step)) = match_punct(b, bytes.get(i.saturating_add(1)).copied()) {
             out.push(punct);
             i = i.saturating_add(step);
             continue;
@@ -194,17 +194,15 @@ fn tokenize_rir(src: &str) -> RookResult<Vec<RirTok>> {
     Ok(out)
 }
 
-/// Matches single- or two-byte punctuation tokens at byte offset `i`.
+/// Matches single- or two-byte punctuation tokens at `(b0, b1)`.
 ///
 /// # Arguments
-/// * `bytes` - Source byte slice.
-/// * `i` - Current byte index.
+/// * `b0` - Current ASCII byte.
+/// * `b1` - Optional lookahead ASCII byte at `i + 1`.
 ///
 /// # Returns
 /// `Some((RirTok, byte_len))` when matched, else `None`.
-fn match_punct(bytes: &[u8], i: usize) -> Option<(RirTok, usize)> {
-    let b0 = *bytes.get(i)?;
-    let b1 = bytes.get(i.saturating_add(1)).copied();
+const fn match_punct(b0: u8, b1: Option<u8>) -> Option<(RirTok, usize)> {
     match (b0, b1) {
         (b'-', Some(b'>')) => Some((RirTok::RArrow, 2)),
         (b'<', Some(b'-')) => Some((RirTok::LArrow, 2)),

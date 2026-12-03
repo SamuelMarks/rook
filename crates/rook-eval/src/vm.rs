@@ -1,0 +1,2730 @@
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//! R 4.x virtual machine, lexical environments, lazy promises, conditions, and special forms (`rook-eval::vm`).
+//!
+//! Coordinates homoiconic evaluation, 3-pass R argument matching with variadic `...`, lazy promise
+//! memoization with cycle detection, zero-copy single-owner subassignment, `on.exit` LIFO/FIFO
+//! queues, `tryCatch`/`withCallingHandlers`/`withRestarts`, and call-stack introspection.
+
+use crate::coerce::{to_chr_vec, to_int_vec, to_lgl_vec, to_list_elems};
+use crate::oop::{S4ClassDef, S4GenericDef};
+use crate::subset::{apply_subassign_double, apply_subassign_single, match_name_index};
+use crate::value::{
+    AtomicStorage, ClosureVal, EvalFlow, EvalOutput, FlowResult, FormalSpec, LangCall, RVal, S4Box,
+    rt_err,
+};
+use rook_core::{RInteger, RLogical};
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+/// Binding stored inside an [`EnvSlot`] frame.
+#[derive(Debug, Clone)]
+pub enum VarSlot {
+    /// Already-evaluated R value.
+    Eager(
+        /// Stored [`RVal`].
+        RVal,
+    ),
+    /// Lazy promise thunk (`pid` into `Vm::promises`).
+    Promise {
+        /// Promise table index.
+        pid: u32,
+        /// `true` when created from a formal parameter's default expression (`missing()` stays `TRUE`).
+        is_default: bool,
+    },
+    /// Unsupplied formal parameter with no default (`missing()` is `TRUE`; forcing errors).
+    Missing,
+    /// Variadic `...` list of `(optional_tag, promise_id)` entries.
+    Dots(
+        /// Ordered variadic promise entries.
+        Vec<(Option<String>, u32)>,
+    ),
+}
+
+/// Lexical environment frame in `Vm::envs`.
+#[derive(Debug, Clone)]
+pub struct EnvSlot {
+    /// Optional lexical enclosing parent environment (`None` only for `emptyenv()`).
+    pub parent: Option<u32>,
+    /// Symbol-to-[`VarSlot`] map.
+    pub bindings: BTreeMap<String, VarSlot>,
+}
+
+/// Evaluation lifecycle of a lazy [`PromiseEntry`].
+#[derive(Debug, Clone)]
+pub enum PromiseStatus {
+    /// Thunk has never been forced.
+    Unevaluated,
+    /// Thunk is currently on the evaluation stack (cycle guard).
+    UnderEvaluation,
+    /// Thunk has completed and memoized its value.
+    Evaluated(
+        /// Memoized [`RVal`].
+        RVal,
+    ),
+}
+
+/// Lazy promise thunk pairing unevaluated expression, evaluation environment, and [`PromiseStatus`].
+#[derive(Debug, Clone)]
+pub struct PromiseEntry {
+    /// Unevaluated homoiconic expression.
+    pub expr: RVal,
+    /// Environment id in which `expr` is evaluated when forced.
+    pub env_id: u32,
+    /// Current lifecycle state.
+    pub state: PromiseStatus,
+}
+
+/// Active S3 method metadata attached to a [`CallFrame`] for `NextMethod`.
+#[derive(Debug, Clone)]
+pub struct S3ActiveContext {
+    /// Generic name (`.Generic`).
+    pub generic: String,
+    /// Current method name (`.Method`).
+    pub method_name: String,
+    /// Remaining class tail starting at the current method's class (`.Class`).
+    pub remaining_classes: Vec<String>,
+    /// Evaluated `(optional_tag, RVal)` arguments forwarded across `UseMethod`/`NextMethod`.
+    pub forwarded_args: Vec<(Option<String>, RVal)>,
+    /// Originating caller/generic environment id for method lookup.
+    pub search_env: u32,
+}
+
+/// Active closure call-stack activation record (`sys.frame`, `sys.call`, `on.exit`, `Recall`).
+#[derive(Debug, Clone)]
+pub struct CallFrame {
+    /// Frame environment id in `Vm::envs`.
+    pub env_id: u32,
+    /// Dynamic caller frame number (`0` for `.GlobalEnv`, `1..=N` for enclosing active closures).
+    pub caller_frame_num: usize,
+    /// Invoked closure [`RVal`].
+    pub func: RVal,
+    /// Original call expression (`sys.call`).
+    pub call_expr: RVal,
+    /// Registered `on.exit` unevaluated expressions.
+    pub on_exit: Vec<RVal>,
+    /// Optional S3 dispatch context for `NextMethod`.
+    pub s3_ctx: Option<S3ActiveContext>,
+}
+
+/// Condition handler stack entry (`tryCatch` exiting vs `withCallingHandlers` in-place).
+#[derive(Debug, Clone)]
+pub enum HandlerEntry {
+    /// Exiting `tryCatch` handler frame.
+    Exiting {
+        /// Unique handler frame id.
+        id: u32,
+        /// Condition class -> handler function map.
+        handlers: BTreeMap<String, RVal>,
+    },
+    /// In-place `withCallingHandlers` handler frame.
+    Calling {
+        /// Condition class -> handler function map.
+        handlers: BTreeMap<String, RVal>,
+        /// Registration environment id.
+        env_id: u32,
+    },
+}
+
+/// Active restart entry established by `withRestarts` (or `warning` / `message` mufflers).
+#[derive(Debug, Clone)]
+pub struct RestartEntry {
+    /// Unique restart target id.
+    pub id: u32,
+    /// Restart name (e.g. `"muffleWarning"`, `"muffleMessage"`, `"use_fallback"`).
+    pub name: String,
+    /// Optional restart handler closure (`None` for built-in silent muffle restarts).
+    pub handler_fn: Option<RVal>,
+}
+
+/// Complete R 4.x execution state for scripts and REPL sessions.
+pub struct Vm {
+    /// Arena of lexical environments (`0 = emptyenv`, `1 = baseenv`, `2 = .GlobalEnv`).
+    pub envs: Vec<EnvSlot>,
+    /// Arena of lazy promises.
+    pub promises: Vec<PromiseEntry>,
+    /// Active closure call stack (`sys.nframe() == call_stack.len()`).
+    pub call_stack: Vec<CallFrame>,
+    /// Condition handler stack.
+    pub handler_stack: Vec<HandlerEntry>,
+    /// Active restart stack.
+    pub restart_stack: Vec<RestartEntry>,
+    /// Next unique handler/restart/closure id counter.
+    pub next_id: u32,
+    /// S3 `registerS3method` table keyed by `(generic, class)`.
+    pub s3_registry: BTreeMap<(String, String), RVal>,
+    /// S4 class registry keyed by class name.
+    pub s4_classes: BTreeMap<String, S4ClassDef>,
+    /// S4 generic & method registry keyed by generic name.
+    pub s4_generics: BTreeMap<String, S4GenericDef>,
+    /// Count of Copy-On-Modify vector/list/call clones performed (`.rook_cow_copies()`).
+    pub cow_copies: u64,
+    /// Trailing CLI arguments returned by `commandArgs(trailingOnly = TRUE)`.
+    pub trailing_args: Vec<String>,
+    /// Captured standard output buffer (`print`, `cat`).
+    pub stdout: String,
+}
+
+impl Default for Vm {
+    /// Constructs a fresh [`Vm`] initialized with `emptyenv()`, `baseenv()`, and `.GlobalEnv`.
+    ///
+    /// # Returns
+    /// Initialized [`Vm`].
+    fn default() -> Self {
+        Self::new(Vec::new())
+    }
+}
+
+impl Vm {
+    /// `emptyenv()` slot index.
+    pub const EMPTY_ENV: u32 = 0;
+    /// `baseenv()` slot index.
+    pub const BASE_ENV: u32 = 1;
+    /// `.GlobalEnv` slot index.
+    pub const GLOBAL_ENV: u32 = 2;
+
+    /// Constructs a new [`Vm`] with `trailing_args` for `commandArgs()`.
+    ///
+    /// # Arguments
+    /// * `trailing_args` - Command-line arguments following `--`.
+    ///
+    /// # Returns
+    /// Initialized [`Vm`].
+    #[must_use]
+    pub fn new(trailing_args: Vec<String>) -> Self {
+        let mut vm = Self {
+            envs: vec![
+                EnvSlot {
+                    parent: None,
+                    bindings: BTreeMap::new(),
+                },
+                EnvSlot {
+                    parent: Some(Self::EMPTY_ENV),
+                    bindings: BTreeMap::new(),
+                },
+                EnvSlot {
+                    parent: Some(Self::BASE_ENV),
+                    bindings: BTreeMap::new(),
+                },
+            ],
+            promises: Vec::new(),
+            call_stack: Vec::new(),
+            handler_stack: Vec::new(),
+            restart_stack: Vec::new(),
+            next_id: 1,
+            s3_registry: BTreeMap::new(),
+            s4_classes: BTreeMap::new(),
+            s4_generics: BTreeMap::new(),
+            cow_copies: 0,
+            trailing_args,
+            stdout: String::new(),
+        };
+        vm.populate_base_env();
+        vm
+    }
+
+    /// Allocates a fresh monotonic identifier.
+    ///
+    /// # Returns
+    /// Unique `u32` id.
+    pub const fn fresh_id(&mut self) -> u32 {
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        id
+    }
+
+    /// Allocates a new lexical environment with `parent`.
+    ///
+    /// # Arguments
+    /// * `parent` - Optional enclosing environment id.
+    ///
+    /// # Returns
+    /// Newly allocated environment id.
+    pub fn alloc_env(&mut self, parent: Option<u32>) -> u32 {
+        let id = u32::try_from(self.envs.len()).unwrap_or(u32::MAX);
+        self.envs.push(EnvSlot {
+            parent,
+            bindings: BTreeMap::new(),
+        });
+        id
+    }
+
+    /// Allocates a lazy [`PromiseEntry`] for `(expr, env_id)`.
+    ///
+    /// # Arguments
+    /// * `expr` - Unevaluated expression.
+    /// * `env_id` - Evaluation environment id.
+    ///
+    /// # Returns
+    /// Promise table id.
+    pub fn alloc_promise(&mut self, expr: RVal, env_id: u32) -> u32 {
+        let pid = u32::try_from(self.promises.len()).unwrap_or(u32::MAX);
+        self.promises.push(PromiseEntry {
+            expr,
+            env_id,
+            state: PromiseStatus::Unevaluated,
+        });
+        pid
+    }
+
+    /// Forces promise `pid`, detecting `UnderEvaluation` cycles and memoizing the result.
+    ///
+    /// # Arguments
+    /// * `pid` - Promise table index.
+    ///
+    /// # Returns
+    /// Forced [`RVal`].
+    ///
+    /// # Errors
+    /// Returns [`EvalFlow::Error`] on recursive default promise cycles or inner evaluation errors.
+    pub fn force_promise(&mut self, pid: u32) -> FlowResult<RVal> {
+        let idx = usize::try_from(pid).unwrap_or(usize::MAX);
+        let Some(entry) = self.promises.get(idx).cloned() else {
+            return Err(rt_err("invalid promise handle").into());
+        };
+        match entry.state {
+            PromiseStatus::Evaluated(v) => Ok(v),
+            PromiseStatus::UnderEvaluation => Err(rt_err(
+                "promise already under evaluation: recursive default argument reference or earlier problems?",
+            )
+            .into()),
+            PromiseStatus::Unevaluated => {
+                let _ = self
+                    .promises
+                    .get_mut(idx)
+                    .map(|slot| slot.state = PromiseStatus::UnderEvaluation);
+                let eval_res = self.eval_expr(&entry.expr, entry.env_id);
+                match eval_res {
+                    Ok(out) => {
+                        let v = out.value;
+                        let _ = self
+                            .promises
+                            .get_mut(idx)
+                            .map(|slot| slot.state = PromiseStatus::Evaluated(v.clone()));
+                        Ok(v)
+                    }
+                    Err(flow) => {
+                        let _ = self
+                            .promises
+                            .get_mut(idx)
+                            .map(|slot| slot.state = PromiseStatus::Unevaluated);
+                        Err(flow)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sets `name <- Eager(val)` in `env_id`.
+    ///
+    /// # Arguments
+    /// * `env_id` - Target environment id.
+    /// * `name` - Variable symbol name.
+    /// * `val` - Value to bind.
+    pub fn set_var(&mut self, env_id: u32, name: String, val: RVal) {
+        let idx = usize::try_from(env_id).unwrap_or(usize::MAX);
+        if let Some(env) = self.envs.get_mut(idx) {
+            env.bindings.insert(name, VarSlot::Eager(val));
+        }
+    }
+
+    /// Performs super-assignment `<<-` starting from the parent of `start_env` (falling back to `.GlobalEnv`).
+    ///
+    /// # Arguments
+    /// * `start_env` - Current environment id.
+    /// * `name` - Variable name.
+    /// * `val` - Assigned [`RVal`].
+    pub fn super_set_var(&mut self, start_env: u32, name: String, val: RVal) {
+        let mut cur = usize::try_from(start_env)
+            .ok()
+            .and_then(|i| self.envs.get(i))
+            .and_then(|e| e.parent);
+        while let Some(eid) = cur {
+            if eid == Self::BASE_ENV || eid == Self::EMPTY_ENV {
+                break;
+            }
+            let idx = usize::try_from(eid).unwrap_or(usize::MAX);
+            if let Some(env) = self.envs.get_mut(idx) {
+                if let std::collections::btree_map::Entry::Occupied(mut e) =
+                    env.bindings.entry(name.clone())
+                {
+                    e.insert(VarSlot::Eager(val));
+                    return;
+                }
+                cur = env.parent;
+            } else {
+                break;
+            }
+        }
+        self.set_var(Self::GLOBAL_ENV, name, val);
+    }
+
+    /// Finds the environment id along the parent chain that owns `name` (`super_search = true` starts at parent).
+    ///
+    /// # Arguments
+    /// * `start_env` - Starting environment id.
+    /// * `name` - Variable name.
+    /// * `super_search` - When `true`, starts at `parent(start_env)` and falls back to `.GlobalEnv`.
+    ///
+    /// # Returns
+    /// Owning environment id.
+    #[must_use]
+    pub fn find_binding_env(&self, start_env: u32, name: &str, super_search: bool) -> u32 {
+        let mut cur = if super_search {
+            usize::try_from(start_env)
+                .ok()
+                .and_then(|i| self.envs.get(i))
+                .and_then(|e| e.parent)
+        } else {
+            Some(start_env)
+        };
+        while let Some(eid) = cur {
+            if super_search && (eid == Self::BASE_ENV || eid == Self::EMPTY_ENV) {
+                break;
+            }
+            let idx = usize::try_from(eid).unwrap_or(usize::MAX);
+            if let Some(env) = self.envs.get(idx) {
+                if env.bindings.contains_key(name) {
+                    return eid;
+                }
+                cur = env.parent;
+            } else {
+                break;
+            }
+        }
+        if super_search {
+            Self::GLOBAL_ENV
+        } else {
+            start_env
+        }
+    }
+
+    /// Checks `missing(name)` in `env_id` without forcing promises!
+    ///
+    /// # Arguments
+    /// * `env_id` - Frame environment id.
+    /// * `name` - Formal parameter symbol name.
+    ///
+    /// # Returns
+    /// `true` iff `name` is missing in `env_id`.
+    #[must_use]
+    pub fn is_var_missing(&self, env_id: u32, name: &str) -> bool {
+        let Some(env) = usize::try_from(env_id).ok().and_then(|i| self.envs.get(i)) else {
+            return false;
+        };
+        match env.bindings.get(name) {
+            Some(VarSlot::Missing) => true,
+            Some(VarSlot::Dots(d)) => d.is_empty(),
+            Some(VarSlot::Promise { pid, is_default }) => {
+                if *is_default {
+                    return true;
+                }
+                if let Some(PromiseEntry {
+                    expr: RVal::Symbol(outer_sym),
+                    env_id: p_env,
+                    ..
+                }) = usize::try_from(*pid)
+                    .ok()
+                    .and_then(|i| self.promises.get(i))
+                    && *p_env != env_id
+                {
+                    return self.is_var_missing(*p_env, outer_sym);
+                }
+                false
+            }
+            Some(VarSlot::Eager(_)) | None => false,
+        }
+    }
+
+    /// Looks up a callable (`Closure` or `Builtin`) without side effects if already eager (`None` if unbound).
+    ///
+    /// # Arguments
+    /// * `env_id` - Starting environment id.
+    /// * `name` - Function name.
+    ///
+    /// # Returns
+    /// `Some(RVal)` when an eager callable binding exists along the lexical chain.
+    #[must_use]
+    pub fn lookup_callable_opt(&self, env_id: u32, name: &str) -> Option<RVal> {
+        let mut cur = Some(env_id);
+        while let Some(eid) = cur {
+            let env = usize::try_from(eid).ok().and_then(|i| self.envs.get(i))?;
+            if let Some(VarSlot::Eager(v)) = env.bindings.get(name)
+                && matches!(v, RVal::Closure(_) | RVal::Builtin(_))
+            {
+                return Some(v.clone());
+            }
+            cur = env.parent;
+        }
+        None
+    }
+
+    /// Resolves `name` starting at `env_id`, forcing promises and optionally filtering to callables.
+    ///
+    /// # Arguments
+    /// * `env_id` - Starting environment id.
+    /// * `name` - Symbol name (including `..1`, `..2`, `.GlobalEnv`).
+    /// * `callable_only` - When `true`, skips non-function bindings (R's callable lookup rule!).
+    ///
+    /// # Returns
+    /// Resolved [`RVal`].
+    ///
+    /// # Errors
+    /// Returns [`EvalFlow::Error`] if `name` is unbound or missing with no default.
+    pub fn lookup_var(&mut self, env_id: u32, name: &str, callable_only: bool) -> FlowResult<RVal> {
+        if name == ".GlobalEnv" {
+            return Ok(RVal::Env(Self::GLOBAL_ENV));
+        }
+        if let Some(num_str) = name.strip_prefix("..")
+            && !num_str.is_empty()
+            && num_str.chars().all(|c| c.is_ascii_digit())
+            && let Ok(pos1) = num_str.parse::<usize>()
+        {
+            return self.eval_dot_elt(env_id, pos1);
+        }
+
+        let mut cur = Some(env_id);
+        while let Some(eid) = cur {
+            let slot_opt = usize::try_from(eid)
+                .ok()
+                .and_then(|i| self.envs.get(i))
+                .and_then(|e| e.bindings.get(name).cloned());
+            let parent_opt = usize::try_from(eid)
+                .ok()
+                .and_then(|i| self.envs.get(i))
+                .and_then(|e| e.parent);
+            if let Some(slot) = slot_opt {
+                match slot {
+                    VarSlot::Missing => {
+                        return Err(rt_err(format!(
+                            "argument \"{name}\" is missing, with no default"
+                        ))
+                        .into());
+                    }
+                    VarSlot::Dots(_) => {
+                        return Err(rt_err("'...' used in an incorrect context").into());
+                    }
+                    VarSlot::Eager(v) => {
+                        if !callable_only || matches!(v, RVal::Closure(_) | RVal::Builtin(_)) {
+                            return Ok(v);
+                        }
+                    }
+                    VarSlot::Promise { pid, .. } => {
+                        let forced = self.force_promise(pid)?;
+                        if !callable_only || matches!(forced, RVal::Closure(_) | RVal::Builtin(_)) {
+                            return Ok(forced);
+                        }
+                    }
+                }
+            }
+            cur = parent_opt;
+        }
+        Err(rt_err(format!("object '{name}' not found")).into())
+    }
+
+    /// Forces and returns the 1-based `n`-th `...` element (`...elt(n)` / `..N`).
+    ///
+    /// # Arguments
+    /// * `env_id` - Starting environment id.
+    /// * `n_one_based` - 1-based variadic index.
+    ///
+    /// # Returns
+    /// Forced `n`-th variadic argument [`RVal`].
+    ///
+    /// # Errors
+    /// Returns [`EvalFlow::Error`] if `...` is out of scope or `n` is out of bounds.
+    pub fn eval_dot_elt(&mut self, env_id: u32, n_one_based: usize) -> FlowResult<RVal> {
+        let dots = self.find_dots(env_id)?;
+        if n_one_based == 0 || n_one_based > dots.len() {
+            return Err(rt_err("the ... list contains fewer elements than requested").into());
+        }
+        let (_, pid) = dots
+            .get(n_one_based.saturating_sub(1))
+            .cloned()
+            .unwrap_or((None, u32::MAX));
+        self.force_promise(pid)
+    }
+
+    /// Locates the nearest `...` binding along `env_id`'s lexical chain without forcing promises.
+    ///
+    /// # Arguments
+    /// * `env_id` - Starting environment id.
+    ///
+    /// # Returns
+    /// Ordered `(optional_tag, promise_id)` pairs.
+    ///
+    /// # Errors
+    /// Returns [`EvalFlow::Error`] if `...` is not bound in any enclosing frame.
+    pub fn find_dots(&self, env_id: u32) -> FlowResult<Vec<(Option<String>, u32)>> {
+        let mut cur = Some(env_id);
+        while let Some(eid) = cur {
+            let Some(env) = usize::try_from(eid).ok().and_then(|i| self.envs.get(i)) else {
+                break;
+            };
+            if let Some(VarSlot::Dots(d)) = env.bindings.get("...") {
+                return Ok(d.clone());
+            }
+            cur = env.parent;
+        }
+        Err(rt_err("'...' used in an incorrect context").into())
+    }
+
+    /// Forces all `...` promises in `env_id` into `(Option<String>, RVal)` pairs.
+    ///
+    /// # Arguments
+    /// * `env_id` - Environment id.
+    ///
+    /// # Returns
+    /// Forced `(tag, RVal)` vector.
+    ///
+    /// # Errors
+    /// Propagates missing `...` or promise forcing errors.
+    pub fn expand_dots_values(&mut self, env_id: u32) -> FlowResult<Vec<(Option<String>, RVal)>> {
+        let dots = self.find_dots(env_id)?;
+        let mut out = Vec::with_capacity(dots.len());
+        for (tag, pid) in dots {
+            out.push((tag, self.force_promise(pid)?));
+        }
+        Ok(out)
+    }
+
+    /// Signals a list of static R warning strings in `env_id`.
+    ///
+    /// # Arguments
+    /// * `warns` - Warning messages.
+    /// * `env_id` - Active environment id.
+    ///
+    /// # Returns
+    /// `Ok(())` unless a handler performs a non-local transfer.
+    ///
+    /// # Errors
+    /// Propagates non-local handler jumps (`tryCatch`, `invokeRestart`, `stop`).
+    pub fn flush_warnings(&mut self, warns: Vec<&'static str>, env_id: u32) -> FlowResult<()> {
+        for msg in warns {
+            self.signal_warning(msg, env_id)?;
+        }
+        Ok(())
+    }
+
+    /// Signals an R `warning` condition wrapped in a `"muffleWarning"` restart.
+    ///
+    /// # Arguments
+    /// * `msg` - Warning message.
+    /// * `env_id` - Active environment id.
+    ///
+    /// # Returns
+    /// `Ok(())` when muffled or unhandled.
+    ///
+    /// # Errors
+    /// Propagates exiting handler jumps or errors thrown by calling handlers.
+    pub fn signal_warning(&mut self, msg: &str, env_id: u32) -> FlowResult<()> {
+        let cond = Self::make_condition_obj(
+            msg,
+            vec![
+                "simpleWarning".to_owned(),
+                "warning".to_owned(),
+                "condition".to_owned(),
+            ],
+        );
+        let rid = self.fresh_id();
+        self.restart_stack.push(RestartEntry {
+            id: rid,
+            name: "muffleWarning".to_owned(),
+            handler_fn: None,
+        });
+        let res = self.signal_condition(cond, false, env_id);
+        let _ = self.restart_stack.pop();
+        match res {
+            Ok(()) => Ok(()),
+            Err(EvalFlow::RestartJump { restart_id, .. }) if restart_id == rid => Ok(()),
+            Err(other) => Err(other),
+        }
+    }
+
+    /// Signals an R `message` condition wrapped in a `"muffleMessage"` restart.
+    ///
+    /// # Arguments
+    /// * `msg` - Message text (with trailing `\n` per R `simpleMessage` convention).
+    /// * `env_id` - Active environment id.
+    ///
+    /// # Returns
+    /// `Ok(())` when muffled or printed.
+    ///
+    /// # Errors
+    /// Propagates exiting handler jumps or errors thrown by calling handlers.
+    pub fn signal_message(&mut self, msg: &str, env_id: u32) -> FlowResult<()> {
+        let with_nl = if msg.ends_with('\n') {
+            msg.to_owned()
+        } else {
+            format!("{msg}\n")
+        };
+        let cond = Self::make_condition_obj(
+            with_nl,
+            vec![
+                "simpleMessage".to_owned(),
+                "message".to_owned(),
+                "condition".to_owned(),
+            ],
+        );
+        let rid = self.fresh_id();
+        self.restart_stack.push(RestartEntry {
+            id: rid,
+            name: "muffleMessage".to_owned(),
+            handler_fn: None,
+        });
+        let res = self.signal_condition(cond, false, env_id);
+        let _ = self.restart_stack.pop();
+        match res {
+            Ok(()) => Ok(()),
+            Err(EvalFlow::RestartJump { restart_id, .. }) if restart_id == rid => Ok(()),
+            Err(other) => Err(other),
+        }
+    }
+
+    /// Signals a structured condition object across `withCallingHandlers` and `tryCatch` frames.
+    ///
+    /// # Arguments
+    /// * `cond` - Condition `list` object.
+    /// * `is_error` - Whether unhandled completion must abort with `EvalFlow::Error`.
+    /// * `env_id` - Signal site environment id.
+    ///
+    /// # Returns
+    /// `Ok(())` for unhandled non-error conditions.
+    ///
+    /// # Errors
+    /// Returns [`EvalFlow::ExitingCatch`], [`EvalFlow::RestartJump`], or [`EvalFlow::Error`].
+    pub fn signal_condition(&mut self, cond: RVal, is_error: bool, env_id: u32) -> FlowResult<()> {
+        let cond_classes = self.class_of(&cond);
+        let mut popped = Vec::with_capacity(self.handler_stack.len());
+        while let Some(entry) = self.handler_stack.pop() {
+            match &entry {
+                HandlerEntry::Exiting { id, handlers } => {
+                    for cls in &cond_classes {
+                        if let Some(hfn) = handlers.get(cls).cloned() {
+                            let hid = *id;
+                            self.handler_stack.push(entry);
+                            self.handler_stack.extend(popped.into_iter().rev());
+                            return Err(EvalFlow::ExitingCatch {
+                                handler_id: hid,
+                                handler_fn: hfn,
+                                condition: cond,
+                            });
+                        }
+                    }
+                    popped.push(entry);
+                }
+                HandlerEntry::Calling {
+                    handlers,
+                    env_id: h_env,
+                } => {
+                    let h_env_val = *h_env;
+                    let matched_fn = cond_classes
+                        .iter()
+                        .find_map(|cls| handlers.get(cls).cloned());
+                    popped.push(entry);
+                    if let Some(hfn) = matched_fn {
+                        let call_res = self.invoke_evaluated_callable(
+                            hfn,
+                            vec![(None, cond.clone())],
+                            h_env_val,
+                        );
+                        if let Err(err_flow) = call_res {
+                            self.handler_stack.extend(popped.into_iter().rev());
+                            return Err(err_flow);
+                        }
+                    }
+                }
+            }
+        }
+        self.handler_stack.extend(popped.into_iter().rev());
+        let _ = env_id;
+        if is_error {
+            let msg = Self::extract_condition_message(&cond);
+            return Err(rt_err(if msg.is_empty() {
+                "error condition signaled".to_owned()
+            } else {
+                msg
+            })
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Coerces an `if`/`while` condition [`RVal`] to a strict scalar `bool` (R 4.2+ length-1 rule).
+    ///
+    /// # Arguments
+    /// * `cond` - Evaluated condition [`RVal`].
+    ///
+    /// # Returns
+    /// `true` or `false`.
+    ///
+    /// # Errors
+    /// Returns [`EvalFlow::Error`] on length `0`, length `> 1`, `NA`, or unconvertible types.
+    pub fn eval_scalar_cond(&self, cond: &RVal) -> FlowResult<bool> {
+        let lgls = to_lgl_vec(cond)?;
+        if lgls.is_empty() {
+            return Err(rt_err("argument is of length zero").into());
+        }
+        if lgls.len() > 1 {
+            return Err(rt_err("the condition has length > 1").into());
+        }
+        match lgls.first().copied().unwrap_or(RLogical::Na) {
+            RLogical::True => Ok(true),
+            RLogical::False => Ok(false),
+            RLogical::Na => Err(rt_err("missing value where TRUE/FALSE needed").into()),
+        }
+    }
+
+    /// Evaluates any homoiconic [`RVal`] in `env_id`.
+    ///
+    /// # Arguments
+    /// * `expr` - Expression or self-evaluating literal [`RVal`].
+    /// * `env_id` - Active lexical environment id.
+    ///
+    /// # Returns
+    /// [`EvalOutput`] pairing result value and visibility.
+    ///
+    /// # Errors
+    /// Propagates structured control transfers (`Return`, `Break`, `Next`, `ExitingCatch`, `RestartJump`, `Error`).
+    pub fn eval_expr(&mut self, expr: &RVal, env_id: u32) -> FlowResult {
+        match expr {
+            RVal::Symbol(s) => {
+                if s.is_empty() {
+                    return Err(rt_err("attempt to use zero-length variable name").into());
+                }
+                Ok(EvalOutput::vis(self.lookup_var(env_id, s, false)?))
+            }
+            RVal::MissingArg => Err(rt_err("argument is missing, with no default").into()),
+            RVal::Call(lc) => self.eval_call(expr, lc, env_id),
+            RVal::Null
+            | RVal::Atomic(_)
+            | RVal::CompactSeq(_, _)
+            | RVal::List(_)
+            | RVal::Closure(_)
+            | RVal::Builtin(_)
+            | RVal::Env(_)
+            | RVal::S4(_) => Ok(EvalOutput::vis(expr.clone())),
+        }
+    }
+
+    /// Evaluates a [`LangCall`] (`special forms` first, then general callable invocation).
+    ///
+    /// # Arguments
+    /// * `full_call_val` - Full [`RVal::Call`] for `sys.call()`.
+    /// * `lc` - [`LangCall`] payload.
+    /// * `env_id` - Active environment id.
+    ///
+    /// # Returns
+    /// [`EvalOutput`].
+    ///
+    /// # Errors
+    /// Propagates evaluation flows.
+    #[allow(clippy::too_many_lines)]
+    fn eval_call(&mut self, full_call_val: &RVal, lc: &LangCall, env_id: u32) -> FlowResult {
+        if let RVal::Symbol(op) = &lc.head {
+            match op.as_str() {
+                "{" => {
+                    let mut last = EvalOutput::vis(RVal::Null);
+                    for (_, stmt) in &lc.args {
+                        let _ = core::mem::replace(&mut last.value, RVal::Null);
+                        last = self.eval_expr(stmt, env_id)?;
+                    }
+                    return Ok(last);
+                }
+                "(" => {
+                    let inner = lc.args.first().map_or(&RVal::Null, |(_, v)| v);
+                    let out = self.eval_expr(inner, env_id)?;
+                    return Ok(EvalOutput::vis(out.value));
+                }
+                "if" => {
+                    let c_expr = lc.args.first().map_or(&RVal::Null, |(_, v)| v);
+                    let t_expr = lc.args.get(1).map_or(&RVal::Null, |(_, v)| v);
+                    let c_val = self.eval_expr(c_expr, env_id)?.value;
+                    if self.eval_scalar_cond(&c_val)? {
+                        return self.eval_expr(t_expr, env_id);
+                    }
+                    if let Some((_, e_expr)) = lc.args.get(2) {
+                        return self.eval_expr(e_expr, env_id);
+                    }
+                    return Ok(EvalOutput::invis(RVal::Null));
+                }
+                "while" => {
+                    let c_expr = lc.args.first().map_or(&RVal::Null, |(_, v)| v);
+                    let b_expr = lc.args.get(1).map_or(&RVal::Null, |(_, v)| v);
+                    loop {
+                        let c_val = self.eval_expr(c_expr, env_id)?.value;
+                        if !self.eval_scalar_cond(&c_val)? {
+                            break;
+                        }
+                        match self.eval_expr(b_expr, env_id) {
+                            Ok(_) | Err(EvalFlow::Next) => {}
+                            Err(EvalFlow::Break) => break,
+                            Err(other) => return Err(other),
+                        }
+                    }
+                    return Ok(EvalOutput::invis(RVal::Null));
+                }
+                "repeat" => {
+                    let b_expr = lc.args.first().map_or(&RVal::Null, |(_, v)| v);
+                    loop {
+                        match self.eval_expr(b_expr, env_id) {
+                            Ok(_) | Err(EvalFlow::Next) => {}
+                            Err(EvalFlow::Break) => break,
+                            Err(other) => return Err(other),
+                        }
+                    }
+                    return Ok(EvalOutput::invis(RVal::Null));
+                }
+                "for" => return self.eval_for_loop(&lc.args, env_id),
+                "break" => return Err(EvalFlow::Break),
+                "next" => return Err(EvalFlow::Next),
+                "return" => {
+                    let val = if let Some((_, a0)) = lc.args.first() {
+                        self.eval_expr(a0, env_id)?
+                    } else {
+                        EvalOutput::vis(RVal::Null)
+                    };
+                    return Err(EvalFlow::Return(val));
+                }
+                "function" => return Ok(self.eval_function_def(&lc.args, env_id)),
+                "<-" | ":=" | "=" => {
+                    return self.eval_assignment(&lc.args, false, env_id);
+                }
+                "<<-" => {
+                    return self.eval_assignment(&lc.args, true, env_id);
+                }
+                "&&" | "||" => return self.eval_short_circuit_logic(op, &lc.args, env_id),
+                "~" => {
+                    let mut f_val = full_call_val.clone();
+                    let mut dummy: u64 = 0;
+                    let _ = f_val.attrs_mut(&mut dummy).map(|at| {
+                        at.class = Some(vec!["formula".to_owned()]);
+                        at.custom
+                            .insert(".Environment".to_owned(), RVal::Env(env_id));
+                    });
+                    return Ok(EvalOutput::vis(f_val));
+                }
+                "::" | ":::" => return self.eval_namespace_op(&lc.args),
+                "$" => return self.eval_dollar_op(&lc.args, env_id),
+                "@" => return self.eval_slot_op(&lc.args, env_id),
+                "quote" => {
+                    let q = lc.args.first().map_or(RVal::MissingArg, |(_, v)| v.clone());
+                    return Ok(EvalOutput::vis(q));
+                }
+                "expression" => {
+                    let elems = lc.args.iter().map(|(_, v)| v.clone()).collect();
+                    return Ok(EvalOutput::vis(RVal::List(Rc::new(
+                        crate::value::ListBox {
+                            elems,
+                            is_pairlist: false,
+                            is_expr_vec: true,
+                            attrs: crate::value::RAttrs::default(),
+                        },
+                    ))));
+                }
+                "substitute" => return self.eval_substitute_special(&lc.args, env_id),
+                "bquote" => return self.eval_bquote_special(&lc.args, env_id),
+                "missing" => return self.eval_missing_special(&lc.args, env_id),
+                "on.exit" => return self.eval_on_exit_special(&lc.args, env_id),
+                "switch" => return self.eval_switch_special(&lc.args, env_id),
+                "tryCatch" => return self.eval_try_catch_special(&lc.args, env_id),
+                "withCallingHandlers" => {
+                    return self.eval_with_calling_handlers(&lc.args, env_id);
+                }
+                "withRestarts" => return self.eval_with_restarts(&lc.args, env_id),
+                "suppressWarnings" => return self.eval_suppress(&lc.args, true, env_id),
+                "suppressMessages" => return self.eval_suppress(&lc.args, false, env_id),
+                "evalq" => return self.eval_evalq_special(&lc.args, env_id),
+                "local" => return self.eval_local_special(&lc.args, env_id),
+                "withVisible" => {
+                    let e = lc.args.first().map_or(&RVal::Null, |(_, v)| v);
+                    let out = self.eval_expr(e, env_id)?;
+                    return Ok(EvalOutput::vis(RVal::list_with_names(
+                        vec![out.value, RVal::scalar_bool(out.visible)],
+                        Some(vec![Some("value".to_owned()), Some("visible".to_owned())]),
+                    )));
+                }
+                "delayedAssign" => return self.eval_delayed_assign(&lc.args, env_id),
+                _ => {}
+            }
+        }
+
+        let callee = match &lc.head {
+            RVal::Symbol(fname) => self.lookup_var(env_id, fname, true)?,
+            RVal::Null
+            | RVal::MissingArg
+            | RVal::Atomic(_)
+            | RVal::CompactSeq(..)
+            | RVal::List(_)
+            | RVal::Call(_)
+            | RVal::Closure(_)
+            | RVal::Builtin(_)
+            | RVal::Env(_)
+            | RVal::S4(_) => self.eval_expr(&lc.head, env_id)?.value,
+        };
+        self.invoke_raw_call(&callee, &lc.args, full_call_val, env_id)
+    }
+
+    /// Evaluates `for (var in seq) body` with `O(1)` `CompactSeqDesc` iteration and empty-seq `NULL` binding!
+    ///
+    /// # Arguments
+    /// * `args` - `[Symbol(var), seq_expr, body_expr]`.
+    /// * `env_id` - Active environment id.
+    ///
+    /// # Returns
+    /// `EvalOutput::invis(RVal::Null)`.
+    ///
+    /// # Errors
+    /// Propagates non-loop control transfers.
+    fn eval_for_loop(&mut self, args: &[(Option<String>, RVal)], env_id: u32) -> FlowResult {
+        let Some((_, RVal::Symbol(vname))) = args.first() else {
+            return Err(rt_err("invalid 'for' loop variable").into());
+        };
+        let seq_expr = args.get(1).map_or(&RVal::Null, |(_, v)| v);
+        let body_expr = args.get(2).map_or(&RVal::Null, |(_, v)| v);
+        let snap = self.eval_expr(seq_expr, env_id)?.value;
+
+        if snap.r_len_u64() == 0 {
+            self.set_var(env_id, vname.clone(), RVal::Null);
+            return Ok(EvalOutput::invis(RVal::Null));
+        }
+
+        // O(1) CompactSeq iteration without allocating a heap vector!
+        if let RVal::CompactSeq(seq, _) = snap {
+            for k in 0..seq.len {
+                let raw_v = seq.get_zero_based(k).unwrap_or(0);
+                let elem = if let Ok(v32) = i32::try_from(raw_v)
+                    && let Some(ri) = RInteger::from_finite_i32(v32)
+                {
+                    RVal::scalar_int(ri)
+                } else {
+                    RVal::scalar_dbl(rook_core::RDouble::from_f64(
+                        raw_v.to_string().parse::<f64>().unwrap_or(0.0),
+                    ))
+                };
+                self.set_var(env_id, vname.clone(), elem);
+                match self.eval_expr(body_expr, env_id) {
+                    Ok(_) | Err(EvalFlow::Next) => {}
+                    Err(EvalFlow::Break) => break,
+                    Err(other) => return Err(other),
+                }
+            }
+            return Ok(EvalOutput::invis(RVal::Null));
+        }
+
+        let elems = to_list_elems(&snap).unwrap_or_default();
+        for elem in elems {
+            self.set_var(env_id, vname.clone(), elem);
+            match self.eval_expr(body_expr, env_id) {
+                Ok(_) | Err(EvalFlow::Next) => {}
+                Err(EvalFlow::Break) => break,
+                Err(other) => return Err(other),
+            }
+        }
+        Ok(EvalOutput::invis(RVal::Null))
+    }
+
+    /// Evaluates `function(formals_pairlist, body)` into a [`RVal::Closure`].
+    ///
+    /// # Arguments
+    /// * `args` - `[formals_pairlist, body_expr]`.
+    /// * `env_id` - Enclosing lexical environment id.
+    ///
+    /// # Returns
+    /// Visible [`RVal::Closure`].
+    fn eval_function_def(&mut self, args: &[(Option<String>, RVal)], env_id: u32) -> EvalOutput {
+        let mut params = Vec::new();
+        if let Some((_, RVal::List(lb))) = args.first() {
+            for (i, def_expr) in lb.elems.iter().enumerate() {
+                let pname = lb
+                    .attrs
+                    .names
+                    .as_ref()
+                    .and_then(|n| n.get(i))
+                    .and_then(Option::as_deref)
+                    .unwrap_or("")
+                    .to_owned();
+                let is_dots = pname == "...";
+                let default_expr = if matches!(def_expr, RVal::MissingArg) {
+                    None
+                } else {
+                    Some(def_expr.clone())
+                };
+                params.push(FormalSpec {
+                    name: pname,
+                    default_expr,
+                    is_dots,
+                });
+            }
+        }
+        let body = args.get(1).map_or(RVal::Null, |(_, b)| b.clone());
+        let id = self.fresh_id();
+        EvalOutput::vis(RVal::Closure(Rc::new(ClosureVal {
+            id,
+            params,
+            body,
+            env_id,
+        })))
+    }
+
+    /// Evaluates scalar short-circuit `&&` and `||` (Kleene short-circuit: RHS skipped when determined!).
+    ///
+    /// # Arguments
+    /// * `op` - `"&&"` or `"||"`.
+    /// * `args` - `[lhs_expr, rhs_expr]`.
+    /// * `env_id` - Active environment id.
+    ///
+    /// # Returns
+    /// Scalar logical [`EvalOutput`].
+    ///
+    /// # Errors
+    /// Returns [`EvalFlow::Error`] on non-scalar logical operands (`length != 1`).
+    fn eval_short_circuit_logic(
+        &mut self,
+        op: &str,
+        args: &[(Option<String>, RVal)],
+        env_id: u32,
+    ) -> FlowResult {
+        let l_expr = args.first().map_or(&RVal::Null, |(_, v)| v);
+        let r_expr = args.get(1).map_or(&RVal::Null, |(_, v)| v);
+        let lv = to_lgl_vec(&self.eval_expr(l_expr, env_id)?.value)?;
+        if lv.len() != 1 {
+            return Err(rt_err("'length(x) = 0 or > 1' in coercion to 'logical(1)'").into());
+        }
+        let a = lv.first().copied().unwrap_or(RLogical::Na);
+        if op == "&&" && a == RLogical::False {
+            return Ok(EvalOutput::vis(RVal::scalar_lgl(RLogical::False)));
+        }
+        if op == "||" && a == RLogical::True {
+            return Ok(EvalOutput::vis(RVal::scalar_lgl(RLogical::True)));
+        }
+        let rv = to_lgl_vec(&self.eval_expr(r_expr, env_id)?.value)?;
+        if rv.len() != 1 {
+            return Err(rt_err("'length(x) = 0 or > 1' in coercion to 'logical(1)'").into());
+        }
+        let b = rv.first().copied().unwrap_or(RLogical::Na);
+        let res = if op == "&&" {
+            a.kleene_and(b)
+        } else {
+            a.kleene_or(b)
+        };
+        Ok(EvalOutput::vis(RVal::scalar_lgl(res)))
+    }
+
+    /// Evaluates `pkg::member` / `pkg:::member` (`base::*` resolves in `BASE_ENV`; unknown packages error!).
+    ///
+    /// # Arguments
+    /// * `args` - `[Symbol(pkg), Symbol(member)]`.
+    ///
+    /// # Returns
+    /// Exported [`EvalOutput`].
+    ///
+    /// # Errors
+    /// Returns [`EvalFlow::Error`] if `pkg` is not installed (`rlang`, `vctrs`, etc.) or `member` is missing.
+    fn eval_namespace_op(&mut self, args: &[(Option<String>, RVal)]) -> FlowResult {
+        let pkg = match args.first().map(|(_, v)| v) {
+            Some(RVal::Symbol(s)) => s.clone(),
+            Some(v) => to_chr_vec(v)?
+                .first()
+                .cloned()
+                .flatten()
+                .unwrap_or_default(),
+            None => String::new(),
+        };
+        let mem = match args.get(1).map(|(_, v)| v) {
+            Some(RVal::Symbol(s)) => s.clone(),
+            Some(v) => to_chr_vec(v)?
+                .first()
+                .cloned()
+                .flatten()
+                .unwrap_or_default(),
+            None => String::new(),
+        };
+        if pkg == "base" || pkg == "methods" {
+            return Ok(EvalOutput::vis(self.lookup_var(
+                Self::BASE_ENV,
+                &mem,
+                false,
+            )?));
+        }
+        Err(rt_err(format!("there is no package called '{pkg}'")).into())
+    }
+
+    /// Evaluates `base$field` (S3 `$.<cls>` internal generic, exact on `Env`, partial prefix on `List`, error on atomic!).
+    ///
+    /// # Arguments
+    /// * `args` - `[base_expr, field_sym_or_str]`.
+    /// * `env_id` - Active environment id.
+    ///
+    /// # Returns
+    /// Extracted [`EvalOutput`].
+    ///
+    /// # Errors
+    /// Returns [`EvalFlow::Error`] when `$` is applied to an unclassed atomic vector.
+    fn eval_dollar_op(&mut self, args: &[(Option<String>, RVal)], env_id: u32) -> FlowResult {
+        let base_expr = args.first().map_or(&RVal::Null, |(_, v)| v);
+        let field_name = match args.get(1).map(|(_, v)| v) {
+            Some(RVal::Symbol(s)) => s.clone(),
+            Some(v) => to_chr_vec(v)?
+                .first()
+                .cloned()
+                .flatten()
+                .unwrap_or_default(),
+            None => String::new(),
+        };
+        let base = self.eval_expr(base_expr, env_id)?.value;
+
+        if base.is_object()
+            && !matches!(base, RVal::S4(_))
+            && let Some((mname, mfn, rem)) = self.find_s3_op_or_group("$", None, &base, env_id)
+        {
+            let ctx = S3ActiveContext {
+                generic: "$".to_owned(),
+                method_name: mname,
+                remaining_classes: rem,
+                forwarded_args: vec![(None, base), (None, RVal::scalar_str(field_name))],
+                search_env: env_id,
+            };
+            return self.invoke_s3_method_with_ctx(mfn, ctx);
+        }
+
+        match base {
+            RVal::Null => Ok(EvalOutput::vis(RVal::Null)),
+            RVal::Env(eid) => {
+                // Exact match ONLY, no inheritance (`inherits = FALSE`)!
+                let has_exact = usize::try_from(eid)
+                    .ok()
+                    .and_then(|i| self.envs.get(i))
+                    .is_some_and(|e| e.bindings.contains_key(&field_name));
+                if has_exact {
+                    Ok(EvalOutput::vis(self.lookup_var(eid, &field_name, false)?))
+                } else {
+                    Ok(EvalOutput::vis(RVal::Null))
+                }
+            }
+            RVal::List(lb) => {
+                if let Some(elem) = lb
+                    .attrs
+                    .names
+                    .as_deref()
+                    .and_then(|nms| match_name_index(nms, &field_name, false))
+                    .and_then(|pos| lb.elems.get(pos))
+                {
+                    return Ok(EvalOutput::vis(elem.clone()));
+                }
+                Ok(EvalOutput::vis(RVal::Null))
+            }
+            RVal::MissingArg
+            | RVal::Symbol(_)
+            | RVal::Atomic(_)
+            | RVal::CompactSeq(..)
+            | RVal::Call(_)
+            | RVal::Closure(_)
+            | RVal::Builtin(_)
+            | RVal::S4(_) => Err(rt_err("$ operator is invalid for atomic vectors").into()),
+        }
+    }
+
+    /// Evaluates `obj@slot` S4 slot extraction.
+    ///
+    /// # Arguments
+    /// * `args` - `[obj_expr, slot_sym]`.
+    /// * `env_id` - Active environment id.
+    ///
+    /// # Returns
+    /// Slot value [`EvalOutput`].
+    ///
+    /// # Errors
+    /// Returns [`EvalFlow::Error`] if `obj` is not S4 or `slot` does not exist.
+    fn eval_slot_op(&mut self, args: &[(Option<String>, RVal)], env_id: u32) -> FlowResult {
+        let obj_expr = args.first().map_or(&RVal::Null, |(_, v)| v);
+        let sname = match args.get(1).map(|(_, v)| v) {
+            Some(RVal::Symbol(s)) => s.clone(),
+            Some(v) => to_chr_vec(v)?
+                .first()
+                .cloned()
+                .flatten()
+                .unwrap_or_default(),
+            None => String::new(),
+        };
+        let obj = self.eval_expr(obj_expr, env_id)?.value;
+        let RVal::S4(s4) = obj else {
+            return Err(rt_err("trying to get slot from an object of a basic class").into());
+        };
+        let Some(val) = s4.slots.get(&sname) else {
+            return Err(rt_err(format!("no slot of name \"{sname}\" for this object")).into());
+        };
+        Ok(EvalOutput::vis(val.clone()))
+    }
+
+    /// Evaluates `<-` / `<<-` including single-owner zero-copy mutations and GNU R's nested replacement rule.
+    ///
+    /// # Arguments
+    /// * `args` - `[lhs_target, rhs_expr]`.
+    /// * `is_super` - `true` for `<<-`, `false` for `<-`.
+    /// * `env_id` - Active environment id.
+    ///
+    /// # Returns
+    /// Invisible `rhs` value (`EvalOutput::invis(rhs)`).
+    ///
+    /// # Errors
+    /// Propagates evaluation or invalid-target errors.
+    fn eval_assignment(
+        &mut self,
+        args: &[(Option<String>, RVal)],
+        is_super: bool,
+        env_id: u32,
+    ) -> FlowResult {
+        let lhs = args.first().map_or(&RVal::Null, |(_, v)| v);
+        let rhs_expr = args.get(1).map_or(&RVal::Null, |(_, v)| v);
+        let rhs_val = self.eval_expr(rhs_expr, env_id)?.value;
+        self.assign_to_target(lhs, rhs_val.clone(), is_super, env_id)?;
+        Ok(EvalOutput::invis(rhs_val))
+    }
+
+    /// Recursively assigns `rhs_val` into `lhs` (`Symbol`, string name, or complex replacement `Call`).
+    ///
+    /// # Arguments
+    /// * `lhs` - Target expression.
+    /// * `rhs_val` - Already-evaluated RHS value.
+    /// * `is_super` - `true` for `<<-` at the base variable binding.
+    /// * `env_id` - Active caller environment id.
+    ///
+    /// # Returns
+    /// `Ok(())` once the base binding or environment is mutated.
+    ///
+    /// # Errors
+    /// Propagates setter or invalid-LHS errors.
+    #[allow(clippy::too_many_lines)]
+    fn assign_to_target(
+        &mut self,
+        lhs: &RVal,
+        rhs_val: RVal,
+        is_super: bool,
+        env_id: u32,
+    ) -> FlowResult<()> {
+        match lhs {
+            RVal::Symbol(name) => {
+                if is_super {
+                    self.super_set_var(env_id, name.clone(), rhs_val);
+                } else {
+                    self.set_var(env_id, name.clone(), rhs_val);
+                }
+                Ok(())
+            }
+            RVal::Atomic(vb) => {
+                if let AtomicStorage::Character(chrs) = &vb.storage
+                    && let [Some(name)] = chrs.as_slice()
+                {
+                    if is_super {
+                        self.super_set_var(env_id, name.clone(), rhs_val);
+                    } else {
+                        self.set_var(env_id, name.clone(), rhs_val);
+                    }
+                    return Ok(());
+                }
+                Err(rt_err("invalid (do_set) left-hand side to assignment").into())
+            }
+            RVal::Call(lc) => {
+                let RVal::Symbol(ref fn_name) = lc.head else {
+                    return Err(rt_err("invalid function in complex assignment").into());
+                };
+                let Some((_, inner_target)) = lc.args.first() else {
+                    return Err(rt_err("invalid complex assignment target").into());
+                };
+                let extra_raw = lc.args.get(1..).unwrap_or_default();
+
+                // Environment `env$key <- rhs` mutates `Env` directly without rebinding `env`!
+                if fn_name == "$" {
+                    let recv = self.eval_expr(inner_target, env_id)?.value;
+                    if let RVal::Env(eid) = recv {
+                        let key = match extra_raw.first().map(|(_, v)| v) {
+                            Some(RVal::Symbol(s)) => s.clone(),
+                            Some(v) => to_chr_vec(v)?
+                                .first()
+                                .cloned()
+                                .flatten()
+                                .unwrap_or_default(),
+                            None => String::new(),
+                        };
+                        self.set_var(eid, key, rhs_val);
+                        return Ok(());
+                    }
+                }
+
+                // Single-owner zero-copy in-place fast path when `inner_target` is a plain `Symbol`!
+                if let RVal::Symbol(var_name) = inner_target
+                    && matches!(fn_name.as_str(), "[" | "[[" | "$" | "@")
+                {
+                    let target_env = self.find_binding_env(env_id, var_name, is_super);
+                    // Force if currently a promise before taking unique ownership
+                    let current_peek = self.lookup_var(target_env, var_name, false)?;
+                    let setter_name = format!("{fn_name}<-");
+                    let has_s3_setter = current_peek.is_object()
+                        && !matches!(current_peek, RVal::S4(_))
+                        && self
+                            .find_s3_op_or_group(&setter_name, None, &current_peek, env_id)
+                            .is_some();
+                    drop(current_peek);
+
+                    if !has_s3_setter {
+                        // Evaluate extra arguments BEFORE taking `var_name` out of its env slot!
+                        let eval_extras: Vec<RVal> = if fn_name == "$" || fn_name == "@" {
+                            let key = match extra_raw.first().map(|(_, v)| v) {
+                                Some(RVal::Symbol(s)) => s.clone(),
+                                Some(v) => to_chr_vec(&self.eval_expr(v, env_id)?.value)?
+                                    .first()
+                                    .cloned()
+                                    .flatten()
+                                    .unwrap_or_default(),
+                                None => String::new(),
+                            };
+                            vec![RVal::scalar_str(key)]
+                        } else {
+                            let mut ex = Vec::with_capacity(extra_raw.len());
+                            for (_, ea) in extra_raw {
+                                if matches!(ea, RVal::MissingArg) {
+                                    ex.push(RVal::MissingArg);
+                                } else {
+                                    ex.push(self.eval_expr(ea, env_id)?.value);
+                                }
+                            }
+                            ex
+                        };
+
+                        // Take `var_name` out of `target_env` so `Rc::strong_count == 1` when unaliased!
+                        let mut owned_val = self
+                            .take_eager_var(target_env, var_name)
+                            .unwrap_or(RVal::Null);
+                        let mut warns = Vec::new();
+                        let mut res_err: Option<EvalFlow> = None;
+                        match fn_name.as_str() {
+                            "[" => {
+                                if let Err(e) = apply_subassign_single(
+                                    &mut owned_val,
+                                    &eval_extras,
+                                    &rhs_val,
+                                    &mut self.cow_copies,
+                                    &mut warns,
+                                ) {
+                                    res_err = Some(e.into());
+                                }
+                            }
+                            "[[" | "$" => {
+                                let idx0 = eval_extras.first().unwrap_or(&RVal::Null);
+                                if let Err(e) = apply_subassign_double(
+                                    &mut owned_val,
+                                    idx0,
+                                    &rhs_val,
+                                    &mut self.cow_copies,
+                                    &mut warns,
+                                ) {
+                                    res_err = Some(e.into());
+                                }
+                            }
+                            _ => {
+                                let sname = eval_extras
+                                    .first()
+                                    .and_then(|v| to_chr_vec(v).ok())
+                                    .and_then(|v| v.first().cloned().flatten())
+                                    .unwrap_or_default();
+                                if let Err(e) =
+                                    self.apply_s4_slot_assign(&mut owned_val, &sname, rhs_val)
+                                {
+                                    res_err = Some(e);
+                                }
+                            }
+                        }
+                        self.set_var(target_env, var_name.clone(), owned_val);
+                        if let Some(err) = res_err {
+                            return Err(err);
+                        }
+                        self.flush_warnings(warns, env_id)?;
+                        return Ok(());
+                    }
+                }
+
+                // General GNU R nested / setter-function replacement:
+                // 1. Evaluate `cur_inner <- eval(inner_target)`
+                // 2. Call `<fn_name><-(cur_inner, extra_args..., value = rhs_val)`
+                // 3. Recursively `assign_to_target(inner_target, updated_inner)`
+                let cur_inner = self.eval_expr(inner_target, env_id)?.value;
+                let setter_sym = format!("{fn_name}<-");
+                let setter_fn = self.lookup_var(env_id, &setter_sym, true)?;
+                let mut setter_args = Vec::with_capacity(extra_raw.len().saturating_add(2));
+                setter_args.push((None, cur_inner));
+                if fn_name == "$" || fn_name == "@" {
+                    let key = match extra_raw.first().map(|(_, v)| v) {
+                        Some(RVal::Symbol(s)) => RVal::scalar_str(s.clone()),
+                        Some(other) => other.clone(),
+                        None => RVal::scalar_str(""),
+                    };
+                    setter_args.push((None, key));
+                } else {
+                    for (t, ea) in extra_raw {
+                        if matches!(ea, RVal::MissingArg) {
+                            setter_args.push((t.clone(), RVal::MissingArg));
+                        } else {
+                            setter_args.push((t.clone(), self.eval_expr(ea, env_id)?.value));
+                        }
+                    }
+                }
+                setter_args.push((Some("value".to_owned()), rhs_val));
+                let updated = self
+                    .invoke_evaluated_callable(setter_fn, setter_args, env_id)?
+                    .value;
+                self.assign_to_target(inner_target, updated, is_super, env_id)
+            }
+            RVal::Null
+            | RVal::MissingArg
+            | RVal::CompactSeq(..)
+            | RVal::List(_)
+            | RVal::Closure(_)
+            | RVal::Builtin(_)
+            | RVal::Env(_)
+            | RVal::S4(_) => Err(rt_err("invalid (do_set) left-hand side to assignment").into()),
+        }
+    }
+
+    /// Removes `name` from `env_id` (promoting forced promises to eager) so single-owner `Rc` has `strong_count == 1`.
+    ///
+    /// # Arguments
+    /// * `env_id` - Owning environment id.
+    /// * `name` - Variable name.
+    ///
+    /// # Returns
+    /// Uniquely detached [`RVal`].
+    ///
+    /// # Errors
+    /// Propagates missing-variable or promise errors.
+    fn take_eager_var(&mut self, env_id: u32, name: &str) -> FlowResult<RVal> {
+        let taken = usize::try_from(env_id)
+            .ok()
+            .and_then(|i| self.envs.get_mut(i))
+            .and_then(|env| {
+                matches!(env.bindings.get(name), Some(VarSlot::Eager(_)))
+                    .then(|| env.bindings.remove(name))
+                    .flatten()
+            });
+        if let Some(VarSlot::Eager(v)) = taken {
+            return Ok(v);
+        }
+        self.lookup_var(env_id, name, false)
+    }
+
+    /// Mutates S4 slot `sname` on `target` after validating declared slot class.
+    ///
+    /// # Arguments
+    /// * `target` - Mutable [`RVal::S4`].
+    /// * `sname` - Slot name.
+    /// * `val` - New slot value.
+    ///
+    /// # Returns
+    /// `Ok(())` on valid assignment.
+    ///
+    /// # Errors
+    /// Returns [`EvalFlow::Error`] on non-S4 objects, unknown slots, or invalid slot types.
+    pub fn apply_s4_slot_assign(
+        &mut self,
+        target: &mut RVal,
+        sname: &str,
+        val: RVal,
+    ) -> FlowResult<()> {
+        let RVal::S4(rc) = target else {
+            return Err(rt_err("object is not an S4 instance").into());
+        };
+        let class_name = rc.class_name.clone();
+        let Some(schema) = self.s4_all_slots(&class_name) else {
+            return Err(rt_err("unknown S4 class").into());
+        };
+        let Some(expected_cls) = schema.get(sname) else {
+            return Err(rt_err(format!("'{sname}' is not a slot in class '{class_name}'")).into());
+        };
+        if !self.s4_value_matches_class(&val, expected_cls) {
+            return Err(rt_err(format!(
+                "assignment of an object of class '{}' is not valid for slot '{sname}'",
+                self.class_of(&val)
+                    .first()
+                    .map_or("unknown", String::as_str)
+            ))
+            .into());
+        }
+        if Rc::strong_count(rc) > 1 {
+            self.cow_copies = self.cow_copies.saturating_add(1);
+        }
+        let s4: &mut S4Box = Rc::make_mut(rc);
+        s4.slots.insert(sname.to_owned(), val);
+        Ok(())
+    }
+
+    /// Evaluates `substitute(expr, env)` (`NO` substitution when `env` is `.GlobalEnv`!).
+    ///
+    /// # Arguments
+    /// * `args` - `[expr, optional_env]`.
+    /// * `env_id` - Active caller environment id.
+    ///
+    /// # Returns
+    /// Substituted homoiconic [`EvalOutput`].
+    ///
+    /// # Errors
+    /// Propagates invalid `env` argument errors.
+    fn eval_substitute_special(
+        &mut self,
+        args: &[(Option<String>, RVal)],
+        env_id: u32,
+    ) -> FlowResult {
+        let expr = args.first().map_or(&RVal::Null, |(_, v)| v);
+        let sub_target = if let Some((_, e_arg)) = args.get(1) {
+            self.eval_expr(e_arg, env_id)?.value
+        } else {
+            RVal::Env(env_id)
+        };
+        if sub_target == RVal::Env(Self::GLOBAL_ENV) {
+            return Ok(EvalOutput::vis(expr.clone()));
+        }
+        Ok(EvalOutput::vis(self.substitute_walk(expr, &sub_target)))
+    }
+
+    /// Walks `expr` performing `substitute` against `sub_target` (`Env` or named `List`) without forcing promises!
+    ///
+    /// # Arguments
+    /// * `expr` - Expression node.
+    /// * `sub_target` - Non-global [`RVal::Env`] or [`RVal::List`].
+    ///
+    /// # Returns
+    /// Substituted [`RVal`].
+    fn substitute_walk(&self, expr: &RVal, sub_target: &RVal) -> RVal {
+        match expr {
+            RVal::Symbol(s) => match sub_target {
+                RVal::Env(eid) => {
+                    let Some(env) = usize::try_from(*eid).ok().and_then(|i| self.envs.get(i))
+                    else {
+                        return expr.clone();
+                    };
+                    match env.bindings.get(s) {
+                        Some(VarSlot::Eager(v)) => v.clone(),
+                        Some(VarSlot::Promise { pid, .. }) => usize::try_from(*pid)
+                            .ok()
+                            .and_then(|i| self.promises.get(i))
+                            .map_or(expr, |p| &p.expr)
+                            .clone(),
+                        Some(VarSlot::Missing) => RVal::Symbol(String::new()),
+                        Some(VarSlot::Dots(_)) | None => expr.clone(),
+                    }
+                }
+                RVal::List(lb) => {
+                    if let Some(val) = lb
+                        .attrs
+                        .names
+                        .as_ref()
+                        .and_then(|nms| nms.iter().position(|n| n.as_deref() == Some(s.as_str())))
+                        .and_then(|pos| lb.elems.get(pos))
+                    {
+                        return val.clone();
+                    }
+                    expr.clone()
+                }
+                RVal::Null
+                | RVal::MissingArg
+                | RVal::Symbol(_)
+                | RVal::Atomic(_)
+                | RVal::CompactSeq(..)
+                | RVal::Call(_)
+                | RVal::Closure(_)
+                | RVal::Builtin(_)
+                | RVal::S4(_) => expr.clone(),
+            },
+            RVal::Call(lc) => {
+                let new_head = self.substitute_walk(&lc.head, sub_target);
+                let mut new_args = Vec::with_capacity(lc.args.len());
+                for (tag, a) in &lc.args {
+                    if matches!(a, RVal::Symbol(sym) if sym == "...")
+                        && let RVal::Env(eid) = sub_target
+                        && let Some(env) = usize::try_from(*eid).ok().and_then(|i| self.envs.get(i))
+                        && let Some(VarSlot::Dots(dots)) = env.bindings.get("...")
+                    {
+                        new_args.extend(dots.iter().filter_map(|(dtag, dpid)| {
+                            usize::try_from(*dpid)
+                                .ok()
+                                .and_then(|i| self.promises.get(i))
+                                .map(|p| (dtag.clone(), p.expr.clone()))
+                        }));
+                        continue;
+                    }
+                    new_args.push((tag.clone(), self.substitute_walk(a, sub_target)));
+                }
+                RVal::make_call(new_head, new_args)
+            }
+            RVal::Null
+            | RVal::MissingArg
+            | RVal::Atomic(_)
+            | RVal::CompactSeq(..)
+            | RVal::List(_)
+            | RVal::Closure(_)
+            | RVal::Builtin(_)
+            | RVal::Env(_)
+            | RVal::S4(_) => expr.clone(),
+        }
+    }
+
+    /// Evaluates `bquote(expr, where = parent.frame(), splice = FALSE)`.
+    ///
+    /// # Arguments
+    /// * `args` - Call arguments.
+    /// * `env_id` - Active environment id.
+    ///
+    /// # Returns
+    /// Quasiquoted [`EvalOutput`].
+    ///
+    /// # Errors
+    /// Propagates errors inside `.()` / `..()` unquotes.
+    fn eval_bquote_special(&mut self, args: &[(Option<String>, RVal)], env_id: u32) -> FlowResult {
+        let Some((_, expr)) = args.first() else {
+            return Err(rt_err("argument 'expr' is missing").into());
+        };
+        let mut where_env = env_id;
+        let mut splice = false;
+        for (idx, (tag, val_expr)) in args.iter().enumerate().skip(1) {
+            let v = self.eval_expr(val_expr, env_id)?.value;
+            match tag.as_deref() {
+                Some("where") => {
+                    if let RVal::Env(eid) = v {
+                        where_env = eid;
+                    }
+                }
+                Some("splice") => {
+                    splice = self.eval_scalar_cond(&v)?;
+                }
+                _ if idx == 1 => {
+                    if let RVal::Env(eid) = v {
+                        where_env = eid;
+                    }
+                }
+                _ if idx == 2 => {
+                    splice = self.eval_scalar_cond(&v)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(EvalOutput::vis(self.bquote_walk(expr, where_env, splice)?))
+    }
+
+    /// Recursive walker for `bquote` supporting `.(x)` and `..(x)` splicing.
+    ///
+    /// # Arguments
+    /// * `expr` - Template [`RVal`].
+    /// * `where_env` - Unquote evaluation environment id.
+    /// * `splice` - Whether `..()` splices list elements.
+    ///
+    /// # Returns
+    /// Instantiated [`RVal`].
+    ///
+    /// # Errors
+    /// Propagates evaluation errors from unquoted sub-expressions.
+    fn bquote_walk(&mut self, expr: &RVal, where_env: u32, splice: bool) -> FlowResult<RVal> {
+        let RVal::Call(lc) = expr else {
+            return Ok(expr.clone());
+        };
+        if let RVal::Symbol(ref h) = lc.head
+            && h == "."
+            && lc.args.len() == 1
+        {
+            let sub = lc.args.first().map_or(&RVal::Null, |(_, v)| v);
+            return Ok(self.eval_expr(sub, where_env)?.value);
+        }
+        let new_head = self.bquote_walk(&lc.head, where_env, splice)?;
+        let mut new_args = Vec::with_capacity(lc.args.len());
+        for (tag, arg) in &lc.args {
+            if splice
+                && let RVal::Call(sub_lc) = arg
+                && matches!(&sub_lc.head, RVal::Symbol(s) if s == "..")
+                && sub_lc.args.len() == 1
+            {
+                let inner = sub_lc.args.first().map_or(&RVal::Null, |(_, v)| v);
+                let spliced_val = self.eval_expr(inner, where_env)?.value;
+                let elems = to_list_elems(&spliced_val)?;
+                let nms = spliced_val.attrs().and_then(|a| a.names.clone());
+                for (i, el) in elems.into_iter().enumerate() {
+                    let etag = nms
+                        .as_ref()
+                        .and_then(|n| n.get(i))
+                        .cloned()
+                        .flatten()
+                        .filter(|s| !s.is_empty());
+                    new_args.push((etag, el));
+                }
+                continue;
+            }
+            new_args.push((tag.clone(), self.bquote_walk(arg, where_env, splice)?));
+        }
+        Ok(RVal::make_call(new_head, new_args))
+    }
+
+    /// Evaluates `missing(var)` validating that `var` is a single symbol!
+    ///
+    /// # Arguments
+    /// * `args` - `[Symbol(var)]`.
+    /// * `env_id` - Active frame environment id.
+    ///
+    /// # Returns
+    /// Scalar logical [`EvalOutput`].
+    ///
+    /// # Errors
+    /// Returns [`EvalFlow::Error`] (`"invalid use of 'missing'"`) when argument is not a symbol!
+    fn eval_missing_special(&self, args: &[(Option<String>, RVal)], env_id: u32) -> FlowResult {
+        if args.len() != 1 {
+            return Err(rt_err("'missing' requires 1 argument").into());
+        }
+        let Some((_, RVal::Symbol(vname))) = args.first() else {
+            return Err(rt_err("invalid use of 'missing'").into());
+        };
+        let Some(env) = usize::try_from(env_id).ok().and_then(|i| self.envs.get(i)) else {
+            return Err(rt_err("invalid environment in 'missing'").into());
+        };
+        if !env.bindings.contains_key(vname) {
+            return Err(rt_err("'missing' can only be used for arguments").into());
+        }
+        Ok(EvalOutput::vis(RVal::scalar_bool(
+            self.is_var_missing(env_id, vname),
+        )))
+    }
+
+    /// Evaluates `on.exit(expr = NULL, add = FALSE, after = TRUE)` on the active closure frame.
+    ///
+    /// # Arguments
+    /// * `args` - Call arguments.
+    /// * `env_id` - Active environment id.
+    ///
+    /// # Returns
+    /// `EvalOutput::invis(RVal::Null)`.
+    ///
+    /// # Errors
+    /// Propagates errors from evaluating `add` / `after`.
+    fn eval_on_exit_special(&mut self, args: &[(Option<String>, RVal)], env_id: u32) -> FlowResult {
+        let mut expr_opt: Option<RVal> = None;
+        let mut add = false;
+        let mut after = true;
+        for (idx, (tag, val)) in args.iter().enumerate() {
+            match tag.as_deref() {
+                Some("expr") => expr_opt = Some(val.clone()),
+                Some("add") => {
+                    let v = self.eval_expr(val, env_id)?.value;
+                    add = self.eval_scalar_cond(&v)?;
+                }
+                Some("after") => {
+                    let v = self.eval_expr(val, env_id)?.value;
+                    after = self.eval_scalar_cond(&v)?;
+                }
+                None if idx == 0 => expr_opt = Some(val.clone()),
+                None if idx == 1 => {
+                    let v = self.eval_expr(val, env_id)?.value;
+                    add = self.eval_scalar_cond(&v)?;
+                }
+                None if idx == 2 => {
+                    let v = self.eval_expr(val, env_id)?.value;
+                    after = self.eval_scalar_cond(&v)?;
+                }
+                _ => {}
+            }
+        }
+        if let Some(frame) = self.call_stack.last_mut() {
+            if !add {
+                frame.on_exit.clear();
+            }
+            if let Some(e) = expr_opt
+                && !matches!(e, RVal::Null | RVal::MissingArg)
+            {
+                if after {
+                    frame.on_exit.push(e);
+                } else {
+                    frame.on_exit.insert(0, e);
+                }
+            }
+        }
+        Ok(EvalOutput::invis(RVal::Null))
+    }
+
+    /// Evaluates `switch(EXPR, ...)` supporting numeric positional OOB->`NULL` and character fallthrough!
+    ///
+    /// # Arguments
+    /// * `args` - `[EXPR, arm1, arm2, ...]`.
+    /// * `env_id` - Active environment id.
+    ///
+    /// # Returns
+    /// Selected branch [`EvalOutput`].
+    ///
+    /// # Errors
+    /// Returns [`EvalFlow::Error`] if `EXPR` is missing or length != 1.
+    fn eval_switch_special(&mut self, args: &[(Option<String>, RVal)], env_id: u32) -> FlowResult {
+        let Some((_, expr0)) = args.first() else {
+            return Err(rt_err("argument \"EXPR\" is missing").into());
+        };
+        let sel = self.eval_expr(expr0, env_id)?.value;
+        if sel.r_len_u64() != 1 {
+            return Err(rt_err("EXPR must be a length 1 vector").into());
+        }
+        let arms = args.get(1..).unwrap_or_default();
+
+        if matches!(sel.typeof_str(), "character") {
+            let chrs = to_chr_vec(&sel).unwrap_or_default();
+            let key = chrs
+                .first()
+                .cloned()
+                .flatten()
+                .unwrap_or_else(|| "NA".to_owned());
+            let matched_pos = arms
+                .iter()
+                .position(|(t, _)| t.as_deref() == Some(key.as_str()));
+            if let Some(start_idx) = matched_pos {
+                for (_, arm_expr) in arms.get(start_idx..).unwrap_or_default() {
+                    if !matches!(arm_expr, RVal::MissingArg) {
+                        return self.eval_expr(arm_expr, env_id);
+                    }
+                }
+                return Ok(EvalOutput::vis(RVal::Null));
+            }
+            if let Some((_, def_expr)) = arms.iter().find(|(t, _)| t.is_none()) {
+                return self.eval_expr(def_expr, env_id);
+            }
+            return Ok(EvalOutput::invis(RVal::Null));
+        }
+
+        let mut warns = Vec::new();
+        let ints = to_int_vec(&sel, &mut warns)?;
+        self.flush_warnings(warns, env_id)?;
+        let Some(k) = ints.first().and_then(|i| i.to_finite_i32()) else {
+            return Ok(EvalOutput::invis(RVal::Null));
+        };
+        if k < 1 {
+            return Ok(EvalOutput::invis(RVal::Null));
+        }
+        let zb = usize::try_from(k.saturating_sub(1)).unwrap_or(usize::MAX);
+        let Some((_, chosen)) = arms.get(zb) else {
+            return Ok(EvalOutput::invis(RVal::Null));
+        };
+        if matches!(chosen, RVal::MissingArg) {
+            return Ok(EvalOutput::vis(RVal::Null));
+        }
+        self.eval_expr(chosen, env_id)
+    }
+
+    /// Evaluates `tryCatch(expr, ..., finally = ...)` running `finally` on ALL normal & non-local exits!
+    ///
+    /// # Arguments
+    /// * `args` - Call arguments.
+    /// * `env_id` - Active environment id.
+    ///
+    /// # Returns
+    /// Body or handler [`EvalOutput`].
+    ///
+    /// # Errors
+    /// Propagates uncaught non-local transfers after executing `finally`.
+    fn eval_try_catch_special(
+        &mut self,
+        args: &[(Option<String>, RVal)],
+        env_id: u32,
+    ) -> FlowResult {
+        let Some((_, body_expr)) = args.first() else {
+            return Ok(EvalOutput::vis(RVal::Null));
+        };
+        let mut finally_expr: Option<RVal> = None;
+        let mut handlers = BTreeMap::new();
+        for (tag, h_expr) in args.iter().skip(1) {
+            match tag.as_deref() {
+                Some("finally") => finally_expr = Some(h_expr.clone()),
+                Some("expr") | None => {}
+                Some(cls_name) => {
+                    let hfn = self.eval_expr(h_expr, env_id)?.value;
+                    handlers.insert(cls_name.to_owned(), hfn);
+                }
+            }
+        }
+        let hid = self.fresh_id();
+        self.handler_stack.push(HandlerEntry::Exiting {
+            id: hid,
+            handlers: handlers.clone(),
+        });
+        let body_res = self.eval_expr(body_expr, env_id);
+        let _ = self.handler_stack.pop();
+
+        let caught_res = match body_res {
+            Err(EvalFlow::ExitingCatch {
+                handler_id,
+                handler_fn,
+                condition,
+            }) if handler_id == hid => {
+                self.invoke_evaluated_callable(handler_fn, vec![(None, condition)], env_id)
+            }
+            Err(EvalFlow::Error(err)) => {
+                let matched = ["simpleError", "error", "condition"]
+                    .into_iter()
+                    .find_map(|cls| handlers.get(cls).cloned());
+                if let Some(hfn) = matched {
+                    let cond = Self::rook_error_to_condition_obj(&err);
+                    self.invoke_evaluated_callable(hfn, vec![(None, cond)], env_id)
+                } else {
+                    Err(EvalFlow::Error(err))
+                }
+            }
+            other => other,
+        };
+
+        if let Some(fin) = finally_expr {
+            let _ = self.eval_expr(&fin, env_id)?;
+        }
+        caught_res
+    }
+
+    /// Evaluates `withCallingHandlers(expr, class = fn, ...)`.
+    ///
+    /// # Arguments
+    /// * `args` - Call arguments.
+    /// * `env_id` - Active environment id.
+    ///
+    /// # Returns
+    /// Body [`EvalOutput`].
+    ///
+    /// # Errors
+    /// Propagates non-local jumps or unhandled errors.
+    fn eval_with_calling_handlers(
+        &mut self,
+        args: &[(Option<String>, RVal)],
+        env_id: u32,
+    ) -> FlowResult {
+        let Some((_, body_expr)) = args.first() else {
+            return Ok(EvalOutput::vis(RVal::Null));
+        };
+        let mut handlers = BTreeMap::new();
+        for (tag, h_expr) in args.iter().skip(1) {
+            if let Some(cls_name) = tag {
+                let hfn = self.eval_expr(h_expr, env_id)?.value;
+                handlers.insert(cls_name.clone(), hfn);
+            }
+        }
+        self.handler_stack.push(HandlerEntry::Calling {
+            handlers: handlers.clone(),
+            env_id,
+        });
+        let res = self.eval_expr(body_expr, env_id);
+        let _ = self.handler_stack.pop();
+        if let Err(EvalFlow::Error(ref err)) = res {
+            let matched = ["simpleError", "error", "condition"]
+                .into_iter()
+                .find_map(|cls| handlers.get(cls).cloned());
+            if let Some(hfn) = matched {
+                let cond = Self::rook_error_to_condition_obj(err);
+                let _ = self.invoke_evaluated_callable(hfn, vec![(None, cond)], env_id)?;
+            }
+        }
+        res
+    }
+
+    /// Converts a [`rook_error::RookError`] into an R `simpleError` condition list object.
+    ///
+    /// # Arguments
+    /// * `err` - Originating [`rook_error::RookError`].
+    ///
+    /// # Returns
+    /// `simpleError` [`RVal`] carrying `message` and `c("simpleError", "error", "condition")` class.
+    #[must_use]
+    pub fn rook_error_to_condition_obj(err: &rook_error::RookError) -> RVal {
+        let msg = if let rook_error::RookError::Runtime { message, .. } = err {
+            message.clone()
+        } else {
+            err.to_string()
+        };
+        Self::make_condition_obj(
+            msg,
+            vec![
+                "simpleError".to_owned(),
+                "error".to_owned(),
+                "condition".to_owned(),
+            ],
+        )
+    }
+
+    /// Evaluates `withRestarts(expr, name = fn, ...)`.
+    ///
+    /// # Arguments
+    /// * `args` - Call arguments.
+    /// * `env_id` - Active environment id.
+    ///
+    /// # Returns
+    /// Body or invoked restart [`EvalOutput`].
+    ///
+    /// # Errors
+    /// Propagates non-local jumps not targeting this `withRestarts` frame.
+    fn eval_with_restarts(&mut self, args: &[(Option<String>, RVal)], env_id: u32) -> FlowResult {
+        let Some((_, body_expr)) = args.first() else {
+            return Ok(EvalOutput::vis(RVal::Null));
+        };
+        let base_depth = self.restart_stack.len();
+        let mut my_restarts = Vec::new();
+        for (tag, r_expr) in args.iter().skip(1) {
+            if let Some(rname) = tag {
+                let rfn = self.eval_expr(r_expr, env_id)?.value;
+                let rid = self.fresh_id();
+                self.restart_stack.push(RestartEntry {
+                    id: rid,
+                    name: rname.clone(),
+                    handler_fn: Some(rfn.clone()),
+                });
+                my_restarts.push((rid, rfn));
+            }
+        }
+        let res = self.eval_expr(body_expr, env_id);
+        self.restart_stack.truncate(base_depth);
+        match res {
+            Err(EvalFlow::RestartJump {
+                restart_id,
+                args: r_args,
+            }) => {
+                if let Some((_, rfn)) = my_restarts.into_iter().find(|(id, _)| *id == restart_id) {
+                    let tagged = r_args.into_iter().map(|v| (None, v)).collect();
+                    return self.invoke_evaluated_callable(rfn, tagged, env_id);
+                }
+                Err(EvalFlow::RestartJump {
+                    restart_id,
+                    args: r_args,
+                })
+            }
+            other => other,
+        }
+    }
+
+    /// Evaluates `suppressWarnings(expr)` or `suppressMessages(expr)` via built-in muffle handler!
+    ///
+    /// # Arguments
+    /// * `args` - `[expr]`.
+    /// * `is_warning` - `true` for `suppressWarnings`, `false` for `suppressMessages`.
+    /// * `env_id` - Active environment id.
+    ///
+    /// # Returns
+    /// Body [`EvalOutput`].
+    ///
+    /// # Errors
+    /// Propagates errors.
+    fn eval_suppress(
+        &mut self,
+        args: &[(Option<String>, RVal)],
+        is_warning: bool,
+        env_id: u32,
+    ) -> FlowResult {
+        let Some((_, body_expr)) = args.first() else {
+            return Ok(EvalOutput::vis(RVal::Null));
+        };
+        let (cls, builtin_muffler) = if is_warning {
+            ("warning", ".rook_muffle_warning")
+        } else {
+            ("message", ".rook_muffle_message")
+        };
+        let mut handlers = BTreeMap::new();
+        handlers.insert(cls.to_owned(), RVal::Builtin(builtin_muffler.to_owned()));
+        self.handler_stack
+            .push(HandlerEntry::Calling { handlers, env_id });
+        let res = self.eval_expr(body_expr, env_id);
+        let _ = self.handler_stack.pop();
+        res
+    }
+
+    /// Evaluates `evalq(expr, envir = parent.frame(), enclos = ...)`.
+    ///
+    /// # Arguments
+    /// * `args` - Call arguments.
+    /// * `env_id` - Active environment id.
+    ///
+    /// # Returns
+    /// Evaluated [`EvalOutput`].
+    ///
+    /// # Errors
+    /// Propagates evaluation errors.
+    fn eval_evalq_special(&mut self, args: &[(Option<String>, RVal)], env_id: u32) -> FlowResult {
+        let Some((_, raw_expr)) = args.first() else {
+            return Ok(EvalOutput::vis(RVal::Null));
+        };
+        let envir_val = if let Some((_, e_arg)) = args
+            .iter()
+            .skip(1)
+            .find(|(t, _)| t.as_deref() == Some("envir"))
+            .or_else(|| args.get(1))
+        {
+            self.eval_expr(e_arg, env_id)?.value
+        } else {
+            RVal::Env(env_id)
+        };
+        let enclos_val = if let Some((_, enc_arg)) = args
+            .iter()
+            .skip(1)
+            .find(|(t, _)| t.as_deref() == Some("enclos"))
+            .or_else(|| args.get(2))
+        {
+            Some(self.eval_expr(enc_arg, env_id)?.value)
+        } else {
+            None
+        };
+        self.eval_in_envir_or_mask(raw_expr, &envir_val, enclos_val.as_ref(), env_id)
+    }
+
+    /// Evaluates `local(expr, envir = new.env(parent = parent.frame()))`.
+    ///
+    /// # Arguments
+    /// * `args` - Call arguments.
+    /// * `env_id` - Active environment id.
+    ///
+    /// # Returns
+    /// Evaluated [`EvalOutput`].
+    ///
+    /// # Errors
+    /// Propagates evaluation errors.
+    fn eval_local_special(&mut self, args: &[(Option<String>, RVal)], env_id: u32) -> FlowResult {
+        let Some((_, raw_expr)) = args.first() else {
+            return Ok(EvalOutput::vis(RVal::Null));
+        };
+        let target_env = if let Some((_, e_arg)) = args.get(1) {
+            let v = self.eval_expr(e_arg, env_id)?.value;
+            let RVal::Env(eid) = v else {
+                return Err(rt_err("invalid 'envir' argument").into());
+            };
+            eid
+        } else {
+            self.alloc_env(Some(env_id))
+        };
+        self.eval_expr(raw_expr, target_env)
+    }
+
+    /// Evaluates `delayedAssign(x, value, eval.env = ..., assign.env = ...)`.
+    ///
+    /// # Arguments
+    /// * `args` - Call arguments.
+    /// * `env_id` - Active environment id.
+    ///
+    /// # Returns
+    /// `EvalOutput::invis(RVal::Null)`.
+    ///
+    /// # Errors
+    /// Propagates argument errors.
+    fn eval_delayed_assign(&mut self, args: &[(Option<String>, RVal)], env_id: u32) -> FlowResult {
+        let Some((_, x_expr)) = args.first() else {
+            return Err(rt_err("missing 'x' in delayedAssign").into());
+        };
+        let x_val = self.eval_expr(x_expr, env_id)?.value;
+        let name = to_chr_vec(&x_val)?
+            .first()
+            .cloned()
+            .flatten()
+            .ok_or_else(|| rt_err("invalid first argument"))?;
+        let val_expr = args.get(1).map_or(RVal::Null, |(_, v)| v.clone());
+        let mut eval_env = env_id;
+        let mut assign_env = env_id;
+        for (idx, (tag, a_expr)) in args.iter().enumerate().skip(2) {
+            let v = self.eval_expr(a_expr, env_id)?.value;
+            if let RVal::Env(eid) = v {
+                match tag.as_deref() {
+                    Some("eval.env") => eval_env = eid,
+                    Some("assign.env") => assign_env = eid,
+                    None if idx == 2 => eval_env = eid,
+                    None if idx == 3 => assign_env = eid,
+                    _ => {}
+                }
+            }
+        }
+        let pid = self.alloc_promise(val_expr, eval_env);
+        let idx = usize::try_from(assign_env).unwrap_or(usize::MAX);
+        if let Some(env) = self.envs.get_mut(idx) {
+            env.bindings.insert(
+                name,
+                VarSlot::Promise {
+                    pid,
+                    is_default: false,
+                },
+            );
+        }
+        Ok(EvalOutput::invis(RVal::Null))
+    }
+
+    /// Evaluates `expr` inside either an [`RVal::Env`] or a `list` data mask backed by `enclos`.
+    ///
+    /// # Arguments
+    /// * `expr` - Unevaluated R object.
+    /// * `envir` - Target `Env` or `List` data mask.
+    /// * `enclos` - Optional enclosure `Env` when `envir` is a `List`.
+    /// * `fallback_env` - Default enclosure id.
+    ///
+    /// # Returns
+    /// [`EvalOutput`].
+    ///
+    /// # Errors
+    /// Propagates evaluation errors.
+    pub fn eval_in_envir_or_mask(
+        &mut self,
+        expr: &RVal,
+        envir: &RVal,
+        enclos: Option<&RVal>,
+        fallback_env: u32,
+    ) -> FlowResult {
+        match envir {
+            RVal::Env(eid) => {
+                if let RVal::List(lb) = expr
+                    && lb.is_expr_vec
+                {
+                    let mut last = EvalOutput::vis(RVal::Null);
+                    for sub in &lb.elems {
+                        last = self.eval_expr(sub, *eid)?;
+                    }
+                    return Ok(last);
+                }
+                self.eval_expr(expr, *eid)
+            }
+            RVal::List(lb) => {
+                let enc_id = match enclos {
+                    Some(RVal::Env(eid)) => *eid,
+                    _ => fallback_env,
+                };
+                let mask_env = self.alloc_env(Some(enc_id));
+                if let Some(nms) = &lb.attrs.names {
+                    for (nm_opt, val) in nms.iter().zip(&lb.elems) {
+                        if let Some(nm) = nm_opt
+                            && !nm.is_empty()
+                        {
+                            self.set_var(mask_env, nm.clone(), val.clone());
+                        }
+                    }
+                }
+                self.eval_expr(expr, mask_env)
+            }
+            RVal::Null => {
+                let enc_id = match enclos {
+                    Some(RVal::Env(eid)) => *eid,
+                    _ => Self::BASE_ENV,
+                };
+                self.eval_expr(expr, enc_id)
+            }
+            RVal::MissingArg
+            | RVal::Symbol(_)
+            | RVal::Atomic(_)
+            | RVal::CompactSeq(..)
+            | RVal::Call(_)
+            | RVal::Closure(_)
+            | RVal::Builtin(_)
+            | RVal::S4(_) => Err(rt_err("invalid 'envir' argument").into()),
+        }
+    }
+
+    /// Expands `...` in raw unevaluated call arguments, invoking either a [`ClosureVal`] (with lazy promises!) or [`RVal::Builtin`].
+    ///
+    /// # Arguments
+    /// * `callee` - Resolved callable (`Closure` or `Builtin`).
+    /// * `raw_args` - Unevaluated `(optional_tag, arg_expr)` pairs at the call site.
+    /// * `full_call` - Original call [`RVal`] for `sys.call()`.
+    /// * `caller_env` - Caller lexical environment id.
+    ///
+    /// # Returns
+    /// [`EvalOutput`].
+    ///
+    /// # Errors
+    /// Propagates non-function, argument-matching, or body evaluation errors.
+    pub fn invoke_raw_call(
+        &mut self,
+        callee: &RVal,
+        raw_args: &[(Option<String>, RVal)],
+        full_call: &RVal,
+        caller_env: u32,
+    ) -> FlowResult {
+        // S4 generic check first!
+        if let RVal::Closure(cl) = callee {
+            return self.invoke_closure_raw(cl, raw_args, full_call, caller_env, None);
+        }
+        if let RVal::Builtin(bname) = callee {
+            // Special builtins needing unevaluated or frame-sensitive handling
+            if bname == "UseMethod" {
+                let g_val = raw_args
+                    .first()
+                    .ok_or_else(|| rt_err("there must be a 'generic' argument"))?;
+                let gen_s = to_chr_vec(&self.eval_expr(&g_val.1, caller_env)?.value)?
+                    .first()
+                    .cloned()
+                    .flatten()
+                    .unwrap_or_default();
+                let explicit_obj = if let Some((_, o_expr)) = raw_args.get(1) {
+                    Some(self.eval_expr(o_expr, caller_env)?.value)
+                } else {
+                    None
+                };
+                return self.dispatch_use_method(&gen_s, explicit_obj.as_ref(), caller_env);
+            }
+            if bname == "NextMethod" {
+                let (gen_opt, skip) = match raw_args.first() {
+                    Some((t, first_e)) if t.as_deref().is_none_or(|s| s == "generic") => {
+                        let v = self.eval_expr(first_e, caller_env)?.value;
+                        let g = if matches!(v, RVal::Null) {
+                            None
+                        } else {
+                            to_chr_vec(&v)?.first().cloned().flatten()
+                        };
+                        (g, 1)
+                    }
+                    _ => (None, 0),
+                };
+                let mut overrides = Vec::new();
+                for (t, e) in raw_args.iter().skip(skip) {
+                    overrides.push((t.clone(), self.eval_expr(e, caller_env)?.value));
+                }
+                return self.dispatch_next_method(gen_opt, overrides, caller_env);
+            }
+
+            // Expand `...` and evaluate eager arguments for normal builtins
+            let mut eval_args: Vec<(Option<String>, RVal)> = Vec::with_capacity(raw_args.len());
+            for (tag, expr) in raw_args {
+                if tag.is_none() && matches!(expr, RVal::Symbol(s) if s == "...") {
+                    eval_args.extend(self.expand_dots_values(caller_env)?);
+                } else if matches!(expr, RVal::MissingArg) {
+                    eval_args.push((tag.clone(), RVal::MissingArg));
+                } else {
+                    eval_args.push((tag.clone(), self.eval_expr(expr, caller_env)?.value));
+                }
+            }
+            return self.call_builtin(bname, eval_args, caller_env);
+        }
+        Err(rt_err("attempt to apply non-function").into())
+    }
+
+    /// Invokes an already-evaluated callable (`do.call`, `lapply`, S3/S4 methods, condition handlers).
+    ///
+    /// # Arguments
+    /// * `callee` - `Closure` or `Builtin`.
+    /// * `eval_args` - Already-evaluated `(optional_tag, RVal)` pairs.
+    /// * `caller_env` - Caller environment id.
+    ///
+    /// # Returns
+    /// [`EvalOutput`].
+    ///
+    /// # Errors
+    /// Propagates invocation errors.
+    pub fn invoke_evaluated_callable(
+        &mut self,
+        callee: RVal,
+        eval_args: Vec<(Option<String>, RVal)>,
+        caller_env: u32,
+    ) -> FlowResult {
+        self.invoke_callable_with_s3(callee, eval_args, caller_env, None)
+    }
+
+    /// Invokes a callable with already-evaluated arguments and optional [`S3ActiveContext`].
+    ///
+    /// # Arguments
+    /// * `callee` - `Closure` or `Builtin`.
+    /// * `eval_args` - Already-evaluated `(tag, RVal)` pairs.
+    /// * `caller_env` - Caller environment id.
+    /// * `s3_ctx` - Optional S3 metadata.
+    ///
+    /// # Returns
+    /// [`EvalOutput`].
+    ///
+    /// # Errors
+    /// Propagates invocation errors.
+    pub fn invoke_callable_with_s3(
+        &mut self,
+        callee: RVal,
+        eval_args: Vec<(Option<String>, RVal)>,
+        caller_env: u32,
+        s3_ctx: Option<S3ActiveContext>,
+    ) -> FlowResult {
+        match callee {
+            RVal::Builtin(bname) => self.call_builtin(&bname, eval_args, caller_env),
+            RVal::Closure(cl) => {
+                let synth_call = RVal::make_call(RVal::Closure(cl.clone()), eval_args.clone());
+                self.invoke_closure_pre_evaluated(&cl, eval_args, &synth_call, caller_env, s3_ctx)
+            }
+            RVal::Null
+            | RVal::MissingArg
+            | RVal::Symbol(_)
+            | RVal::Atomic(_)
+            | RVal::CompactSeq(..)
+            | RVal::List(_)
+            | RVal::Call(_)
+            | RVal::Env(_)
+            | RVal::S4(_) => Err(rt_err("attempt to apply non-function").into()),
+        }
+    }
+
+    /// Performs R's 3-pass argument matching (exact -> partial before `...` -> positional + `...`)
+    /// wrapping call-site arguments in **lazy promises** evaluated in `caller_env`!
+    ///
+    /// # Arguments
+    /// * `cl` - Target [`ClosureVal`].
+    /// * `raw_args` - Raw `(tag, expr)` call arguments.
+    /// * `full_call` - Original call expression.
+    /// * `caller_env` - Caller environment id.
+    /// * `s3_ctx` - Optional S3 metadata.
+    ///
+    /// # Returns
+    /// [`EvalOutput`].
+    ///
+    /// # Errors
+    /// Returns [`EvalFlow::Error`] on unused arguments, duplicate formal matches, or body errors.
+    #[allow(clippy::too_many_lines)]
+    fn invoke_closure_raw(
+        &mut self,
+        cl: &Rc<ClosureVal>,
+        raw_args: &[(Option<String>, RVal)],
+        full_call: &RVal,
+        caller_env: u32,
+        s3_ctx: Option<S3ActiveContext>,
+    ) -> FlowResult {
+        // Flatten `...` at call site INTO existing promise IDs (without forcing them!)
+        let mut supplied: Vec<(Option<String>, Option<u32>, bool)> =
+            Vec::with_capacity(raw_args.len());
+        for (tag, expr) in raw_args {
+            if tag.is_none() && matches!(expr, RVal::Symbol(s) if s == "...") {
+                for (dtag, dpid) in self.find_dots(caller_env)? {
+                    supplied.push((dtag, Some(dpid), false));
+                }
+            } else if matches!(expr, RVal::MissingArg) {
+                supplied.push((tag.clone(), None, true));
+            } else {
+                let pid = self.alloc_promise(expr.clone(), caller_env);
+                supplied.push((tag.clone(), Some(pid), false));
+            }
+        }
+        self.bind_and_exec_closure(cl, supplied, full_call, caller_env, s3_ctx)
+    }
+
+    /// Invokes a closure when arguments are already evaluated values (wrapping each in a memoized promise).
+    ///
+    /// # Arguments
+    /// * `cl` - Target [`ClosureVal`].
+    /// * `eval_args` - Evaluated `(tag, RVal)` arguments.
+    /// * `full_call` - Call expression.
+    /// * `caller_env` - Caller environment id.
+    /// * `s3_ctx` - Optional S3 context.
+    ///
+    /// # Returns
+    /// [`EvalOutput`].
+    ///
+    /// # Errors
+    /// Propagates argument-matching or body errors.
+    fn invoke_closure_pre_evaluated(
+        &mut self,
+        cl: &Rc<ClosureVal>,
+        eval_args: Vec<(Option<String>, RVal)>,
+        full_call: &RVal,
+        caller_env: u32,
+        s3_ctx: Option<S3ActiveContext>,
+    ) -> FlowResult {
+        let mut supplied = Vec::with_capacity(eval_args.len());
+        for (tag, val) in eval_args {
+            if matches!(val, RVal::MissingArg) {
+                supplied.push((tag, None, true));
+            } else {
+                let pid = u32::try_from(self.promises.len()).unwrap_or(0);
+                self.promises.push(PromiseEntry {
+                    expr: val.clone(),
+                    env_id: caller_env,
+                    state: PromiseStatus::Evaluated(val),
+                });
+                supplied.push((tag, Some(pid), false));
+            }
+        }
+        self.bind_and_exec_closure(cl, supplied, full_call, caller_env, s3_ctx)
+    }
+
+    /// Matches `supplied` promises against `cl.params` (3-pass R rules), pushes [`CallFrame`],
+    /// executes `cl.body`, and runs `on.exit` handlers AFTER computing the return value!
+    ///
+    /// # Arguments
+    /// * `cl` - [`ClosureVal`].
+    /// * `supplied` - `(optional_tag, optional_pid, is_explicit_missing)` tuples.
+    /// * `full_call` - Call expression for `sys.call()`.
+    /// * `caller_env` - Caller environment id.
+    /// * `s3_ctx` - Optional S3 metadata.
+    ///
+    /// # Returns
+    /// [`EvalOutput`].
+    ///
+    /// # Errors
+    /// Propagates unused-argument or body/exit errors.
+    #[allow(clippy::too_many_lines)]
+    fn bind_and_exec_closure(
+        &mut self,
+        cl: &Rc<ClosureVal>,
+        supplied: Vec<(Option<String>, Option<u32>, bool)>,
+        full_call: &RVal,
+        caller_env: u32,
+        s3_ctx: Option<S3ActiveContext>,
+    ) -> FlowResult {
+        let dots_pos = cl.params.iter().position(|p| p.is_dots);
+        let n_params = cl.params.len();
+        let mut matched_param: Vec<Option<(Option<u32>, bool)>> = vec![None; n_params];
+        let mut used_supplied = vec![false; supplied.len()];
+
+        // Pass 1: Exact name match across ALL non-dots formals
+        for (si, (stag, spid, smiss)) in supplied.iter().enumerate() {
+            if let Some(t) = stag
+                && !t.is_empty()
+                && let Some(pi) = cl.params.iter().position(|p| !p.is_dots && p.name == *t)
+            {
+                if matched_param.get(pi).and_then(Option::as_ref).is_some() {
+                    return Err(rt_err(format!(
+                        "formal argument \"{t}\" matched by multiple actual arguments"
+                    ))
+                    .into());
+                }
+                let _ = matched_param
+                    .get_mut(pi)
+                    .map(|slot| *slot = Some((*spid, *smiss)));
+                let _ = used_supplied.get_mut(si).map(|u| *u = true);
+            }
+        }
+
+        // Pass 2: Partial prefix match ONLY for formals BEFORE `...`!
+        let partial_limit = dots_pos.unwrap_or(n_params);
+        for (si, (stag, spid, smiss)) in supplied.iter().enumerate() {
+            if used_supplied.get(si).copied().unwrap_or(false) {
+                continue;
+            }
+            if let Some(t) = stag
+                && !t.is_empty()
+            {
+                let mut candidates = Vec::new();
+                for (pi, p) in cl.params.iter().take(partial_limit).enumerate() {
+                    if matched_param.get(pi).and_then(Option::as_ref).is_none()
+                        && p.name.starts_with(t)
+                    {
+                        candidates.push(pi);
+                    }
+                }
+                if candidates.len() > 1 {
+                    return Err(rt_err(format!(
+                        "actual argument \"{t}\" matches multiple formal arguments"
+                    ))
+                    .into());
+                }
+                if let [pi] = candidates.as_slice() {
+                    let _ = matched_param
+                        .get_mut(*pi)
+                        .map(|slot| *slot = Some((*spid, *smiss)));
+                    let _ = used_supplied.get_mut(si).map(|u| *u = true);
+                }
+            }
+        }
+
+        // Pass 3: Positional match for unnamed arguments to remaining formals BEFORE `...`
+        let mut next_formal: usize = 0;
+        let mut dots_collected: Vec<(Option<String>, u32)> = Vec::new();
+        for (si, (stag, spid, smiss)) in supplied.into_iter().enumerate() {
+            if used_supplied.get(si).copied().unwrap_or(false) {
+                continue;
+            }
+            if stag.as_ref().is_none_or(String::is_empty) {
+                while next_formal < partial_limit
+                    && matched_param
+                        .get(next_formal)
+                        .and_then(Option::as_ref)
+                        .is_some()
+                {
+                    next_formal = next_formal.saturating_add(1);
+                }
+                if next_formal < partial_limit {
+                    let _ = matched_param
+                        .get_mut(next_formal)
+                        .map(|slot| *slot = Some((spid, smiss)));
+                    next_formal = next_formal.saturating_add(1);
+                    continue;
+                }
+            }
+            if dots_pos.is_some() {
+                if let Some(pid) = spid {
+                    dots_collected.push((stag, pid));
+                }
+            } else {
+                return Err(rt_err("unused argument(s) in function call").into());
+            }
+        }
+
+        let frame_env = self.alloc_env(Some(cl.env_id));
+        let frame_idx = usize::try_from(frame_env).unwrap_or(usize::MAX);
+        for (pi, p) in cl.params.iter().enumerate() {
+            if p.is_dots {
+                let _ = self.envs.get_mut(frame_idx).map(|env| {
+                    env.bindings
+                        .insert("...".to_owned(), VarSlot::Dots(dots_collected.clone()));
+                });
+                continue;
+            }
+            let bound = match matched_param.get(pi).copied().flatten() {
+                Some((Some(pid), false)) => VarSlot::Promise {
+                    pid,
+                    is_default: false,
+                },
+                Some((None, _) | (Some(_), true)) | None => {
+                    p.default_expr.as_ref().map_or(VarSlot::Missing, |def_e| {
+                        let dpid = self.alloc_promise(def_e.clone(), frame_env);
+                        VarSlot::Promise {
+                            pid: dpid,
+                            is_default: true,
+                        }
+                    })
+                }
+            };
+            let _ = self.envs.get_mut(frame_idx).map(|env| {
+                env.bindings.insert(p.name.clone(), bound);
+            });
+        }
+
+        if let Some(ref ctx) = s3_ctx {
+            self.set_var(
+                frame_env,
+                ".Generic".to_owned(),
+                RVal::scalar_str(ctx.generic.clone()),
+            );
+            self.set_var(
+                frame_env,
+                ".Method".to_owned(),
+                RVal::scalar_str(ctx.method_name.clone()),
+            );
+            self.set_var(
+                frame_env,
+                ".Class".to_owned(),
+                RVal::chr_vec(ctx.remaining_classes.iter().cloned().map(Some).collect()),
+            );
+        }
+
+        // Determine dynamic `caller_frame_num` (`0` if called from `.GlobalEnv`, else active frame number)
+        let caller_frame_num = self
+            .call_stack
+            .iter()
+            .rposition(|f| f.env_id == caller_env)
+            .map_or(0, |pos| pos.saturating_add(1));
+        self.call_stack.push(CallFrame {
+            env_id: frame_env,
+            caller_frame_num,
+            func: RVal::Closure(cl.clone()),
+            call_expr: full_call.clone(),
+            on_exit: Vec::new(),
+            s3_ctx,
+        });
+
+        let raw_body_res = match self.eval_expr(&cl.body, frame_env) {
+            Ok(out) | Err(EvalFlow::Return(out)) => Ok(out),
+            Err(other) => Err(other),
+        };
+
+        // Run `on.exit` expressions in `frame_env` AFTER return value is computed, BEFORE popping frame!
+        let exit_exprs = self
+            .call_stack
+            .last_mut()
+            .map_or_default(|f| core::mem::take(&mut f.on_exit));
+        let mut final_res = raw_body_res;
+        for ex in exit_exprs {
+            match self.eval_expr(&ex, frame_env) {
+                Ok(_) => {}
+                Err(EvalFlow::Return(override_out)) => final_res = Ok(override_out),
+                Err(abort_flow) => {
+                    final_res = Err(abort_flow);
+                    break;
+                }
+            }
+        }
+        let _ = self.call_stack.pop();
+        final_res
+    }
+}

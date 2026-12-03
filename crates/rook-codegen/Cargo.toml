@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+[package]
+name = "rook-codegen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Safe MLIR dialect lowering, optimization passes, LLVM IR / AOT emitter, and JIT engine for rook"
+
+[features]
+default = ["llvm-backend"]
+llvm-backend = []
+
+[dependencies]
+rook-core.workspace = true
+rook-error.workspace = true
+rook-hlrir.workspace = true
+rook-rir.workspace = true
+rook-rt.workspace = true
+rook-sema.workspace = true
+rook-source.workspace = true
+
+[dev-dependencies]
+rook-lit = { path = "../tools/rook-lit", version = "0.1.0" }
+rook-parser.workspace = true
+
+[lints]
+workspace = true

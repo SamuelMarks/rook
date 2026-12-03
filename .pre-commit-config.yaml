@@ -1,0 +1,105 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+#
+# Pre-commit configuration for the `rook` clean-room R compiler workspace.
+# Install locally with: `pre-commit install`
+# Run all hooks manually with: `pre-commit run --all-files`
+# Run full 100% branch-coverage gate: `pre-commit run --hook-stage manual rook-quality-check-all`
+
+default_stages: [pre-commit]
+exclude: '^target$'
+
+repos:
+  # ============================================================================
+  # 1. General Repository Hygiene (pre-commit-hooks)
+  # ============================================================================
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: check-yaml
+      - id: check-toml
+      - id: check-json
+      - id: check-merge-conflict
+      - id: check-case-conflict
+      - id: check-added-large-files
+        args: ["--maxkb=1024"]
+      - id: mixed-line-ending
+        args: ["--fix=lf"]
+        exclude: '^(tests/conformance/|.*\.(bat|cmd|ps1)$)'
+      - id: trailing-whitespace
+        args: ["--markdown-linebreak-ext=md"]
+        exclude: '^tests/conformance/'
+      - id: end-of-file-fixer
+        exclude: '^tests/conformance/'
+
+  # ============================================================================
+  # 2. Rook Workspace Lint, Build, Test, & Quality Gates (local)
+  # ============================================================================
+  - repo: local
+    hooks:
+      # --- Lint & Static Verification ---
+      - id: cargo-fmt
+        name: Rust formatting (cargo fmt --check)
+        entry: cargo fmt --all -- --check
+        language: system
+        types: [rust]
+        pass_filenames: false
+
+      - id: cargo-clippy
+        name: Rust lints (cargo clippy -D warnings)
+        entry: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        language: system
+        files: '(\.rs$|Cargo\.toml$|Cargo\.lock$|clippy\.toml$)'
+        pass_filenames: false
+
+      - id: cargo-deny
+        name: License, ban, & source firewall (cargo deny)
+        entry: cargo deny check licenses bans sources
+        language: system
+        files: '(Cargo\.toml$|Cargo\.lock$|deny\.toml$)'
+        pass_filenames: false
+
+      - id: rustdoc
+        name: Rustdoc warnings check (RUSTDOCFLAGS=-D warnings)
+        entry: env RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --quiet
+        language: system
+        files: '(\.rs$|Cargo\.toml$|Cargo\.lock$)'
+        pass_filenames: false
+
+      - id: rook-doc-check
+        name: SPDX & 100% AST documentation gate (rook-doc-check)
+        entry: cargo test -p rook-doc-check --test doc_check_tests
+        language: system
+        files: '\.(rs|toml|R|hlrir|rir|spec)$'
+        pass_filenames: false
+
+      # --- Build ---
+      - id: cargo-build
+        name: Workspace build (cargo build --workspace --all-targets --all-features)
+        entry: cargo build --workspace --all-targets --all-features
+        language: system
+        files: '(\.rs$|Cargo\.toml$|Cargo\.lock$)'
+        pass_filenames: false
+
+      # --- Test ---
+      - id: cargo-test
+        name: Workspace test suite (cargo test --workspace --all-targets --all-features)
+        entry: cargo test --workspace --all-targets --all-features
+        language: system
+        files: '(\.(rs|R|hlrir|rir|spec)$|Cargo\.toml$|Cargo\.lock$)'
+        pass_filenames: false
+
+      - id: cargo-test-doc
+        name: Workspace doctests (cargo test --workspace --doc --all-features)
+        entry: cargo test --workspace --doc --all-features
+        language: system
+        files: '(\.rs$|Cargo\.toml$|Cargo\.lock$)'
+        pass_filenames: false
+
+      # --- Manual Full 100% Branch-Coverage Gate ---
+      - id: rook-quality-check-all
+        name: Full 6-gate quality & 100% branch coverage (rook-quality check-all)
+        entry: cargo run -p rook-quality -- check-all
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [manual]

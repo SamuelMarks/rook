@@ -1,6 +1,6 @@
 # Rook Usage Guide
 
-This guide covers everything you can build, run, embed, test, and verify with **Rook** (`rook`) today—from the 6-gate `rook-quality` CLI and Rust compiler library APIs (`rook-lexer` through `rook-hlrir`) to the clean-room test harnesses (`rook-lit`, `rook-spec-gen`, `rook-cran-harvest`, `rook-oracle`)—alongside a clearly marked preview of the planned Phase 10 user-facing `rook` / `rook-fc1` CLI driver.
+This guide covers everything you can build, run, embed, test, and verify with **Rook** (`rook`)—from the user-facing `rook` & developer `rook-fc1` compiler CLIs (`rook-driver`), the 6-gate `rook-quality` verifier, and `rook-bench` to the Rust compiler/runtime library APIs (`rook-lexer` through `rook-codegen` and `rook-eval`) and clean-room test harnesses (`rook-lit`, `rook-spec-gen`, `rook-cran-harvest`, `rook-oracle`).
 
 ---
 
@@ -26,7 +26,7 @@ This guide covers everything you can build, run, embed, test, and verify with **
    - [5.6 `rook-spec-gen`: Room-1 `.spec` Behavioral Specification Cards](#56-rook-spec-gen-room-1-spec-behavioral-specification-cards)
 6. [Working with Conformance & Lit Test Suites](#6-working-with-conformance--lit-test-suites)
 7. [Contributor Compliance Checklist & Troubleshooting](#7-contributor-compliance-checklist--troubleshooting)
-8. [Planned User-Facing CLI (`rook` & `rook-fc1` — Phase 10 Roadmap)](#8-planned-user-facing-cli-rook--rook-fc1--phase-10-roadmap)
+8. [User-Facing & Developer CLIs (`rook`, `rook-fc1`, & `rook-bench`)](#8-user-facing--developer-clis-rook-rook-fc1--rook-bench)
 
 ---
 
@@ -709,30 +709,36 @@ pub fn checked_add_offset(lhs: u32, rhs: u32) -> RookResult<u32> {
 
 ---
 
-## 8. Planned User-Facing CLI (`rook` & `rook-fc1` — Phase 10 Roadmap)
+## 8. User-Facing & Developer CLIs (`rook`, `rook-fc1`, & `rook-bench`)
 
-> **Status Notice:** The `rook-driver` crate (`rook` and `rook-fc1` executables) is **planned for Phase 10** and is **not yet implemented** in the workspace. Today, only the `rook-quality` binary exists; compiler stages are invoked through their Rust library APIs (Section 4) and integration tests (Section 2).
+`rook-driver` provides two Flang-style compiler binaries (`rook` and `rook-fc1`), and `rook-bench` runs the clean-room R benchmark and `-O3` optimization verification suite:
 
-Once Phase 10 lands, `rook-driver` will expose two Flang-style entrypoints matching [`TODO_PLAN.md`](TODO_PLAN.md):
+### User CLI (`rook`)
 
-### Planned User CLI (`rook`)
-
-| Command | Planned Purpose |
+| Command | Purpose |
 | :--- | :--- |
-| `rook build <file.R> -o <bin> [-O0\|-O1\|-O2\|-O3]` | AOT compile R source through MLIR/LLVM and link against `librook_rt`. |
-| `rook run <file.R> [-- args...]` | Compile and execute directly in-process via the LLVM ORC JIT engine. |
+| `rook build <file.R> -o <bin> [-O0\|-O1\|-O2\|-O3]` | AOT compile R source through MLIR/LLVM into a standalone native executable. |
+| `rook run <file.R> [-- args...]` | Compile and execute R source in-process via the JIT/evaluator pipeline. |
 | `rook check <file.R>` | Fast static syntax, lexical scope, purity, and type/shape lattice diagnostics. |
-| `rook fmt <file.R>` | Canonical R source formatting powered by `rook-unparser`. |
-| `rook repl` | Interactive ORC JIT REPL maintaining a persistent `.GlobalEnv`. |
+| `rook fmt [--write] <file.R>` | Canonical minimal-parenthesis R source formatting powered by `rook-unparser`. |
+| `rook repl` | Interactive REPL maintaining a persistent `.GlobalEnv` across inputs. |
 
-### Planned Developer Frontend Driver (`rook-fc1`)
+### Developer Frontend Driver (`rook-fc1`)
 
-| Flag | Planned Pipeline Output |
+| Flag | Pipeline Output |
 | :--- | :--- |
 | `--emit-tokens` | Lossless token stream (`rook-lexer::format_token_stream`) |
 | `--emit-ast` | Deterministic S-expression AST (`rook-ast::format_ast_sexp`) |
 | `--unparse` | Canonical minimal-parenthesis R output (`rook-unparser::unparse_canonical`) |
 | `--emit-sema` | Scope graph, purity, primitive guards, strictness, & lattice summary (`rook-sema::format_sema_summary`) |
 | `--emit-hlrir` / `--opt-hlrir` | Textual `.hlrir` SSA assembly before/after `optimize_hlrir` (`rook-hlrir::print_hlrir`) |
-| `--emit-rir` | Bufferized/versioned low-level `.rir` IR (Phase 7) |
-| `--emit-mlir` / `--emit-llvm` / `--emit-asm` | Lowered MLIR, LLVM IR, and target assembly (Phase 9) |
+| `--emit-rir` | Bufferized and fast/slow loop-versioned low-level `.rir` IR (`rook-rir::print_rir`) |
+| `--emit-mlir` / `--emit-llvm` / `--emit-asm` | Lowered MLIR, LLVM IR, and target assembly (`rook-codegen`) |
+
+### Clean-Room Benchmark Runner (`rook-bench`)
+
+```sh
+cargo run --locked -p rook-bench -- run-all
+```
+
+Executes all 7 `.R` suites in [`benches/`](benches) via `rook-lit` `FileCheck` and verifies `-O0` vs `-O3` elemental kernel fusion, zero-allocation `CompactSeqDesc` ranges, zero-copy single-owner COW updates, and `<4 x double>` SIMD LLVM vectorization.

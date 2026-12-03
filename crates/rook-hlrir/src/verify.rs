@@ -78,6 +78,60 @@ struct ValidatedBlock<'a> {
     defs: Vec<(ValId, ValueKindTag)>,
 }
 
+/// Linked lexical dominance environment avoiding `O(|outer|)` map clones across nested regions.
+struct DomScope<'a> {
+    /// Optional enclosing region dominance scope.
+    parent: Option<&'a Self>,
+    /// Dominating `(ValId, ValueKindTag)` bindings defined within the active region.
+    locals: BTreeMap<ValId, ValueKindTag>,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+impl<'a> DomScope<'a> {
+    /// Creates an empty [`DomScope`] inheriting dominating values from `parent`.
+    ///
+    /// # Arguments
+    /// * `parent` - Enclosing [`DomScope`] reference, or `None` at function root.
+    ///
+    /// # Returns
+    /// Initialized [`DomScope`].
+    const fn with_parent(parent: Option<&'a Self>) -> Self {
+        Self {
+            parent,
+            locals: BTreeMap::new(),
+        }
+    }
+
+    /// Resolves `v` across `locals` and enclosing `parent` scopes.
+    ///
+    /// # Arguments
+    /// * `v` - Target [`ValId`].
+    ///
+    /// # Returns
+    /// `Some(ValueKindTag)` if `v` dominates the current point, else `None`.
+    fn get(&self, v: &ValId) -> Option<ValueKindTag> {
+        let mut cur = Some(self);
+        while let Some(scope) = cur {
+            if let Some(&tag) = scope.locals.get(v) {
+                return Some(tag);
+            }
+            cur = scope.parent;
+        }
+        None
+    }
+
+    /// Checks whether `v` dominates the current point.
+    ///
+    /// # Arguments
+    /// * `v` - Target [`ValId`].
+    ///
+    /// # Returns
+    /// `true` when `v` is present in `self` or an ancestor scope.
+    fn contains_key(&self, v: &ValId) -> bool {
+        self.get(v).is_some()
+    }
+}
+
 /// Stateless High-Level R IR verifier transitioning [`Unverified<HlModule>`] to [`Verified<HlModule>`].
 pub struct HlVerifier {
     /// Borrowed module under verification.
@@ -132,11 +186,10 @@ impl HlVerifier {
     /// Propagates verification failures.
     fn verify_func(&self, func: &HlFunc) -> RookResult<()> {
         let mut defined = BTreeSet::new();
-        let outer = BTreeMap::new();
         let contract = RegionContract::FunctionBody {
             ret_kind: ValueKindTag::of(&func.return_type),
         };
-        self.verify_region(func.body, &contract, &outer, &mut defined)
+        self.verify_region(func.body, &contract, None, &mut defined)
     }
 
     /// Verifies `region_id` against `contract` under outer dominating values `outer_dom`.
@@ -156,7 +209,7 @@ impl HlVerifier {
         &self,
         region_id: RegionId,
         contract: &RegionContract,
-        outer_dom: &BTreeMap<ValId, ValueKindTag>,
+        outer_dom: Option<&DomScope<'_>>,
         defined: &mut BTreeSet<ValId>,
     ) -> RookResult<()> {
         let region = self.module.region(region_id)?;
@@ -172,13 +225,13 @@ impl HlVerifier {
         let dom_sets = Self::compute_dominators(region, entry_bb_id, &vblocks);
 
         for &bb_id in &region.blocks {
-            let mut avail = outer_dom.clone();
+            let mut avail = DomScope::with_parent(outer_dom);
             let doms = dom_sets.get(&bb_id).cloned().unwrap_or_default();
             for dom_bb in doms {
                 if dom_bb != bb_id {
                     let _ = vblocks
                         .get(&dom_bb)
-                        .map(|vb| avail.extend(vb.defs.iter().copied()));
+                        .map(|vb| avail.locals.extend(vb.defs.iter().copied()));
                 }
             }
             let _ = vblocks
@@ -374,7 +427,7 @@ impl HlVerifier {
         vblocks: &BTreeMap<BlockId, ValidatedBlock<'_>>,
         region: &HlRegion,
         contract: &RegionContract,
-        avail: &mut BTreeMap<ValId, ValueKindTag>,
+        avail: &mut DomScope<'_>,
         defined: &mut BTreeSet<ValId>,
     ) -> RookResult<()> {
         let bb_id = vb.block.id;
@@ -388,7 +441,7 @@ impl HlVerifier {
             ));
         }
         for p in &vb.block.params {
-            avail.insert(p.val, ValueKindTag::of(&p.ty));
+            avail.locals.insert(p.val, ValueKindTag::of(&p.ty));
         }
 
         let last_pos = vb.insts.len().saturating_sub(1);
@@ -419,7 +472,7 @@ impl HlVerifier {
             }
             self.verify_inst(inst, vblocks, region, contract, avail, defined)?;
             for (v, ty) in &inst.results {
-                avail.insert(*v, ValueKindTag::of(ty));
+                avail.locals.insert(*v, ValueKindTag::of(ty));
             }
         }
         Ok(())
@@ -446,7 +499,7 @@ impl HlVerifier {
         vblocks: &BTreeMap<BlockId, ValidatedBlock<'_>>,
         region: &HlRegion,
         contract: &RegionContract,
-        avail: &BTreeMap<ValId, ValueKindTag>,
+        avail: &DomScope<'_>,
         defined: &mut BTreeSet<ValId>,
     ) -> RookResult<()> {
         match &inst.op {
@@ -468,7 +521,7 @@ impl HlVerifier {
                     entry_params: vec![ValueKindTag::Index],
                     yield_kinds: vec![ValueKindTag::Tensor],
                 };
-                self.verify_region(*body, &sub, avail, defined)
+                self.verify_region(*body, &sub, Some(avail), defined)
             }
             HlOp::PromiseCreate { body, .. } => {
                 Self::require_single_result(inst, ValueKindTag::Promise)?;
@@ -476,7 +529,7 @@ impl HlVerifier {
                     entry_params: Vec::new(),
                     yield_kinds: vec![ValueKindTag::Tensor],
                 };
-                self.verify_region(*body, &sub, avail, defined)
+                self.verify_region(*body, &sub, Some(avail), defined)
             }
             HlOp::PromiseForce { promise } => {
                 Self::require_single_result(inst, ValueKindTag::Tensor)?;
@@ -510,8 +563,8 @@ impl HlVerifier {
                     entry_params: Vec::new(),
                     yield_kinds: res_kinds,
                 };
-                self.verify_region(*then_region, &sub, avail, defined)?;
-                self.verify_region(*else_region, &sub, avail, defined)
+                self.verify_region(*then_region, &sub, Some(avail), defined)?;
+                self.verify_region(*else_region, &sub, Some(avail), defined)
             }
             HlOp::ScfFor {
                 iter_args, body, ..
@@ -564,7 +617,7 @@ impl HlVerifier {
         inst: &HlInst,
         iter_args: &[ValId],
         body: RegionId,
-        avail: &BTreeMap<ValId, ValueKindTag>,
+        avail: &DomScope<'_>,
         defined: &mut BTreeSet<ValId>,
     ) -> RookResult<()> {
         let res_kinds = Self::result_kinds(inst);
@@ -582,7 +635,7 @@ impl HlVerifier {
             entry_params,
             yield_kinds: res_kinds,
         };
-        self.verify_region(body, &sub, avail, defined)
+        self.verify_region(body, &sub, Some(avail), defined)
     }
 
     /// Verifies `hlrir.scf.while` `init_args`, `cond_region`, and `body_region` contracts.
@@ -606,7 +659,7 @@ impl HlVerifier {
         init_args: &[ValId],
         cond_region: RegionId,
         body_region: RegionId,
-        avail: &BTreeMap<ValId, ValueKindTag>,
+        avail: &DomScope<'_>,
         defined: &mut BTreeSet<ValId>,
     ) -> RookResult<()> {
         let res_kinds = Self::result_kinds(inst);
@@ -624,8 +677,8 @@ impl HlVerifier {
             entry_params: init_kinds,
             yield_kinds: res_kinds,
         };
-        self.verify_region(cond_region, &cond_c, avail, defined)?;
-        self.verify_region(body_region, &body_c, avail, defined)
+        self.verify_region(cond_region, &cond_c, Some(avail), defined)?;
+        self.verify_region(body_region, &body_c, Some(avail), defined)
     }
 
     /// Verifies terminator instructions (`return`, `yield`, `condition`, `br`, `cond_br`).
@@ -647,7 +700,7 @@ impl HlVerifier {
         vblocks: &BTreeMap<BlockId, ValidatedBlock<'_>>,
         region: &HlRegion,
         contract: &RegionContract,
-        avail: &BTreeMap<ValId, ValueKindTag>,
+        avail: &DomScope<'_>,
     ) -> RookResult<()> {
         Self::require_zero_results(inst)?;
         match (&inst.op, contract) {
@@ -712,7 +765,7 @@ impl HlVerifier {
         args: &[ValId],
         vblocks: &BTreeMap<BlockId, ValidatedBlock<'_>>,
         region: &HlRegion,
-        avail: &BTreeMap<ValId, ValueKindTag>,
+        avail: &DomScope<'_>,
         inst: &HlInst,
     ) -> RookResult<()> {
         let Some(target_vb) = vblocks.get(&target) else {
@@ -794,10 +847,10 @@ impl HlVerifier {
     fn require_operand_kind(
         operand: ValId,
         expected: ValueKindTag,
-        avail: &BTreeMap<ValId, ValueKindTag>,
+        avail: &DomScope<'_>,
         inst: &HlInst,
     ) -> RookResult<()> {
-        if avail.get(&operand) == Some(&expected) {
+        if avail.get(&operand) == Some(expected) {
             Ok(())
         } else {
             Err(hlrir_err(
@@ -829,7 +882,7 @@ impl HlVerifier {
     ///
     /// # Returns
     /// Ordered [`ValueKindTag`] vector.
-    fn lookup_kinds(vals: &[ValId], avail: &BTreeMap<ValId, ValueKindTag>) -> Vec<ValueKindTag> {
-        vals.iter().filter_map(|v| avail.get(v).copied()).collect()
+    fn lookup_kinds(vals: &[ValId], avail: &DomScope<'_>) -> Vec<ValueKindTag> {
+        vals.iter().filter_map(|v| avail.get(v)).collect()
     }
 }

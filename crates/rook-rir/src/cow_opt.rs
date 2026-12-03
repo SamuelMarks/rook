@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //! Copy-On-Modify (`COW`) reference-count optimization pass (`rook-rir::cow_opt`).
 //!
-//! Performs two sound, semantics-preserving reference-count transformations on [`Verified<RirModule>`]:
+//! Performs two sound, semantics-preserving reference-count transformations on [`rook_core::Verified<RirModule>`]:
 //! 1. **Single-Owner `EnsureUnique` Elision**: Eliminates `rir.ensure_unique %v` when `%v` is
 //!    statically proven `CowState::UniqueOwned` (`refcount == 1`) and has only that single SSA use.
 //! 2. **Loop-Invariant & Balanced Borrow `Retain`/`Release` Elision**: Eliminates matched
@@ -85,13 +85,13 @@ fn rewrite_unique_in_region(
         for mut inst in orig {
             substitute_op(&mut inst.op, subst);
             if let RirOp::EnsureUnique { input } = inst.op
-                && let Some((out_v, _)) = inst.results.first().copied()
                 && types
                     .get(&input)
                     .and_then(RirType::as_vec_box)
                     .is_some_and(|m| m.cow == CowState::UniqueOwned)
                 && uses.get(&input).copied().unwrap_or(0) == 1
             {
+                let out_v = inst.results.first().map_or(ValId::MIN, |p| p.0);
                 subst.insert(out_v, input);
                 continue;
             }
@@ -145,9 +145,7 @@ fn elide_borrows_in_block(insts: &[RirInst]) -> Vec<InstId> {
         if let RirOp::Retain { value } = &inst.op {
             active_retains.entry(*value).or_default().push(inst.id);
         } else if let RirOp::Release { value } = &inst.op {
-            if let Some(stack) = active_retains.get_mut(value)
-                && let Some(ret_id) = stack.pop()
-            {
+            if let Some(ret_id) = active_retains.get_mut(value).and_then(Vec::pop) {
                 drop_ids.insert(ret_id);
                 drop_ids.insert(inst.id);
             }

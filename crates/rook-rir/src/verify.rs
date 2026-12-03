@@ -1,25 +1,32 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //! Typestate SSA dominance, descriptor, and region verifier (`rook-rir::verify`).
 //!
-//! Consumes [`Unverified<RirModule>`] and produces [`Verified<RirModule>`] after validating:
-//! - Non-empty regions with unique [`BlockId`] memberships and reachable CFG blocks.
+//! Consumes [`rook_core::Unverified<RirModule>`] and produces [`rook_core::Verified<RirModule>`] after validating:
+//! - Non-empty regions with unique [`rook_core::BlockId`] memberships and reachable CFG blocks.
 //! - Global SSA single-assignment uniqueness across block parameters and instruction results.
 //! - Strict SSA dominance across multi-block CFG regions and nested child regions.
 //! - Descriptor and handle type invariants (`PromiseForce` requires `!rir.promise_ref`,
 //!   `EnvLoad`/`EnvStore` require `!rir.env_ref`, `Retain`/`Release` require reference-counted
 //!   descriptors, `EnsureUnique`/`SetNoNa` require `!rir.vec_box`, `ClosureCreate`/`Call(Direct)`
-//!   have valid [`FuncId`]s).
+//!   have valid [`rook_core::FuncId`]s).
 //! - Block termination, `Br`/`CondBr` target membership and parameter arity, and structured
 //!   `Return`/`Yield`/`Condition` arities.
 
-use crate::ir::{RirInst, RirModule, RirOp, RirType, ValId, rir_err};
+use crate::ir::{RirBlock, RirInst, RirModule, RirOp, RirType, ValId, rir_err};
 use rook_core::{BlockId, RegionId, Unverified, Verified};
 use rook_error::RookResult;
 use rook_hlrir::HlCallee;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Per-block SSA definitions and intra-region CFG successor indices.
-type RegionDefsAndCfg = (Vec<Vec<(ValId, RirType)>>, Vec<Vec<usize>>);
+/// Resolved per-block SSA definitions, instruction slices, and intra-region CFG successor indices.
+struct RegionSchedule<'a> {
+    /// Per-block `(ValId, RirType)` definitions (params + instruction results).
+    block_defs: Vec<Vec<(ValId, RirType)>>,
+    /// Per-block resolved `&'a RirInst` schedule.
+    block_insts: Vec<Vec<&'a RirInst>>,
+    /// Per-block CFG successor indices.
+    succs: Vec<Vec<usize>>,
+}
 
 /// Expected terminator discipline of a structured [`crate::ir::RirRegion`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +43,60 @@ enum RegionExitKind {
         /// Required number of forwarded loop-state values.
         expected_arity: usize,
     },
+}
+
+/// Linked lexical dominance environment avoiding `O(|outer|)` map clones across nested regions.
+struct DomTypes<'a> {
+    /// Optional enclosing region dominance scope.
+    parent: Option<&'a Self>,
+    /// Dominator-visible `(ValId, RirType)` bindings defined within the active region.
+    locals: BTreeMap<ValId, RirType>,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+impl<'a> DomTypes<'a> {
+    /// Creates an empty [`DomTypes`] inheriting dominating types from `parent`.
+    ///
+    /// # Arguments
+    /// * `parent` - Enclosing [`DomTypes`] reference, or `None` at function root.
+    ///
+    /// # Returns
+    /// Initialized [`DomTypes`].
+    const fn with_parent(parent: Option<&'a Self>) -> Self {
+        Self {
+            parent,
+            locals: BTreeMap::new(),
+        }
+    }
+
+    /// Resolves `v` across `locals` and enclosing `parent` scopes.
+    ///
+    /// # Arguments
+    /// * `v` - Target [`ValId`].
+    ///
+    /// # Returns
+    /// `Some(RirType)` if `v` dominates the current point, else `None`.
+    fn get(&self, v: &ValId) -> Option<RirType> {
+        let mut cur = Some(self);
+        while let Some(scope) = cur {
+            if let Some(&ty) = scope.locals.get(v) {
+                return Some(ty);
+            }
+            cur = scope.parent;
+        }
+        None
+    }
+
+    /// Checks whether `v` dominates the current point.
+    ///
+    /// # Arguments
+    /// * `v` - Target [`ValId`].
+    ///
+    /// # Returns
+    /// `true` when `v` is present in `self` or an ancestor scope.
+    fn contains_key(&self, v: &ValId) -> bool {
+        self.get(v).is_some()
+    }
 }
 
 /// Stateless typestate verifier upgrading [`Unverified<RirModule>`] to [`Verified<RirModule>`].
@@ -57,13 +118,12 @@ impl RirVerifier {
         let module = unverified.into_inner();
         for func in &module.funcs {
             let mut global_defs: BTreeSet<ValId> = BTreeSet::new();
-            let outer_types: BTreeMap<ValId, RirType> = BTreeMap::new();
             verify_region(
                 &module,
                 func.body,
                 None,
                 RegionExitKind::FuncReturn,
-                &outer_types,
+                None,
                 &mut global_defs,
             )?;
         }
@@ -105,7 +165,7 @@ fn verify_region(
     reg_id: RegionId,
     expected_entry_arity: Option<usize>,
     exit_kind: RegionExitKind,
-    outer_types: &BTreeMap<ValId, RirType>,
+    outer_types: Option<&DomTypes<'_>>,
     global_defs: &mut BTreeSet<ValId>,
 ) -> RookResult<()> {
     let reg = module.region(reg_id)?;
@@ -114,11 +174,13 @@ fn verify_region(
     };
 
     let mut block_index_map: BTreeMap<BlockId, usize> = BTreeMap::new();
+    let mut resolved_blocks: Vec<&RirBlock> = Vec::with_capacity(reg.blocks.len());
     for (idx, &bb_id) in reg.blocks.iter().enumerate() {
-        let _ = module.block(bb_id)?;
+        let blk = module.block(bb_id)?;
         if block_index_map.insert(bb_id, idx).is_some() {
             return Err(rir_err(format!("duplicate {bb_id} in {reg_id}"), None));
         }
+        resolved_blocks.push(blk);
     }
 
     if let Some(req_arity) = expected_entry_arity {
@@ -131,29 +193,27 @@ fn verify_region(
         }
     }
 
-    let (block_defs, succs) =
-        collect_region_defs_and_cfg(module, &reg.blocks, &block_index_map, global_defs)?;
-    let doms = compute_dominators(reg.blocks.len(), &succs)?;
+    let sched =
+        collect_region_defs_and_cfg(module, &resolved_blocks, &block_index_map, global_defs)?;
+    let doms = compute_dominators(resolved_blocks.len(), &sched.succs)?;
 
-    for (b_idx, &bb_id) in reg.blocks.iter().enumerate() {
-        let mut visible = outer_types.clone();
-        if let Some(dom_set) = doms.get(b_idx) {
-            for &d_idx in dom_set {
-                if d_idx != b_idx
-                    && let Some(defs) = block_defs.get(d_idx)
-                {
-                    for (v, ty) in defs {
-                        visible.insert(*v, *ty);
-                    }
+    for (b_idx, (&blk, insts)) in resolved_blocks
+        .iter()
+        .zip(sched.block_insts.iter())
+        .enumerate()
+    {
+        let mut visible = DomTypes::with_parent(outer_types);
+        for &d_idx in doms.get(b_idx).into_iter().flatten() {
+            if d_idx != b_idx {
+                for (v, ty) in sched.block_defs.get(d_idx).into_iter().flatten() {
+                    visible.locals.insert(*v, *ty);
                 }
             }
         }
-        let blk = module.block(bb_id)?;
         for p in &blk.params {
-            visible.insert(p.val, p.ty);
+            visible.locals.insert(p.val, p.ty);
         }
-        for &iid in &blk.insts {
-            let inst = module.inst(iid)?;
+        for &inst in insts {
             verify_inst(
                 module,
                 inst,
@@ -163,7 +223,7 @@ fn verify_region(
                 global_defs,
             )?;
             for (rv, rty) in &inst.results {
-                visible.insert(*rv, *rty);
+                visible.locals.insert(*rv, *rty);
             }
         }
     }
@@ -174,26 +234,27 @@ fn verify_region(
 ///
 /// # Arguments
 /// * `module` - [`RirModule`].
-/// * `blocks` - Ordered [`BlockId`]s in the region.
+/// * `blocks` - Ordered resolved [`RirBlock`]s in the region.
 /// * `block_index_map` - Intra-region `BlockId -> index` lookup table.
 /// * `global_defs` - Function-wide defined [`ValId`] set.
 ///
 /// # Returns
-/// [`RegionDefsAndCfg`] pair.
+/// [`RegionSchedule`] containing resolved instructions, definitions, and CFG edges.
 ///
 /// # Errors
 /// Returns [`rook_error::RookError::Ir`] on duplicate `ValId`s, missing/misplaced terminators, or invalid CFG targets.
-fn collect_region_defs_and_cfg(
-    module: &RirModule,
-    blocks: &[BlockId],
+fn collect_region_defs_and_cfg<'a>(
+    module: &'a RirModule,
+    blocks: &[&'a RirBlock],
     block_index_map: &BTreeMap<BlockId, usize>,
     global_defs: &mut BTreeSet<ValId>,
-) -> RookResult<RegionDefsAndCfg> {
+) -> RookResult<RegionSchedule<'a>> {
     let mut block_defs = Vec::with_capacity(blocks.len());
+    let mut block_insts = Vec::with_capacity(blocks.len());
     let mut succs = Vec::with_capacity(blocks.len());
 
-    for &bb_id in blocks {
-        let blk = module.block(bb_id)?;
+    for &blk in blocks {
+        let bb_id = blk.id;
         let mut defs = Vec::new();
         for p in &blk.params {
             if !global_defs.insert(p.val) {
@@ -202,13 +263,7 @@ fn collect_region_defs_and_cfg(
             defs.push((p.val, p.ty));
         }
 
-        let Some(&last_iid) = blk.insts.last() else {
-            return Err(rir_err(
-                format!("{bb_id} is empty (missing terminator)"),
-                None,
-            ));
-        };
-
+        let mut insts_vec = Vec::with_capacity(blk.insts.len());
         for (pos, &iid) in blk.insts.iter().enumerate() {
             let inst = module.inst(iid)?;
             let is_last = pos.saturating_add(1) == blk.insts.len();
@@ -224,15 +279,26 @@ fn collect_region_defs_and_cfg(
                 }
                 defs.push((rv, rty));
             }
+            insts_vec.push(inst);
         }
 
-        let term = module.inst(last_iid)?;
+        let Some(&term) = insts_vec.last() else {
+            return Err(rir_err(
+                format!("{bb_id} is empty (missing terminator)"),
+                None,
+            ));
+        };
         let edges = extract_terminator_succs(&term.op, block_index_map)?;
         block_defs.push(defs);
+        block_insts.push(insts_vec);
         succs.push(edges);
     }
 
-    Ok((block_defs, succs))
+    Ok(RegionSchedule {
+        block_defs,
+        block_insts,
+        succs,
+    })
 }
 
 /// Resolves intra-region successor indices for a terminator instruction.
@@ -287,10 +353,8 @@ fn compute_dominators(num_blocks: usize, succs: &[Vec<usize>]) -> RookResult<Vec
     let mut reachable = BTreeSet::new();
     let mut work = vec![0usize];
     while let Some(cur) = work.pop() {
-        if reachable.insert(cur)
-            && let Some(children) = succs.get(cur)
-        {
-            for &ch in children {
+        if reachable.insert(cur) {
+            for &ch in succs.get(cur).into_iter().flatten() {
                 work.push(ch);
             }
         }
@@ -318,15 +382,13 @@ fn compute_dominators(num_blocks: usize, succs: &[Vec<usize>]) -> RookResult<Vec
         changed = false;
         for b in 1..num_blocks {
             let mut next_dom: Option<BTreeSet<usize>> = None;
-            if let Some(b_preds) = preds.get(b) {
-                for &p in b_preds {
-                    if let Some(p_dom) = doms.get(p) {
-                        next_dom = Some(next_dom.map_or_else(
-                            || p_dom.clone(),
-                            |acc| acc.intersection(p_dom).copied().collect(),
-                        ));
-                    }
-                }
+            for &p in preds.get(b).into_iter().flatten() {
+                let _ = doms.get(p).map(|p_dom| {
+                    next_dom = Some(next_dom.take().map_or_else(
+                        || p_dom.clone(),
+                        |acc| acc.intersection(p_dom).copied().collect(),
+                    ));
+                });
             }
             let mut merged = next_dom.unwrap_or_default();
             merged.insert(b);
@@ -359,7 +421,7 @@ fn verify_inst(
     inst: &RirInst,
     exit_kind: RegionExitKind,
     block_index_map: &BTreeMap<BlockId, usize>,
-    visible: &BTreeMap<ValId, RirType>,
+    visible: &DomTypes<'_>,
     global_defs: &mut BTreeSet<ValId>,
 ) -> RookResult<()> {
     for op_val in inst.op.direct_operands() {
@@ -434,28 +496,28 @@ fn verify_result_arity(inst: &RirInst) -> RookResult<()> {
 fn verify_descriptor_and_callee_contracts(
     module: &RirModule,
     inst: &RirInst,
-    visible: &BTreeMap<ValId, RirType>,
+    visible: &DomTypes<'_>,
 ) -> RookResult<()> {
     if let RirOp::Retain { value } | RirOp::Release { value } = &inst.op {
-        if !visible.get(value).is_some_and(RirType::is_refcounted) {
+        if !visible.get(value).is_some_and(|t| t.is_refcounted()) {
             return Err(rir_err(
                 format!("retain/release operand {value} is not a reference-counted descriptor"),
                 inst.span,
             ));
         }
     } else if let RirOp::EnsureUnique { input } | RirOp::SetNoNa { target: input, .. } = &inst.op {
-        if visible.get(input).and_then(RirType::as_vec_box).is_none() {
+        if visible.get(input).is_none_or(|t| t.as_vec_box().is_none()) {
             return Err(rir_err(
                 format!("vec_box operation operand {input} is not !rir.vec_box"),
                 inst.span,
             ));
         }
     } else if let RirOp::EnvLoad { env, .. } | RirOp::EnvStore { env, .. } = &inst.op {
-        if visible.get(env) != Some(&RirType::EnvRef) {
+        if visible.get(env) != Some(RirType::EnvRef) {
             return Err(rir_err(format!("{env} is not !rir.env_ref"), inst.span));
         }
     } else if let RirOp::PromiseForce { promise } = &inst.op {
-        if visible.get(promise) != Some(&RirType::PromiseRef) {
+        if visible.get(promise) != Some(RirType::PromiseRef) {
             return Err(rir_err(
                 format!("{promise} is not !rir.promise_ref"),
                 inst.span,
@@ -492,7 +554,7 @@ fn verify_structured_regions_and_terminators(
     inst: &RirInst,
     exit_kind: RegionExitKind,
     block_index_map: &BTreeMap<BlockId, usize>,
-    visible: &BTreeMap<ValId, RirType>,
+    visible: &DomTypes<'_>,
     global_defs: &mut BTreeSet<ValId>,
 ) -> RookResult<()> {
     if let RirOp::PromiseCreate { body, .. } = &inst.op {
@@ -507,7 +569,7 @@ fn verify_structured_regions_and_terminators(
             *body,
             Some(0),
             RegionExitKind::StructuredYield { expected_arity: 1 },
-            visible,
+            Some(visible),
             global_defs,
         )
     } else if let RirOp::ScfIf {
@@ -524,7 +586,7 @@ fn verify_structured_regions_and_terminators(
             RegionExitKind::StructuredYield {
                 expected_arity: arity,
             },
-            visible,
+            Some(visible),
             global_defs,
         )?;
         verify_region(
@@ -534,7 +596,7 @@ fn verify_structured_regions_and_terminators(
             RegionExitKind::StructuredYield {
                 expected_arity: arity,
             },
-            visible,
+            Some(visible),
             global_defs,
         )
     } else if let RirOp::ScfFor {
@@ -548,7 +610,7 @@ fn verify_structured_regions_and_terminators(
             RegionExitKind::StructuredYield {
                 expected_arity: iter_args.len(),
             },
-            visible,
+            Some(visible),
             global_defs,
         )
     } else if let RirOp::ScfWhile {
@@ -565,7 +627,7 @@ fn verify_structured_regions_and_terminators(
             RegionExitKind::WhileCondition {
                 expected_arity: arity,
             },
-            visible,
+            Some(visible),
             global_defs,
         )?;
         verify_region(
@@ -575,7 +637,7 @@ fn verify_structured_regions_and_terminators(
             RegionExitKind::StructuredYield {
                 expected_arity: arity,
             },
-            visible,
+            Some(visible),
             global_defs,
         )
     } else {

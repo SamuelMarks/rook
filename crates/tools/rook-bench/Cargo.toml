@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+[package]
+name = "rook-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Clean-room R numerical/statistical benchmark runner and -O3 speedup/allocation verifier"
+
+[dependencies]
+rook-codegen.workspace = true
+rook-core.workspace = true
+rook-error.workspace = true
+rook-eval.workspace = true
+rook-hlrir.workspace = true
+rook-lit.workspace = true
+rook-rir.workspace = true
+rook-rt.workspace = true
+rook-source.workspace = true
+
+[lints]
+workspace = true

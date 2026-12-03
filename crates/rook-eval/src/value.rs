@@ -1,0 +1,736 @@
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//! Strongly-typed R 4.x runtime values, Copy-On-Modify (`COW`) boxes, and control-flow transfers (`rook-eval::value`).
+//!
+//! Uses `std::rc::Rc` reference counting so `Rc::strong_count == 1` enables zero-copy in-place
+//! updates (`0` COW copies) while `strong_count > 1` triggers exact Copy-On-Modify cloning.
+
+use rook_core::{RComplex, RDouble, RInteger, RLogical};
+use rook_error::{RookError, RookResult};
+use rook_rt::CompactSeqDesc;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+/// Constructs a runtime [`RookError::Runtime`] without source span context.
+///
+/// # Arguments
+/// * `message` - Human-readable R runtime error message.
+///
+/// # Returns
+/// [`RookError::Runtime`].
+#[must_use]
+pub fn rt_err(message: impl Into<String>) -> RookError {
+    RookError::Runtime {
+        message: message.into(),
+        span: None,
+    }
+}
+
+/// Per-dimension optional character name vectors (`dimnames(x)`).
+pub type DimNamesList = Vec<Option<Vec<Option<String>>>>;
+
+/// Canonical R object attributes attached to vectors, lists, and language calls.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RAttrs {
+    /// Element names (`names(x)`), where `None` inside the vector represents `NA_character_`.
+    pub names: Option<Vec<Option<String>>>,
+    /// Multi-dimensional extents (`dim(x)`).
+    pub dim: Option<Vec<usize>>,
+    /// Per-dimension name vectors (`dimnames(x)`).
+    pub dimnames: Option<DimNamesList>,
+    /// Explicit S3 `oldClass(x)` vector (`class` attribute).
+    pub class: Option<Vec<String>>,
+    /// Arbitrary user-defined attributes (`attr(x, key)`).
+    pub custom: BTreeMap<String, RVal>,
+}
+
+impl RAttrs {
+    /// Returns `true` when every attribute slot (`names`, `dim`, `dimnames`, `class`, `custom`) is empty.
+    ///
+    /// # Returns
+    /// `true` iff no attributes are set.
+    #[must_use]
+    pub fn is_completely_empty(&self) -> bool {
+        self.names.is_none()
+            && self.dim.is_none()
+            && self.dimnames.is_none()
+            && self.class.is_none()
+            && self.custom.is_empty()
+    }
+}
+
+/// Homogeneous typed payload of an R atomic vector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AtomicStorage {
+    /// Raw byte vector (`typeof == "raw"`).
+    Raw(
+        /// Contiguous raw bytes.
+        Vec<u8>,
+    ),
+    /// Three-valued logical vector (`typeof == "logical"`).
+    Logical(
+        /// Contiguous [`RLogical`] elements.
+        Vec<RLogical>,
+    ),
+    /// Checked 32-bit integer vector (`typeof == "integer"`).
+    Integer(
+        /// Contiguous [`RInteger`] elements.
+        Vec<RInteger>,
+    ),
+    /// IEEE-754 double vector (`typeof == "double"`).
+    Double(
+        /// Contiguous [`RDouble`] elements.
+        Vec<RDouble>,
+    ),
+    /// Complex pair vector (`typeof == "complex"`).
+    Complex(
+        /// Contiguous [`RComplex`] elements.
+        Vec<RComplex>,
+    ),
+    /// UTF-8 character vector (`typeof == "character"`, `None` == `NA_character_`).
+    Character(
+        /// Contiguous optional string elements.
+        Vec<Option<String>>,
+    ),
+}
+
+impl AtomicStorage {
+    /// Returns the number of elements in this atomic vector payload.
+    ///
+    /// # Returns
+    /// Element count.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        match self {
+            Self::Raw(v) => v.len(),
+            Self::Logical(v) => v.len(),
+            Self::Integer(v) => v.len(),
+            Self::Double(v) => v.len(),
+            Self::Complex(v) => v.len(),
+            Self::Character(v) => v.len(),
+        }
+    }
+
+    /// Returns `true` iff `self.len() == 0`.
+    ///
+    /// # Returns
+    /// `true` when empty.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns the R `typeof(x)` string for this atomic storage kind.
+    ///
+    /// # Returns
+    /// Static R type name (`"raw"`, `"logical"`, `"integer"`, `"double"`, `"complex"`, `"character"`).
+    #[must_use]
+    pub const fn typeof_str(&self) -> &'static str {
+        match self {
+            Self::Raw(_) => "raw",
+            Self::Logical(_) => "logical",
+            Self::Integer(_) => "integer",
+            Self::Double(_) => "double",
+            Self::Complex(_) => "complex",
+            Self::Character(_) => "character",
+        }
+    }
+}
+
+/// Reference-counted (`COW`) atomic vector pairing [`AtomicStorage`] with [`RAttrs`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct VecBox {
+    /// Typed element buffer.
+    pub storage: AtomicStorage,
+    /// Object attributes.
+    pub attrs: RAttrs,
+}
+
+/// Reference-counted (`COW`) generic vector (`list`), `pairlist`, or `expression` vector.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ListBox {
+    /// Heterogeneous element slots.
+    pub elems: Vec<RVal>,
+    /// `true` when representing an R dotted `pairlist`.
+    pub is_pairlist: bool,
+    /// `true` when representing an R `expression(...)` vector.
+    pub is_expr_vec: bool,
+    /// Object attributes.
+    pub attrs: RAttrs,
+}
+
+/// Reference-counted (`COW`) homoiconic R language call object (`typeof == "language"`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LangCall {
+    /// Callee head (`Symbol` or arbitrary callable expression).
+    pub head: RVal,
+    /// Ordered `(optional_tag, argument_expr)` pairs.
+    pub args: Vec<(Option<String>, RVal)>,
+    /// Optional language object attributes.
+    pub attrs: RAttrs,
+}
+
+/// Formal parameter specification inside an R [`ClosureVal`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct FormalSpec {
+    /// Parameter name (`"..."` when `is_dots` is `true`).
+    pub name: String,
+    /// Optional default value expression (`None` when parameter has no default).
+    pub default_expr: Option<RVal>,
+    /// `true` iff this parameter is variadic `...`.
+    pub is_dots: bool,
+}
+
+/// Reference-counted R lexical closure (`typeof == "closure"`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClosureVal {
+    /// Monotonic closure identity handle for `identical(f, g)` checks.
+    pub id: u32,
+    /// Ordered formal parameter list.
+    pub params: Vec<FormalSpec>,
+    /// Unevaluated homoiconic body expression.
+    pub body: RVal,
+    /// Enclosing lexical environment arena identifier.
+    pub env_id: u32,
+}
+
+/// Reference-counted S4 formal instance (`isS4(x) == TRUE`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct S4Box {
+    /// Concrete S4 class name.
+    pub class_name: String,
+    /// Named slot values (`slot(x, name)` / `x@name`).
+    pub slots: BTreeMap<String, RVal>,
+}
+
+/// Unified R 4.x runtime value (`SEXP` equivalent with zero `unsafe` pointer casts).
+#[derive(Debug, Clone, PartialEq)]
+pub enum RVal {
+    /// `NULL` (`typeof == "NULL"`).
+    Null,
+    /// Missing call/formal argument token (`quote(expr = )`).
+    MissingArg,
+    /// Interned/named language symbol (`typeof == "symbol"`).
+    Symbol(
+        /// Symbol text.
+        String,
+    ),
+    /// Copy-On-Modify atomic vector (`raw`, `logical`, `integer`, `double`, `complex`, `character`).
+    Atomic(
+        /// Shared/unique atomic vector allocation.
+        Rc<VecBox>,
+    ),
+    /// `O(1)` compact integer arithmetic sequence (`1L:1000000000L`) with optional attributes.
+    CompactSeq(
+        /// Arithmetic progression descriptor.
+        CompactSeqDesc,
+        /// Optional attributes (`names`, `dim`, `class`, etc.).
+        Rc<RAttrs>,
+    ),
+    /// Copy-On-Modify `list`, `pairlist`, or `expression` vector.
+    List(
+        /// Shared/unique generic vector allocation.
+        Rc<ListBox>,
+    ),
+    /// Copy-On-Modify homoiconic language call (`typeof == "language"`).
+    Call(
+        /// Shared/unique call node allocation.
+        Rc<LangCall>,
+    ),
+    /// Lexical closure (`typeof == "closure"`).
+    Closure(
+        /// Shared closure definition.
+        Rc<ClosureVal>,
+    ),
+    /// Built-in primitive or base function (`typeof == "builtin"` / `"closure"`).
+    Builtin(
+        /// Canonical builtin function name.
+        String,
+    ),
+    /// Mutable lexical environment reference (`typeof == "environment"`).
+    Env(
+        /// Environment slot index in `Vm::envs`.
+        u32,
+    ),
+    /// S4 formal class instance (`typeof == "S4"`).
+    S4(
+        /// Shared/unique S4 instance allocation.
+        Rc<S4Box>,
+    ),
+}
+
+impl RVal {
+    /// Constructs a 1-element unattributed logical vector.
+    ///
+    /// # Arguments
+    /// * `v` - [`RLogical`] scalar.
+    ///
+    /// # Returns
+    /// Scalar [`RVal::Atomic`].
+    #[must_use]
+    pub fn scalar_lgl(v: RLogical) -> Self {
+        Self::lgl_vec(vec![v])
+    }
+
+    /// Constructs a 1-element unattributed boolean logical vector.
+    ///
+    /// # Arguments
+    /// * `b` - Rust boolean.
+    ///
+    /// # Returns
+    /// Scalar [`RVal::Atomic`].
+    #[must_use]
+    pub fn scalar_bool(b: bool) -> Self {
+        Self::scalar_lgl(RLogical::from_bool(b))
+    }
+
+    /// Constructs a 1-element unattributed integer vector.
+    ///
+    /// # Arguments
+    /// * `v` - [`RInteger`] scalar.
+    ///
+    /// # Returns
+    /// Scalar [`RVal::Atomic`].
+    #[must_use]
+    pub fn scalar_int(v: RInteger) -> Self {
+        Self::int_vec(vec![v])
+    }
+
+    /// Constructs a 1-element unattributed double vector.
+    ///
+    /// # Arguments
+    /// * `v` - [`RDouble`] scalar.
+    ///
+    /// # Returns
+    /// Scalar [`RVal::Atomic`].
+    #[must_use]
+    pub fn scalar_dbl(v: RDouble) -> Self {
+        Self::dbl_vec(vec![v])
+    }
+
+    /// Constructs a 1-element unattributed complex vector.
+    ///
+    /// # Arguments
+    /// * `v` - [`RComplex`] scalar.
+    ///
+    /// # Returns
+    /// Scalar [`RVal::Atomic`].
+    #[must_use]
+    pub fn scalar_cplx(v: RComplex) -> Self {
+        Self::cplx_vec(vec![v])
+    }
+
+    /// Constructs a 1-element unattributed character vector (`Some(s)` or `None` for `NA_character_`).
+    ///
+    /// # Arguments
+    /// * `v` - Optional string value.
+    ///
+    /// # Returns
+    /// Scalar [`RVal::Atomic`].
+    #[must_use]
+    pub fn scalar_chr(v: Option<String>) -> Self {
+        Self::chr_vec(vec![v])
+    }
+
+    /// Constructs a 1-element unattributed non-`NA` character string vector.
+    ///
+    /// # Arguments
+    /// * `s` - UTF-8 string value.
+    ///
+    /// # Returns
+    /// Scalar [`RVal::Atomic`].
+    #[must_use]
+    pub fn scalar_str(s: impl Into<String>) -> Self {
+        Self::scalar_chr(Some(s.into()))
+    }
+
+    /// Constructs an unattributed raw byte vector.
+    ///
+    /// # Arguments
+    /// * `v` - Raw bytes.
+    ///
+    /// # Returns
+    /// [`RVal::Atomic`] wrapping [`AtomicStorage::Raw`].
+    #[must_use]
+    pub fn raw_vec(v: Vec<u8>) -> Self {
+        Self::Atomic(Rc::new(VecBox {
+            storage: AtomicStorage::Raw(v),
+            attrs: RAttrs::default(),
+        }))
+    }
+
+    /// Constructs an unattributed logical vector.
+    ///
+    /// # Arguments
+    /// * `v` - [`RLogical`] elements.
+    ///
+    /// # Returns
+    /// [`RVal::Atomic`] wrapping [`AtomicStorage::Logical`].
+    #[must_use]
+    pub fn lgl_vec(v: Vec<RLogical>) -> Self {
+        Self::Atomic(Rc::new(VecBox {
+            storage: AtomicStorage::Logical(v),
+            attrs: RAttrs::default(),
+        }))
+    }
+
+    /// Constructs an unattributed integer vector.
+    ///
+    /// # Arguments
+    /// * `v` - [`RInteger`] elements.
+    ///
+    /// # Returns
+    /// [`RVal::Atomic`] wrapping [`AtomicStorage::Integer`].
+    #[must_use]
+    pub fn int_vec(v: Vec<RInteger>) -> Self {
+        Self::Atomic(Rc::new(VecBox {
+            storage: AtomicStorage::Integer(v),
+            attrs: RAttrs::default(),
+        }))
+    }
+
+    /// Constructs an unattributed double vector.
+    ///
+    /// # Arguments
+    /// * `v` - [`RDouble`] elements.
+    ///
+    /// # Returns
+    /// [`RVal::Atomic`] wrapping [`AtomicStorage::Double`].
+    #[must_use]
+    pub fn dbl_vec(v: Vec<RDouble>) -> Self {
+        Self::Atomic(Rc::new(VecBox {
+            storage: AtomicStorage::Double(v),
+            attrs: RAttrs::default(),
+        }))
+    }
+
+    /// Constructs an unattributed complex vector.
+    ///
+    /// # Arguments
+    /// * `v` - [`RComplex`] elements.
+    ///
+    /// # Returns
+    /// [`RVal::Atomic`] wrapping [`AtomicStorage::Complex`].
+    #[must_use]
+    pub fn cplx_vec(v: Vec<RComplex>) -> Self {
+        Self::Atomic(Rc::new(VecBox {
+            storage: AtomicStorage::Complex(v),
+            attrs: RAttrs::default(),
+        }))
+    }
+
+    /// Constructs an unattributed character vector.
+    ///
+    /// # Arguments
+    /// * `v` - Optional string elements (`None` == `NA_character_`).
+    ///
+    /// # Returns
+    /// [`RVal::Atomic`] wrapping [`AtomicStorage::Character`].
+    #[must_use]
+    pub fn chr_vec(v: Vec<Option<String>>) -> Self {
+        Self::Atomic(Rc::new(VecBox {
+            storage: AtomicStorage::Character(v),
+            attrs: RAttrs::default(),
+        }))
+    }
+
+    /// Constructs an unattributed generic `list` (or named `list` when `names` is `Some`).
+    ///
+    /// # Arguments
+    /// * `elems` - List elements.
+    /// * `names` - Optional element names.
+    ///
+    /// # Returns
+    /// [`RVal::List`].
+    #[must_use]
+    pub fn list_with_names(elems: Vec<Self>, names: Option<Vec<Option<String>>>) -> Self {
+        Self::List(Rc::new(ListBox {
+            elems,
+            is_pairlist: false,
+            is_expr_vec: false,
+            attrs: RAttrs {
+                names,
+                ..RAttrs::default()
+            },
+        }))
+    }
+
+    /// Constructs a homoiconic language [`RVal::Call`] node.
+    ///
+    /// # Arguments
+    /// * `head` - Callee expression (`RVal::Symbol` or callable).
+    /// * `args` - Ordered `(optional_tag, arg_expr)` pairs.
+    ///
+    /// # Returns
+    /// [`RVal::Call`].
+    #[must_use]
+    pub fn make_call(head: Self, args: Vec<(Option<String>, Self)>) -> Self {
+        Self::Call(Rc::new(LangCall {
+            head,
+            args,
+            attrs: RAttrs::default(),
+        }))
+    }
+
+    /// Returns R's `typeof(self)` string.
+    ///
+    /// # Returns
+    /// Canonical R internal storage type string.
+    #[must_use]
+    pub fn typeof_str(&self) -> &'static str {
+        match self {
+            Self::Null => "NULL",
+            Self::MissingArg | Self::Symbol(_) => "symbol",
+            Self::Atomic(vb) => vb.storage.typeof_str(),
+            Self::CompactSeq(_, _) => "integer",
+            Self::List(lb) => {
+                if lb.is_expr_vec {
+                    "expression"
+                } else if lb.is_pairlist {
+                    "pairlist"
+                } else {
+                    "list"
+                }
+            }
+            Self::Call(_) => "language",
+            Self::Closure(_) | Self::Builtin(_) => "closure",
+            Self::Env(_) => "environment",
+            Self::S4(_) => "S4",
+        }
+    }
+
+    /// Returns the element count (`length(self)`) in `O(1)` time (supporting 64-bit compact ranges).
+    ///
+    /// # Returns
+    /// Logical element length (`u64`).
+    #[must_use]
+    pub fn r_len_u64(&self) -> u64 {
+        match self {
+            Self::Null => 0,
+            Self::MissingArg
+            | Self::Symbol(_)
+            | Self::Closure(_)
+            | Self::Builtin(_)
+            | Self::Env(_)
+            | Self::S4(_) => 1,
+            Self::Atomic(vb) => u64::try_from(vb.storage.len()).unwrap_or(u64::MAX),
+            Self::CompactSeq(seq, _) => seq.len(),
+            Self::List(lb) => u64::try_from(lb.elems.len()).unwrap_or(u64::MAX),
+            Self::Call(lc) => u64::try_from(lc.args.len()).unwrap_or(0).saturating_add(1),
+        }
+    }
+
+    /// Returns `&RAttrs` attached to this value, if any.
+    ///
+    /// # Returns
+    /// Optional reference to [`RAttrs`].
+    #[must_use]
+    pub fn attrs(&self) -> Option<&RAttrs> {
+        match self {
+            Self::Atomic(vb) => Some(&vb.attrs),
+            Self::CompactSeq(_, a) => Some(a.as_ref()),
+            Self::List(lb) => Some(&lb.attrs),
+            Self::Call(lc) => Some(&lc.attrs),
+            Self::Null
+            | Self::MissingArg
+            | Self::Symbol(_)
+            | Self::Closure(_)
+            | Self::Builtin(_)
+            | Self::Env(_)
+            | Self::S4(_) => None,
+        }
+    }
+
+    /// Returns `true` when R's `is.object(self)` bit holds (explicit S3 `class` attr or S4 object).
+    ///
+    /// # Returns
+    /// `true` iff `oldClass(self)` is non-empty or `self` is [`RVal::S4`].
+    #[must_use]
+    pub fn is_object(&self) -> bool {
+        if matches!(self, Self::S4(_)) {
+            return true;
+        }
+        self.attrs()
+            .and_then(|a| a.class.as_ref())
+            .is_some_and(|c| !c.is_empty())
+    }
+
+    /// Acquires mutable access to [`RAttrs`], incrementing `cow_copies` iff shared (`strong_count > 1`).
+    ///
+    /// # Arguments
+    /// * `cow_copies` - Mutable COW copy counter incremented when cloning shared storage.
+    ///
+    /// # Returns
+    /// Mutable reference to [`RAttrs`].
+    ///
+    /// # Errors
+    /// Returns [`RookError::Runtime`] when setting attributes on `NULL` or non-attributable values.
+    pub fn attrs_mut(&mut self, cow_copies: &mut u64) -> RookResult<&mut RAttrs> {
+        match self {
+            Self::Atomic(rc) => {
+                if Rc::strong_count(rc) > 1 {
+                    *cow_copies = cow_copies.saturating_add(1);
+                }
+                Ok(&mut Rc::make_mut(rc).attrs)
+            }
+            Self::CompactSeq(_, rc) => {
+                if Rc::strong_count(rc) > 1 {
+                    *cow_copies = cow_copies.saturating_add(1);
+                }
+                Ok(Rc::make_mut(rc))
+            }
+            Self::List(rc) => {
+                if Rc::strong_count(rc) > 1 {
+                    *cow_copies = cow_copies.saturating_add(1);
+                }
+                Ok(&mut Rc::make_mut(rc).attrs)
+            }
+            Self::Call(rc) => {
+                if Rc::strong_count(rc) > 1 {
+                    *cow_copies = cow_copies.saturating_add(1);
+                }
+                Ok(&mut Rc::make_mut(rc).attrs)
+            }
+            Self::Null => Err(rt_err("attempt to set an attribute on NULL")),
+            Self::MissingArg
+            | Self::Symbol(_)
+            | Self::Closure(_)
+            | Self::Builtin(_)
+            | Self::Env(_)
+            | Self::S4(_) => Err(rt_err("cannot set attributes on this object")),
+        }
+    }
+
+    /// Materializes a [`RVal::CompactSeq`] into a mutable [`VecBox`] if needed, returning `&mut VecBox`
+    /// with exact Copy-On-Modify tracking (`0` copies when `Rc::strong_count == 1`).
+    ///
+    /// # Arguments
+    /// * `cow_copies` - Mutable COW copy counter incremented iff `strong_count > 1`.
+    ///
+    /// # Returns
+    /// Mutable reference to the uniquely owned [`VecBox`].
+    ///
+    /// # Errors
+    /// Returns [`RookError::Runtime`] if `self` is not an atomic vector or compact sequence.
+    pub fn make_atomic_mut(&mut self, cow_copies: &mut u64) -> RookResult<&mut VecBox> {
+        if let Self::CompactSeq(seq, attrs) = self {
+            let ints = seq
+                .materialize_i32()
+                .ok_or_else(|| rt_err("sequence too long to materialize"))?;
+            let cloned_attrs = (**attrs).clone();
+            *self = Self::Atomic(Rc::new(VecBox {
+                storage: AtomicStorage::Integer(ints),
+                attrs: cloned_attrs,
+            }));
+        }
+        match self {
+            Self::Atomic(rc) => {
+                if Rc::strong_count(rc) > 1 {
+                    *cow_copies = cow_copies.saturating_add(1);
+                }
+                Ok(Rc::make_mut(rc))
+            }
+            Self::Null
+            | Self::MissingArg
+            | Self::Symbol(_)
+            | Self::CompactSeq(_, _)
+            | Self::List(_)
+            | Self::Call(_)
+            | Self::Closure(_)
+            | Self::Builtin(_)
+            | Self::Env(_)
+            | Self::S4(_) => Err(rt_err("object is not an atomic vector")),
+        }
+    }
+}
+
+/// Evaluated value paired with R's visibility flag (`withVisible`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EvalOutput {
+    /// Resulting R value.
+    pub value: RVal,
+    /// `true` when top-level evaluation should auto-`print(value)`.
+    pub visible: bool,
+}
+
+impl EvalOutput {
+    /// Constructs a visible [`EvalOutput`].
+    ///
+    /// # Arguments
+    /// * `value` - Evaluated [`RVal`].
+    ///
+    /// # Returns
+    /// Visible [`EvalOutput`].
+    #[must_use]
+    pub const fn vis(value: RVal) -> Self {
+        Self {
+            value,
+            visible: true,
+        }
+    }
+
+    /// Constructs an invisible [`EvalOutput`].
+    ///
+    /// # Arguments
+    /// * `value` - Evaluated [`RVal`].
+    ///
+    /// # Returns
+    /// Invisible [`EvalOutput`].
+    #[must_use]
+    pub const fn invis(value: RVal) -> Self {
+        Self {
+            value,
+            visible: false,
+        }
+    }
+}
+
+/// Structured unwind-safe non-local control flow (without C `longjmp`).
+#[derive(Debug)]
+pub enum EvalFlow {
+    /// Early function `return(val)` targeting frame `frame_depth`.
+    Return(
+        /// Return value and visibility.
+        EvalOutput,
+    ),
+    /// Loop `break`.
+    Break,
+    /// Loop `next`.
+    Next,
+    /// Exiting `tryCatch` handler transfer targeting `handler_id`.
+    ExitingCatch {
+        /// Target `tryCatch` handler slot identifier.
+        handler_id: u32,
+        /// Matched handler function value.
+        handler_fn: RVal,
+        /// Condition object passed to `handler_fn`.
+        condition: RVal,
+    },
+    /// `invokeRestart(name, ...)` transfer targeting `restart_id`.
+    RestartJump {
+        /// Target `withRestarts` entry identifier.
+        restart_id: u32,
+        /// Evaluated restart arguments.
+        args: Vec<RVal>,
+    },
+    /// Uncaught runtime error.
+    Error(
+        /// Underlying [`RookError`].
+        RookError,
+    ),
+}
+
+impl From<RookError> for EvalFlow {
+    /// Wraps a [`RookError`] into [`EvalFlow::Error`].
+    ///
+    /// # Arguments
+    /// * `err` - Originating [`RookError`].
+    ///
+    /// # Returns
+    /// [`EvalFlow::Error`].
+    fn from(err: RookError) -> Self {
+        Self::Error(err)
+    }
+}
+
+/// Internal evaluator result type distinguishing normal [`EvalOutput`] from [`EvalFlow`] transfers.
+pub type FlowResult<T = EvalOutput> = core::result::Result<T, EvalFlow>;

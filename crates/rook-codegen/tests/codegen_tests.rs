@@ -1,0 +1,1946 @@
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//! Domain 12.5 `.mlir` / `.ll` `FileCheck` suites and 100% branch-coverage tests for `rook-codegen`.
+#![allow(clippy::too_many_lines, clippy::similar_names)]
+
+use rook_codegen::{
+    AotCompiler, ClangToolDriver, CodegenContext, ElementalKernelOp, JitEngine, JitExecOutcome,
+    LlvmToolDriver, MlirBlock, MlirDialect, MlirElemTy, MlirFunc, MlirInst, MlirModule, MlirOp,
+    MlirType, MlirVal, OptLevel, RuntimeSymbol, TargetConfig, codegen_err, lower_rir_to_mlir,
+    print_mlir, run_mlir_passes, sanitize_ident, translate_mlir_to_llvm_ir,
+    verify_balanced_refcounts,
+};
+use rook_core::{
+    BlockId, FileId, FuncId, InstId, RComplex, RDouble, RInteger, RLogical, RRaw, RegionId,
+    Unresolved, Unverified,
+};
+use rook_error::{RookResult, ensure};
+use rook_hlrir::{
+    HlArithOp, HlCallee, HlMathOp, HlReduceKind, HlScalar, HlSubsetKind, HlUnaryOp,
+    lower_sema_module, optimize_hlrir,
+};
+use rook_lit::{parse_lit_directives, verify_filecheck};
+use rook_parser::parse_source;
+use rook_rir::{
+    RirBlock, RirBlockParam, RirBoxMeta, RirElemTy, RirFunc, RirInst, RirModule, RirOp, RirRank,
+    RirRegion, RirType, ValId, bufferize_hlrir, optimize_rir, parse_rir, verify_rir,
+};
+use rook_rt::{
+    RefCountWord, RtHeap, Sexp, SexpTag, VecData, VecElemKind, VecFlags, VecHeader, VecId,
+};
+use rook_sema::{CowState, ScopePurity, analyze_module};
+use rook_source::SymbolInterner;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Executes all Domain 12.5 `.mlir` and `.ll` `FileCheck` tests under `tests/lit/mlir/`.
+///
+/// # Returns
+/// `Ok(())` when every `FileCheck` assertion passes and `.ll` compiles cleanly via `clang`.
+///
+/// # Errors
+/// Propagates file I/O, RIR parse/verify, MLIR/LLVM lowering, or `FileCheck` errors.
+#[test]
+fn domain_12_5_mlir_and_llvm_filecheck_suites_pass() -> RookResult<()> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/lit/mlir");
+    let cases = [
+        ("01_linalg_matmul.mlir", true),
+        ("02_simd_vectorization.mlir", true),
+        ("03_blas_and_balanced_drops.ll", false),
+    ];
+    let ctx = CodegenContext::new(TargetConfig::host(), OptLevel::O3)?;
+    let clang = ClangToolDriver::default();
+    let aot = AotCompiler::new(&ctx, &clang);
+
+    for (filename, emit_mlir_flag) in cases {
+        let path = dir.join(filename);
+        let text =
+            fs::read_to_string(&path).map_err(|e| rook_error::RookError::io_with_path(&path, e))?;
+        let spec = parse_lit_directives(&path, &text)?;
+
+        let rir_start = text.find("rir.module").unwrap_or(0);
+        let rir_src = text.get(rir_start..).unwrap_or_default();
+        let mut interner = SymbolInterner::new();
+        let raw_rir = parse_rir(rir_src, &mut interner)?;
+        let verified_rir = verify_rir(raw_rir)?;
+
+        let raw_mlir = lower_rir_to_mlir(&ctx, &verified_rir, &interner)?;
+        let opt_mlir = run_mlir_passes(&ctx, &raw_mlir)?;
+        let rendered = if emit_mlir_flag {
+            print_mlir(&opt_mlir)
+        } else {
+            aot.emit_llvm_ir(&opt_mlir)?
+        };
+        verify_filecheck(&path, &spec.checks, &rendered)?;
+
+        // Also verify real clang -x ir assembly emission on every lit module!
+        let asm = aot.emit_assembly(&opt_mlir)?;
+        ensure(
+            !asm.trim().is_empty(),
+            "clang emitted non-empty native assembly",
+        )?;
+    }
+    Ok(())
+}
+
+/// Tests `OptLevel`, `MlirDialect`, `TargetConfig`, `CodegenContext`, `MlirType`, and `sanitize_ident`.
+///
+/// # Returns
+/// `Ok(())` when all context, dialect, and target configuration checks pass.
+///
+/// # Errors
+/// Returns [`rook_error::RookError`] on assertion failure.
+#[test]
+fn context_dialects_opt_levels_and_types_validate_cleanly() -> RookResult<()> {
+    ensure(OptLevel::default() == OptLevel::O2, "default O2")?;
+    for (flag, expected, vec_on, tile_on, clang_s) in [
+        ("-O0", OptLevel::O0, false, false, "-O0"),
+        ("1", OptLevel::O1, false, false, "-O1"),
+        ("O2", OptLevel::O2, true, false, "-O2"),
+        ("-O3", OptLevel::O3, true, true, "-O3"),
+    ] {
+        let parsed = OptLevel::from_cli_flag(flag)?;
+        ensure(parsed == expected, "OptLevel parse")?;
+        ensure(parsed.enables_vectorization() == vec_on, "vec flag")?;
+        ensure(parsed.enables_tiling() == tile_on, "tile flag")?;
+        ensure(parsed.to_string() == clang_s, "Display OptLevel")?;
+    }
+    ensure(
+        OptLevel::from_cli_flag("-O9").is_err(),
+        "bad opt flag rejected",
+    )?;
+
+    for d in MlirDialect::ALL {
+        ensure(!d.namespace().is_empty(), "dialect namespace")?;
+    }
+
+    let apple = TargetConfig::apple_silicon();
+    let x86 = TargetConfig::x86_64_avx2();
+    let def_t = TargetConfig::default();
+    ensure(
+        apple.cpu == "apple-m1" && x86.cpu == "x86-64-v3" && !def_t.triple.is_empty(),
+        "targets",
+    )?;
+
+    let mut empty_triple = apple.clone();
+    empty_triple.triple = "   ".to_owned();
+    ensure(
+        CodegenContext::new(empty_triple.clone(), OptLevel::O2).is_err(),
+        "empty triple err",
+    )?;
+    ensure(
+        CodegenContext::with_dialects(vec![MlirDialect::Func], empty_triple, OptLevel::O2).is_err(),
+        "with_dialects propagates target err",
+    )?;
+
+    let mut zero_f64 = apple.clone();
+    zero_f64.f64_simd_lanes = 0;
+    ensure(
+        CodegenContext::new(zero_f64, OptLevel::O2).is_err(),
+        "zero f64 lanes err",
+    )?;
+
+    let mut zero_i32 = apple;
+    zero_i32.i32_simd_lanes = 0;
+    ensure(
+        CodegenContext::new(zero_i32, OptLevel::O2).is_err(),
+        "zero i32 lanes err",
+    )?;
+
+    let min_ctx = CodegenContext::with_dialects(vec![MlirDialect::Func], x86, OptLevel::O2)?;
+    ensure(
+        min_ctx.require_dialect(MlirDialect::Func).is_ok(),
+        "Func registered",
+    )?;
+    ensure(
+        min_ctx.require_dialect(MlirDialect::Vector).is_err(),
+        "Vector missing",
+    )?;
+    let _ = CodegenContext::llvm_backend_enabled();
+    ensure(
+        codegen_err("probe").to_string().contains("probe"),
+        "codegen_err",
+    )?;
+
+    ensure(sanitize_ident("") == "_", "empty ident")?;
+    ensure(
+        sanitize_ident("9a+b_c") == "_9a_x2bb_c",
+        "digit/symbol ident",
+    )?;
+
+    // MlirElemTy & MlirType coverage across all variants
+    for (ety, s, refc) in [
+        (MlirType::Index, "index", false),
+        (MlirType::I1, "i1", false),
+        (MlirType::I32, "i32", false),
+        (MlirType::I64, "i64", false),
+        (MlirType::F64, "f64", false),
+        (MlirType::MemRef1D(MlirElemTy::I1), "memref<?xi1>", true),
+        (MlirType::MemRef1D(MlirElemTy::I8), "memref<?xi8>", true),
+        (MlirType::MemRef1D(MlirElemTy::I64), "memref<?xi64>", true),
+        (MlirType::MemRef2D(MlirElemTy::F64), "memref<?x?xf64>", true),
+        (
+            MlirType::Vector {
+                lanes: 4,
+                elem: MlirElemTy::F64,
+            },
+            "vector<4xf64>",
+            false,
+        ),
+        (
+            MlirType::SexpStruct,
+            "!llvm.struct<\"rook.sexp\", (i64, i64)>",
+            true,
+        ),
+        (MlirType::LlvmPtr, "!llvm.ptr", true),
+    ] {
+        ensure(
+            ety.to_string() == s && ety.is_refcounted() == refc,
+            "MlirType fmt/refc",
+        )?;
+    }
+    for r_elem in [
+        RirElemTy::Logical,
+        RirElemTy::Int,
+        RirElemTy::Double,
+        RirElemTy::Complex,
+        RirElemTy::Raw,
+        RirElemTy::Character,
+        RirElemTy::Sexp,
+    ] {
+        let dyn_box = RirType::VecBox(RirBoxMeta {
+            elem_ty: r_elem,
+            rank: RirRank::Dynamic,
+            cow: CowState::UniqueOwned,
+            no_na: true,
+            is_object: false,
+            has_attrs: false,
+        });
+        ensure(
+            MlirType::from_rir_type(&dyn_box).is_refcounted(),
+            "VecBox refc",
+        )?;
+    }
+    for r_ty in [
+        RirType::Sexp,
+        RirType::SeqBox,
+        RirType::EnvRef,
+        RirType::PromiseRef,
+        RirType::ClosureRef,
+        RirType::Index,
+        RirType::I1,
+        RirType::I32,
+        RirType::F64,
+    ] {
+        let _ = MlirType::from_rir_type(&r_ty);
+    }
+    Ok(())
+}
+
+/// Compiles R programs end-to-end (`R -> Sema -> HLRIR -> RIR -> MLIR -> LLVM IR`) and exercises
+/// every `RirOp`, `MlirOp`, pass tier (`-O0`..`-O3`), and error branch in `mlir.rs` & `llvm_ir.rs`.
+///
+/// # Returns
+/// `Ok(())` when all lowering, optimization, printing, and LLVM IR translation paths pass.
+///
+/// # Errors
+/// Returns [`rook_error::RookError`] on assertion failure.
+#[test]
+fn end_to_end_rir_to_mlir_passes_and_llvm_ir_cover_all_ops() -> RookResult<()> {
+    // 1. Compile rich R source through full frontend + IR pipeline
+    let r_src = r"
+        f <- function(a, b) {
+            x <- a + b * 2.0
+            s <- sum(x)
+            if (TRUE) x[1L] <- 3.0 else x[1L] <- 4.0
+            i <- 1L
+            while (i < 3L) { i <- i + 1L }
+            s
+        }
+        f(c(1.0, 2.0), c(3.0, 4.0))
+    ";
+    let mut interner = SymbolInterner::new();
+    let ast = parse_source(FileId::MIN, r_src, &mut interner)?;
+    let sema = analyze_module(Unresolved::new(ast), &mut interner)?;
+    let hl = optimize_hlrir(lower_sema_module(&sema, &mut interner)?)?;
+    let rir = optimize_rir(bufferize_hlrir(&hl, &mut interner)?)?;
+
+    for opt in [OptLevel::O0, OptLevel::O1, OptLevel::O2, OptLevel::O3] {
+        let ctx = CodegenContext::new(TargetConfig::host(), opt)?;
+        let raw_mlir = lower_rir_to_mlir(&ctx, &rir, &interner)?;
+        let opt_mlir = run_mlir_passes(&ctx, &raw_mlir)?;
+        let _ = print_mlir(&opt_mlir);
+        let ll = translate_mlir_to_llvm_ir(&ctx, &opt_mlir)?;
+        ensure(ll.contains("define "), "LLVM IR defines functions")?;
+    }
+
+    // 2. Construct comprehensive synthetic Verified<RirModule> exercising every RirOp, HlArithOp,
+    // HlMathOp, HlReduceKind, HlScalar, HlUnaryOp, HlCallee, AllocVec elem types, and elemental loops!
+    verify_synthetic_rir_all_ops()?;
+    verify_mlir_passes_and_error_contracts()
+}
+
+/// Builds and lowers a synthetic [`RirModule`] covering all remaining `RirOp` / `MlirOp` / `LlvmTy` variants.
+///
+/// # Returns
+/// `Ok(())` when lowered, optimized, printed, and compiled by `clang -x ir -c`.
+///
+/// # Errors
+/// Returns [`rook_error::RookError`] on failure.
+fn verify_synthetic_rir_all_ops() -> RookResult<()> {
+    let mut interner = SymbolInterner::new();
+    let sym_f = interner.intern("all_ops")?;
+    let sym_s = interner.intern("hello")?;
+    let sym_c = interner.intern("c")?;
+
+    let mut m = RirModule::new();
+    let push_inst =
+        |m: &mut RirModule, res: Option<(ValId, RirType)>, op: RirOp| -> RookResult<InstId> {
+            let id =
+                InstId::from_zero_index(m.insts.len()).ok_or_else(|| codegen_err("inst id"))?;
+            m.insts.push(RirInst {
+                id,
+                results: res.into_iter().collect(),
+                op,
+                span: None,
+            });
+            Ok(id)
+        };
+
+    let mut entry_insts = Vec::new();
+    let p_vec_f = m.fresh_val();
+    let p_vec_i = m.fresh_val();
+    let vf_ty = RirType::VecBox(RirBoxMeta::vector_1d(
+        RirElemTy::Double,
+        CowState::BorrowedReadOnly,
+        true,
+    ));
+    let vi_ty = RirType::VecBox(RirBoxMeta::vector_1d(
+        RirElemTy::Int,
+        CowState::BorrowedReadOnly,
+        true,
+    ));
+
+    // Constants across all scalar & unboxed domains (including duplicate constants to trigger CSE!)
+    let v_idx1 = m.fresh_val();
+    let v_idx1_dup = m.fresh_val();
+    let v_i1 = m.fresh_val();
+    let v_i32 = m.fresh_val();
+    let v_f64 = m.fresh_val();
+    entry_insts.push(push_inst(
+        &mut m,
+        Some((v_idx1, RirType::Index)),
+        RirOp::ConstIndex(1),
+    )?);
+    entry_insts.push(push_inst(
+        &mut m,
+        Some((v_idx1_dup, RirType::Index)),
+        RirOp::ConstIndex(1),
+    )?);
+    entry_insts.push(push_inst(
+        &mut m,
+        Some((v_i1, RirType::I1)),
+        RirOp::ConstI1(true),
+    )?);
+    entry_insts.push(push_inst(
+        &mut m,
+        Some((v_i32, RirType::I32)),
+        RirOp::ConstI32(RInteger::ONE),
+    )?);
+    entry_insts.push(push_inst(
+        &mut m,
+        Some((v_f64, RirType::F64)),
+        RirOp::ConstF64(RDouble::NA),
+    )?);
+
+    for sc in [
+        HlScalar::Null,
+        HlScalar::Logical(RLogical::True),
+        HlScalar::Int(RInteger::ONE),
+        HlScalar::Double(RDouble::ONE),
+        HlScalar::Complex(RComplex::NA),
+        HlScalar::Raw(RRaw::new(0x2a)),
+        HlScalar::Str(rook_core::InternedStr::Na),
+        HlScalar::Str(rook_core::InternedStr::Present(sym_s)),
+    ] {
+        let vs = m.fresh_val();
+        entry_insts.push(push_inst(
+            &mut m,
+            Some((vs, RirType::Sexp)),
+            RirOp::ConstScalar(sc),
+        )?);
+    }
+
+    // ConstVec & AllocVec across Logical(I32), Raw(I8), Character(I64), Double(F64), plus zero-result AllocVec
+    let cv_v = m.fresh_val();
+    entry_insts.push(push_inst(
+        &mut m,
+        Some((cv_v, vf_ty)),
+        RirOp::ConstVec {
+            elem_ty: RirElemTy::Double,
+            elements: vec![HlScalar::Double(RDouble::ONE)],
+        },
+    )?);
+    for et in [RirElemTy::Double, RirElemTy::Raw, RirElemTy::Character] {
+        let av = m.fresh_val();
+        let bty = RirType::VecBox(RirBoxMeta::vector_1d(et, CowState::UniqueOwned, true));
+        entry_insts.push(push_inst(
+            &mut m,
+            Some((av, bty)),
+            RirOp::AllocVec {
+                elem_ty: et,
+                len: v_idx1_dup,
+                no_na: true,
+            },
+        )?);
+    }
+
+    // VecLen on Sexp (runtime path) and VecBox (memref.dim path)
+    let v_sexp0 = m.fresh_val();
+    entry_insts.push(push_inst(
+        &mut m,
+        Some((v_sexp0, RirType::Sexp)),
+        RirOp::BoxSexp { input: p_vec_f },
+    )?);
+    let v_len_s = m.fresh_val();
+    entry_insts.push(push_inst(
+        &mut m,
+        Some((v_len_s, RirType::Index)),
+        RirOp::VecLen { input: v_sexp0 },
+    )?);
+
+    // UnboxedArith across all ops (float, int, checked_i32), UnboxedUnary, UnboxedMath
+    for op in [
+        HlArithOp::Add,
+        HlArithOp::Sub,
+        HlArithOp::Mul,
+        HlArithOp::Div,
+        HlArithOp::Pow,
+        HlArithOp::IntDiv,
+        HlArithOp::Modulo,
+        HlArithOp::Eq,
+        HlArithOp::And,
+        HlArithOp::Or,
+    ] {
+        let rf = m.fresh_val();
+        let out_ty_f = if op == HlArithOp::Eq {
+            RirType::I1
+        } else {
+            RirType::F64
+        };
+        entry_insts.push(push_inst(
+            &mut m,
+            Some((rf, out_ty_f)),
+            RirOp::UnboxedArith {
+                op,
+                lhs: v_f64,
+                rhs: v_f64,
+                checked_i32: false,
+            },
+        )?);
+        let ri = m.fresh_val();
+        let out_ty_i = if op == HlArithOp::Eq {
+            RirType::I1
+        } else {
+            RirType::I32
+        };
+        entry_insts.push(push_inst(
+            &mut m,
+            Some((ri, out_ty_i)),
+            RirOp::UnboxedArith {
+                op,
+                lhs: v_i32,
+                rhs: v_i32,
+                checked_i32: false,
+            },
+        )?);
+    }
+    // cmpf/cmpi with I32 result (exercises zext branch!) + checked_i32=true
+    let r_cmpf_z = m.fresh_val();
+    entry_insts.push(push_inst(
+        &mut m,
+        Some((r_cmpf_z, RirType::I32)),
+        RirOp::UnboxedArith {
+            op: HlArithOp::Lt,
+            lhs: v_f64,
+            rhs: v_f64,
+            checked_i32: false,
+        },
+    )?);
+    let r_cmpi_z = m.fresh_val();
+    entry_insts.push(push_inst(
+        &mut m,
+        Some((r_cmpi_z, RirType::I32)),
+        RirOp::UnboxedArith {
+            op: HlArithOp::Lt,
+            lhs: v_i32,
+            rhs: v_i32,
+            checked_i32: false,
+        },
+    )?);
+    let r_chk = m.fresh_val();
+    entry_insts.push(push_inst(
+        &mut m,
+        Some((r_chk, RirType::I32)),
+        RirOp::UnboxedArith {
+            op: HlArithOp::Add,
+            lhs: v_i32,
+            rhs: v_i32,
+            checked_i32: true,
+        },
+    )?);
+
+    for uop in [HlUnaryOp::Neg, HlUnaryOp::Plus, HlUnaryOp::Not] {
+        let uf = m.fresh_val();
+        entry_insts.push(push_inst(
+            &mut m,
+            Some((uf, RirType::F64)),
+            RirOp::UnboxedUnary {
+                op: uop,
+                input: v_f64,
+            },
+        )?);
+        let ui = m.fresh_val();
+        entry_insts.push(push_inst(
+            &mut m,
+            Some((ui, RirType::I32)),
+            RirOp::UnboxedUnary {
+                op: uop,
+                input: v_i32,
+            },
+        )?);
+    }
+    for mop in [
+        HlMathOp::Sqrt,
+        HlMathOp::Log,
+        HlMathOp::Exp,
+        HlMathOp::Sin,
+        HlMathOp::Cos,
+        HlMathOp::Abs,
+        HlMathOp::Floor,
+        HlMathOp::Ceiling,
+        HlMathOp::Trunc,
+    ] {
+        let mf = m.fresh_val();
+        entry_insts.push(push_inst(
+            &mut m,
+            Some((mf, RirType::F64)),
+            RirOp::UnboxedMath {
+                op: mop,
+                input: v_f64,
+            },
+        )?);
+    }
+
+    // Sexp MatMul, SeqBoxCreate, UnboxVec, SlowReduce (all 6 kinds), Transpose, Subset, Subassign,
+    // EnvAlloc/Load/Store, PromiseCreate/Force, ClosureCreate, Call (Direct, Builtin, Indirect), DispatchS3
+    let mm_s = m.fresh_val();
+    entry_insts.push(push_inst(
+        &mut m,
+        Some((mm_s, RirType::Sexp)),
+        RirOp::MatMul {
+            lhs: v_sexp0,
+            rhs: v_sexp0,
+        },
+    )?);
+    let seq_v = m.fresh_val();
+    entry_insts.push(push_inst(
+        &mut m,
+        Some((seq_v, RirType::SeqBox)),
+        RirOp::SeqBoxCreate {
+            start: v_i32,
+            end: v_i32,
+            step: v_i32,
+        },
+    )?);
+    let unb_v = m.fresh_val();
+    entry_insts.push(push_inst(
+        &mut m,
+        Some((unb_v, vf_ty)),
+        RirOp::UnboxVec {
+            elem_ty: RirElemTy::Double,
+            input: v_sexp0,
+        },
+    )?);
+    for rk in [
+        HlReduceKind::Sum,
+        HlReduceKind::Prod,
+        HlReduceKind::Min,
+        HlReduceKind::Max,
+        HlReduceKind::Any,
+        HlReduceKind::All,
+    ] {
+        let rv = m.fresh_val();
+        entry_insts.push(push_inst(
+            &mut m,
+            Some((rv, RirType::Sexp)),
+            RirOp::SlowReduce {
+                kind: rk,
+                input: v_sexp0,
+                na_rm: true,
+            },
+        )?);
+    }
+    let tr_v = m.fresh_val();
+    entry_insts.push(push_inst(
+        &mut m,
+        Some((tr_v, vf_ty)),
+        RirOp::Transpose { input: p_vec_f },
+    )?);
+    let sub_v = m.fresh_val();
+    entry_insts.push(push_inst(
+        &mut m,
+        Some((sub_v, RirType::Sexp)),
+        RirOp::Subset {
+            kind: HlSubsetKind::Single,
+            base: v_sexp0,
+            indices: vec![v_idx1],
+        },
+    )?);
+    let suba_v = m.fresh_val();
+    entry_insts.push(push_inst(
+        &mut m,
+        Some((suba_v, RirType::Sexp)),
+        RirOp::Subassign {
+            kind: HlSubsetKind::Single,
+            base: v_sexp0,
+            indices: vec![v_idx1],
+            value: v_sexp0,
+        },
+    )?);
+    let env_v = m.fresh_val();
+    entry_insts.push(push_inst(
+        &mut m,
+        Some((env_v, RirType::EnvRef)),
+        RirOp::EnvAlloc,
+    )?);
+    let env_ld = m.fresh_val();
+    entry_insts.push(push_inst(
+        &mut m,
+        Some((env_ld, RirType::Sexp)),
+        RirOp::EnvLoad {
+            env: env_v,
+            sym: sym_s,
+        },
+    )?);
+    entry_insts.push(push_inst(
+        &mut m,
+        None,
+        RirOp::EnvStore {
+            env: env_v,
+            sym: sym_s,
+            value: v_sexp0,
+            is_super: true,
+        },
+    )?);
+
+    // PromiseCreate region
+    let prom_y = push_inst(
+        &mut m,
+        None,
+        RirOp::Yield {
+            values: vec![v_sexp0],
+        },
+    )?;
+    let prom_bb = BlockId::from_zero_index(m.blocks.len()).ok_or_else(|| codegen_err("bb"))?;
+    m.blocks.push(RirBlock {
+        id: prom_bb,
+        params: vec![],
+        insts: vec![prom_y],
+    });
+    let prom_reg = RegionId::from_zero_index(m.regions.len()).ok_or_else(|| codegen_err("reg"))?;
+    m.regions.push(RirRegion {
+        id: prom_reg,
+        blocks: vec![prom_bb],
+    });
+    let prom_v = m.fresh_val();
+    entry_insts.push(push_inst(
+        &mut m,
+        Some((prom_v, RirType::PromiseRef)),
+        RirOp::PromiseCreate {
+            expr_hint: Some(sym_s),
+            body: prom_reg,
+        },
+    )?);
+    let forced_v = m.fresh_val();
+    entry_insts.push(push_inst(
+        &mut m,
+        Some((forced_v, RirType::Sexp)),
+        RirOp::PromiseForce { promise: prom_v },
+    )?);
+
+    let clos_v = m.fresh_val();
+    entry_insts.push(push_inst(
+        &mut m,
+        Some((clos_v, RirType::ClosureRef)),
+        RirOp::ClosureCreate {
+            func: FuncId::MIN,
+            captures: vec![v_sexp0],
+        },
+    )?);
+    for callee in [
+        HlCallee::Direct(FuncId::MIN),
+        HlCallee::Builtin(sym_c),
+        HlCallee::Indirect(clos_v),
+    ] {
+        let cv = m.fresh_val();
+        entry_insts.push(push_inst(
+            &mut m,
+            Some((cv, RirType::Sexp)),
+            RirOp::Call {
+                callee,
+                args: vec![v_sexp0],
+            },
+        )?);
+    }
+    let s3_v = m.fresh_val();
+    entry_insts.push(push_inst(
+        &mut m,
+        Some((s3_v, RirType::Sexp)),
+        RirOp::DispatchS3 {
+            generic: sym_c,
+            args: vec![v_sexp0],
+        },
+    )?);
+
+    // Non-elemental ScfFor (contains an internal constant for LICM + retain/release!) and ScfWhile
+    let for_iv = m.fresh_val();
+    let for_acc = m.fresh_val();
+    let for_c = m.fresh_val();
+    let fc_i = push_inst(&mut m, Some((for_c, RirType::Index)), RirOp::ConstIndex(2))?;
+    let fr_ret = push_inst(&mut m, None, RirOp::Retain { value: v_sexp0 })?;
+    let fr_rel = push_inst(&mut m, None, RirOp::Release { value: v_sexp0 })?;
+    let fy_i = push_inst(
+        &mut m,
+        None,
+        RirOp::Yield {
+            values: vec![for_acc],
+        },
+    )?;
+    let for_bb = BlockId::from_zero_index(m.blocks.len()).ok_or_else(|| codegen_err("for bb"))?;
+    m.blocks.push(RirBlock {
+        id: for_bb,
+        params: vec![
+            RirBlockParam {
+                val: for_iv,
+                ty: RirType::Index,
+            },
+            RirBlockParam {
+                val: for_acc,
+                ty: RirType::Sexp,
+            },
+        ],
+        insts: vec![fc_i, fr_ret, fr_rel, fy_i],
+    });
+    let for_reg =
+        RegionId::from_zero_index(m.regions.len()).ok_or_else(|| codegen_err("for reg"))?;
+    m.regions.push(RirRegion {
+        id: for_reg,
+        blocks: vec![for_bb],
+    });
+    let for_out = m.fresh_val();
+    entry_insts.push(push_inst(
+        &mut m,
+        Some((for_out, RirType::Sexp)),
+        RirOp::ScfFor {
+            lower: v_idx1,
+            upper: v_idx1_dup,
+            iter_args: vec![v_sexp0],
+            body: for_reg,
+        },
+    )?);
+
+    // ScfWhile with iter_args
+    let w_p = m.fresh_val();
+    let wc_i = push_inst(
+        &mut m,
+        None,
+        RirOp::Condition {
+            cond: v_i1,
+            args: vec![w_p],
+        },
+    )?;
+    let wc_bb = BlockId::from_zero_index(m.blocks.len()).ok_or_else(|| codegen_err("wc bb"))?;
+    m.blocks.push(RirBlock {
+        id: wc_bb,
+        params: vec![RirBlockParam {
+            val: w_p,
+            ty: RirType::Sexp,
+        }],
+        insts: vec![wc_i],
+    });
+    let wc_reg = RegionId::from_zero_index(m.regions.len()).ok_or_else(|| codegen_err("wc reg"))?;
+    m.regions.push(RirRegion {
+        id: wc_reg,
+        blocks: vec![wc_bb],
+    });
+
+    let wb_p = m.fresh_val();
+    let w_f_val = m.fresh_val();
+    let w_f = push_inst(&mut m, Some((w_f_val, RirType::I1)), RirOp::ConstI1(false))?;
+    let wb_y = push_inst(&mut m, None, RirOp::Yield { values: vec![wb_p] })?;
+    let wb_bb = BlockId::from_zero_index(m.blocks.len()).ok_or_else(|| codegen_err("wb bb"))?;
+    m.blocks.push(RirBlock {
+        id: wb_bb,
+        params: vec![RirBlockParam {
+            val: wb_p,
+            ty: RirType::Sexp,
+        }],
+        insts: vec![w_f, wb_y],
+    });
+    let wb_reg = RegionId::from_zero_index(m.regions.len()).ok_or_else(|| codegen_err("wb reg"))?;
+    m.regions.push(RirRegion {
+        id: wb_reg,
+        blocks: vec![wb_bb],
+    });
+    let w_out = m.fresh_val();
+    entry_insts.push(push_inst(
+        &mut m,
+        Some((w_out, RirType::Sexp)),
+        RirOp::ScfWhile {
+            init_args: vec![for_out],
+            cond_region: wc_reg,
+            body_region: wb_reg,
+        },
+    )?);
+
+    // Return
+    entry_insts.push(push_inst(&mut m, None, RirOp::Return { value: w_out })?);
+    let entry_bb =
+        BlockId::from_zero_index(m.blocks.len()).ok_or_else(|| codegen_err("entry bb"))?;
+    m.blocks.push(RirBlock {
+        id: entry_bb,
+        params: vec![
+            RirBlockParam {
+                val: p_vec_f,
+                ty: vf_ty,
+            },
+            RirBlockParam {
+                val: p_vec_i,
+                ty: vi_ty,
+            },
+        ],
+        insts: entry_insts,
+    });
+    let entry_reg =
+        RegionId::from_zero_index(m.regions.len()).ok_or_else(|| codegen_err("entry reg"))?;
+    m.regions.push(RirRegion {
+        id: entry_reg,
+        blocks: vec![entry_bb],
+    });
+    m.funcs.push(RirFunc {
+        id: FuncId::MIN,
+        name: sym_f,
+        return_type: RirType::Sexp,
+        purity: ScopePurity::ClosedWellBehaved,
+        body: entry_reg,
+    });
+
+    let verified = verify_rir(Unverified::new(m))?;
+    let ctx = CodegenContext::new(TargetConfig::host(), OptLevel::O3)?;
+    let raw_mlir = lower_rir_to_mlir(&ctx, &verified, &interner)?;
+    let _ = print_mlir(&raw_mlir);
+    let opt_mlir = run_mlir_passes(&ctx, &raw_mlir)?;
+    let _ = print_mlir(&opt_mlir);
+    let ll = translate_mlir_to_llvm_ir(&ctx, &opt_mlir)?;
+    let clang = ClangToolDriver::default();
+    let _ = clang.ir_to_assembly(&ll, OptLevel::O1)?;
+    Ok(())
+}
+
+/// Exercises MLIR pass edge cases, remaining SIMD `ElementalKernelOp` variants (`Sub`, `Mul`, `Div`, `Sqrt`),
+/// `LinalgGeneric1D` at `-O1` (unvectorized), unbalanced refcount rejection, and malformed IR error contracts.
+///
+/// # Returns
+/// `Ok(())` when all pass & error contracts hold.
+///
+/// # Errors
+/// Returns [`rook_error::RookError`] on assertion failure.
+fn verify_mlir_passes_and_error_contracts() -> RookResult<()> {
+    let ctx_o1 = CodegenContext::new(TargetConfig::host(), OptLevel::O1)?;
+    let ctx_o2 = CodegenContext::new(TargetConfig::host(), OptLevel::O2)?;
+
+    // Build an MlirModule directly exercising every ElementalKernelOp (Sub, Mul, Div, Sqrt) in
+    // both f64 and i32 SIMD, LinalgGeneric1D (I8 skipped by vectorizer + O1 scalar), ScfIf inside
+    // fuse/licm/vectorize, MemRefLoad/Store, non-i1 ScfIf/ScfCondition, and mismatched Return!
+    let mut insts = vec![
+        MlirInst {
+            result: Some((MlirVal(3), MlirType::Index)),
+            op: MlirOp::ArithConstant {
+                literal: "4".to_owned(),
+            },
+        },
+        MlirInst {
+            result: Some((MlirVal(4), MlirType::MemRef1D(MlirElemTy::I1))),
+            op: MlirOp::MemRefAlloc {
+                len: MlirVal(3),
+                elem: MlirElemTy::I1,
+                no_na: true,
+            },
+        },
+        MlirInst {
+            result: Some((MlirVal(5), MlirType::MemRef1D(MlirElemTy::I8))),
+            op: MlirOp::LinalgGeneric1D {
+                kernel: ElementalKernelOp::Add,
+                elem: MlirElemTy::I8,
+                inputs: vec![MlirVal(1), MlirVal(1)],
+                output: MlirVal(1),
+                tile_size: Some(32),
+            },
+        },
+        MlirInst {
+            result: Some((MlirVal(6), MlirType::F64)),
+            op: MlirOp::MemRefLoad {
+                buffer: MlirVal(1),
+                index: MlirVal(3),
+            },
+        },
+        MlirInst {
+            result: None,
+            op: MlirOp::MemRefStore {
+                value: MlirVal(6),
+                buffer: MlirVal(1),
+                index: MlirVal(3),
+            },
+        },
+    ];
+    let mut next_v = 7_u32;
+    for k in [
+        ElementalKernelOp::Sub,
+        ElementalKernelOp::Mul,
+        ElementalKernelOp::Div,
+        ElementalKernelOp::Sqrt,
+    ] {
+        let vf = MlirVal(next_v);
+        next_v = next_v.saturating_add(1);
+        insts.push(MlirInst {
+            result: Some((vf, MlirType::MemRef1D(MlirElemTy::F64))),
+            op: MlirOp::LinalgGeneric1D {
+                kernel: k,
+                elem: MlirElemTy::F64,
+                inputs: vec![MlirVal(1), MlirVal(1)],
+                output: MlirVal(1),
+                tile_size: None,
+            },
+        });
+        if matches!(k, ElementalKernelOp::Sub | ElementalKernelOp::Mul) {
+            let vi = MlirVal(next_v);
+            next_v = next_v.saturating_add(1);
+            insts.push(MlirInst {
+                result: Some((vi, MlirType::MemRef1D(MlirElemTy::I32))),
+                op: MlirOp::LinalgGeneric1D {
+                    kernel: k,
+                    elem: MlirElemTy::I32,
+                    inputs: vec![MlirVal(2), MlirVal(2)],
+                    output: MlirVal(2),
+                    tile_size: None,
+                },
+            });
+        }
+    }
+    // Nested ScfIf with ptr condition + early FuncReturn in then_body + ScfFor inside else_body
+    let nested_if = MlirInst {
+        result: Some((MlirVal(next_v), MlirType::MemRef1D(MlirElemTy::F64))),
+        op: MlirOp::ScfIf {
+            cond: MlirVal(1),
+            then_body: MlirBlock {
+                insts: vec![MlirInst {
+                    result: None,
+                    op: MlirOp::FuncReturn { value: MlirVal(3) }, // mismatched return type fallback
+                }],
+            },
+            else_body: MlirBlock {
+                insts: vec![
+                    MlirInst {
+                        result: Some((MlirVal(90), MlirType::MemRef1D(MlirElemTy::F64))),
+                        op: MlirOp::ScfFor {
+                            iv: MlirVal(91),
+                            lower: MlirVal(3),
+                            upper: MlirVal(3),
+                            iter_args: vec![(
+                                MlirVal(92),
+                                MlirVal(1),
+                                MlirType::MemRef1D(MlirElemTy::F64),
+                            )],
+                            body: MlirBlock {
+                                insts: vec![MlirInst {
+                                    result: None,
+                                    op: MlirOp::FuncReturn { value: MlirVal(1) },
+                                }],
+                            },
+                        },
+                    },
+                    MlirInst {
+                        result: Some((MlirVal(93), MlirType::MemRef1D(MlirElemTy::F64))),
+                        op: MlirOp::ScfWhile {
+                            init_args: vec![(
+                                MlirVal(94),
+                                MlirVal(1),
+                                MlirType::MemRef1D(MlirElemTy::F64),
+                            )],
+                            cond_block: MlirBlock {
+                                insts: vec![MlirInst {
+                                    result: None,
+                                    op: MlirOp::ScfCondition {
+                                        cond: MlirVal(3), // non-I1 condition fallback
+                                        args: vec![MlirVal(94)],
+                                    },
+                                }],
+                            },
+                            body_block: MlirBlock {
+                                insts: vec![MlirInst {
+                                    result: None,
+                                    op: MlirOp::FuncReturn { value: MlirVal(1) },
+                                }],
+                            },
+                        },
+                    },
+                    MlirInst {
+                        result: None,
+                        op: MlirOp::ScfYield {
+                            values: vec![MlirVal(1)],
+                        },
+                    },
+                ],
+            },
+        },
+    };
+    insts.push(nested_if);
+    // Intentionally omit trailing FuncReturn so emit_llvm_func exercises `!terminated` fallback!
+
+    let m_direct = MlirModule {
+        target_triple: ctx_o2.target.triple.clone(),
+        funcs: vec![MlirFunc {
+            sym_name: "direct_cov".to_owned(),
+            params: vec![
+                (MlirVal(1), MlirType::MemRef1D(MlirElemTy::F64)),
+                (MlirVal(2), MlirType::MemRef1D(MlirElemTy::I32)),
+            ],
+            ret_ty: MlirType::MemRef1D(MlirElemTy::F64),
+            body: MlirBlock { insts },
+            next_val: 100,
+        }],
+    };
+    let o1_m = run_mlir_passes(&ctx_o1, &m_direct)?;
+    let _ = print_mlir(&o1_m);
+    let ll_o1 = translate_mlir_to_llvm_ir(&ctx_o1, &o1_m)?;
+    let o2_m = run_mlir_passes(&ctx_o2, &m_direct)?;
+    let _ = print_mlir(&o2_m);
+    let ll_o2 = translate_mlir_to_llvm_ir(&ctx_o2, &o2_m)?;
+
+    let clang = ClangToolDriver::default();
+    let _ = clang.ir_to_assembly(&ll_o1, OptLevel::O0)?;
+    let _ = clang.ir_to_assembly(&ll_o2, OptLevel::O2)?;
+
+    // Also test sqrt elemental recognition in recognize_elemental_for_loop + mismatched store/buffer rejection
+    let sqrt_rir_src = r#"
+    rir.module {
+      rir.func #fn1 "sqrt_elem" -> !rir.vec_box<f64, rank(1), unique, no_na=true, obj=false, attrs=false> purity=closed_well_behaved {
+      ^bb1(%v1 : !rir.vec_box<f64, rank(1), borrowed, no_na=true, obj=false, attrs=false>, %v2 : !rir.vec_box<raw, rank(1), unique, no_na=true, obj=false, attrs=false>):
+        %v3 : !rir.index = rir.vec_len %v1
+        %v4 : !rir.vec_box<f64, rank(1), unique, no_na=true, obj=false, attrs=false> = rir.alloc_vec f64 len=%v3 no_na=true
+        %v5 : !rir.index = rir.const_index 1
+        %v10 : !rir.vec_box<f64, rank(1), unique, no_na=true, obj=false, attrs=false> = rir.scf.for %v5 to %v3 iter_args(%v4) {
+        ^bb2(%v6 : !rir.index, %v7 : !rir.vec_box<f64, rank(1), unique, no_na=true, obj=false, attrs=false>):
+          %v8 : !rir.f64 = rir.vec_load_unboxed %v1[%v6]
+          %v9 : !rir.f64 = rir.unboxed_math sqrt %v8
+          rir.vec_store_unboxed %v7[%v6] <- %v9
+          rir.yield (%v7)
+        }
+        %v11 : !rir.vec_box<raw, rank(1), unique, no_na=true, obj=false, attrs=false> = rir.scf.for %v5 to %v3 iter_args(%v2) {
+        ^bb3(%v12 : !rir.index, %v13 : !rir.vec_box<raw, rank(1), unique, no_na=true, obj=false, attrs=false>):
+          rir.yield (%v13)
+        }
+        %v14 : !rir.vec_box<f64, rank(1), unique, no_na=true, obj=false, attrs=false> = rir.scf.for %v5 to %v3 iter_args(%v10) {
+        ^bb4(%v15 : !rir.index, %v16 : !rir.vec_box<f64, rank(1), unique, no_na=true, obj=false, attrs=false>):
+          %v17 : !rir.f64 = rir.vec_load_unboxed %v1[%v15]
+          %v18 : !rir.f64 = rir.unboxed_arith pow %v17, %v17 checked_i32=false
+          rir.vec_store_unboxed %v16[%v15] <- %v18
+          rir.yield (%v16)
+        }
+        %v19 : !rir.vec_box<f64, rank(1), unique, no_na=true, obj=false, attrs=false> = rir.scf.for %v5 to %v3 iter_args(%v14) {
+        ^bb5(%v20 : !rir.index, %v21 : !rir.vec_box<f64, rank(1), unique, no_na=true, obj=false, attrs=false>):
+          %v22 : !rir.f64 = rir.vec_load_unboxed %v1[%v20]
+          rir.vec_store_unboxed %v21[%v20] <- %v22
+          rir.yield (%v21)
+        }
+        rir.return %v19
+      }
+    }
+    "#;
+    let mut sq_int = SymbolInterner::new();
+    let sq_rir = verify_rir(parse_rir(sqrt_rir_src, &mut sq_int)?)?;
+    let sq_mlir = run_mlir_passes(&ctx_o2, &lower_rir_to_mlir(&ctx_o2, &sq_rir, &sq_int)?)?;
+    ensure(
+        print_mlir(&sq_mlir).contains("math.sqrt : vector<4xf64>"),
+        "SIMD sqrt",
+    )?;
+
+    // Also lower tests/lit/rir/01_versioned_fast_slow_elemental.rir to exercise RirOp::ScfIf & RirOp::SlowElemental!
+    let rir_lit_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/lit/rir/01_versioned_fast_slow_elemental.rir");
+    let rir_lit_txt = fs::read_to_string(&rir_lit_path)
+        .map_err(|e| rook_error::RookError::io_with_path(&rir_lit_path, e))?;
+    let rir_lit_body = rir_lit_txt
+        .get(rir_lit_txt.find("rir.module").unwrap_or(0)..)
+        .unwrap_or_default();
+    let mut rir_lit_int = SymbolInterner::new();
+    let rir_lit_ver = verify_rir(parse_rir(rir_lit_body, &mut rir_lit_int)?)?;
+    let _ = run_mlir_passes(
+        &ctx_o2,
+        &lower_rir_to_mlir(&ctx_o2, &rir_lit_ver, &rir_lit_int)?,
+    )?;
+
+    // Exercise recognize_elemental_for_loop negative cases + fuse_linalg_elementwise arity/None branches + store_opt None!
+    let neg_loops_rir = r#"
+    rir.module {
+      rir.func #fn1 "neg_loops" -> !rir.vec_box<f64, rank(1), unique, no_na=true, obj=false, attrs=false> purity=closed_well_behaved {
+      ^bb1(%v1 : !rir.vec_box<f64, rank(1), borrowed, no_na=true, obj=false, attrs=false>, %v2 : !rir.vec_box<f64, rank(1), unique, no_na=true, obj=false, attrs=false>, %v3 : !rir.f64):
+        %v4 : !rir.index = rir.const_index 1
+        %v10 : !rir.vec_box<f64, rank(1), unique, no_na=true, obj=false, attrs=false> = rir.scf.for %v4 to %v4 iter_args(%v2) {
+        ^bb2(%v5 : !rir.index, %v6 : !rir.vec_box<f64, rank(1), unique, no_na=true, obj=false, attrs=false>):
+          %v7 : !rir.f64 = rir.vec_load_unboxed %v1[%v4]
+          rir.yield (%v6)
+        }
+        %v11 : !rir.vec_box<f64, rank(1), unique, no_na=true, obj=false, attrs=false> = rir.scf.for %v4 to %v4 iter_args(%v10) {
+        ^bb3(%v12 : !rir.index, %v13 : !rir.vec_box<f64, rank(1), unique, no_na=true, obj=false, attrs=false>):
+          %v14 : !rir.f64 = rir.vec_load_unboxed %v13[%v12]
+          rir.yield (%v13)
+        }
+        %v15 : !rir.vec_box<f64, rank(1), unique, no_na=true, obj=false, attrs=false> = rir.scf.for %v4 to %v4 iter_args(%v11) {
+        ^bb4(%v16 : !rir.index, %v17 : !rir.vec_box<f64, rank(1), unique, no_na=true, obj=false, attrs=false>):
+          %v18 : !rir.f64 = rir.unboxed_arith add %v3, %v3 checked_i32=false
+          rir.yield (%v17)
+        }
+        %v19 : !rir.vec_box<f64, rank(1), unique, no_na=true, obj=false, attrs=false> = rir.scf.for %v4 to %v4 iter_args(%v15) {
+        ^bb5(%v20 : !rir.index, %v21 : !rir.vec_box<f64, rank(1), unique, no_na=true, obj=false, attrs=false>):
+          %v22 : !rir.f64 = rir.vec_load_unboxed %v1[%v20]
+          %v23 : !rir.f64 = rir.unboxed_arith add %v22, %v3 checked_i32=false
+          rir.yield (%v21)
+        }
+        %v24 : !rir.vec_box<f64, rank(1), unique, no_na=true, obj=false, attrs=false> = rir.scf.for %v4 to %v4 iter_args(%v19) {
+        ^bb6(%v25 : !rir.index, %v26 : !rir.vec_box<f64, rank(1), unique, no_na=true, obj=false, attrs=false>):
+          %v27 : !rir.f64 = rir.unboxed_math sqrt %v3
+          rir.yield (%v26)
+        }
+        %v28 : !rir.vec_box<f64, rank(1), unique, no_na=true, obj=false, attrs=false> = rir.scf.for %v4 to %v4 iter_args(%v24) {
+        ^bb7(%v29 : !rir.index, %v30 : !rir.vec_box<f64, rank(1), unique, no_na=true, obj=false, attrs=false>):
+          rir.vec_store_unboxed %v30[%v4] <- %v3
+          rir.yield (%v30)
+        }
+        %v31 : !rir.vec_box<f64, rank(1), unique, no_na=true, obj=false, attrs=false> = rir.scf.for %v4 to %v4 iter_args(%v28) {
+        ^bb8(%v32 : !rir.index, %v33 : !rir.vec_box<f64, rank(1), unique, no_na=true, obj=false, attrs=false>):
+          rir.vec_store_unboxed %v2[%v32] <- %v3
+          rir.yield (%v33)
+        }
+        %v34 : !rir.vec_box<f64, rank(1), unique, no_na=true, obj=false, attrs=false> = rir.scf.for %v4 to %v4 iter_args(%v31) {
+        ^bb9(%v35 : !rir.index, %v36 : !rir.vec_box<f64, rank(1), unique, no_na=true, obj=false, attrs=false>):
+          rir.yield (%v2)
+        }
+        %v40 : !rir.vec_box<f64, rank(1), unique, no_na=true, obj=false, attrs=false> = rir.scf.for %v4 to %v4 iter_args(%v34) {
+        ^bb10(%v41 : !rir.index, %v42 : !rir.vec_box<f64, rank(1), unique, no_na=true, obj=false, attrs=false>):
+          %v43 : !rir.f64 = rir.vec_load_unboxed %v1[%v41]
+          %v44 : !rir.f64 = rir.unboxed_arith sub %v43, %v43 checked_i32=false
+          rir.vec_store_unboxed %v42[%v41] <- %v44
+          rir.yield (%v42)
+        }
+        %v45 : !rir.vec_box<f64, rank(1), unique, no_na=true, obj=false, attrs=false> = rir.scf.for %v4 to %v4 iter_args(%v40) {
+        ^bb11(%v46 : !rir.index, %v47 : !rir.vec_box<f64, rank(1), unique, no_na=true, obj=false, attrs=false>):
+          %v48 : !rir.f64 = rir.vec_load_unboxed %v1[%v46]
+          %v49 : !rir.f64 = rir.unboxed_arith div %v48, %v48 checked_i32=false
+          rir.vec_store_unboxed %v47[%v46] <- %v49
+          rir.yield (%v47)
+        }
+        %v50 : !rir.vec_box<f64, rank(1), unique, no_na=true, obj=false, attrs=false> = rir.scf.for %v4 to %v4 iter_args(%v45) {
+        ^bb12(%v51 : !rir.index, %v52 : !rir.vec_box<f64, rank(1), unique, no_na=true, obj=false, attrs=false>):
+          %v53 : !rir.index = rir.const_index 9
+          rir.yield (%v52)
+        }
+        rir.return %v50
+      }
+    }
+    "#;
+    let mut nl_int = SymbolInterner::new();
+    let nl_ver = verify_rir(parse_rir(neg_loops_rir, &mut nl_int)?)?;
+    let mut nl_mlir = lower_rir_to_mlir(&ctx_o2, &nl_ver, &nl_int)?;
+    if let Some(f0) = nl_mlir.funcs.first_mut() {
+        // Zero-result ArithConstant (covers store_opt None) + 1-arg Mul/Add LinalgGeneric1D (covers fuse slice false branches)
+        f0.body.insts.insert(
+            0,
+            MlirInst {
+                result: None,
+                op: MlirOp::ArithConstant {
+                    literal: "0".to_owned(),
+                },
+            },
+        );
+        f0.body.insts.insert(
+            1,
+            MlirInst {
+                result: None,
+                op: MlirOp::LinalgGeneric1D {
+                    kernel: ElementalKernelOp::Mul,
+                    elem: MlirElemTy::F64,
+                    inputs: vec![MlirVal(1), MlirVal(1)],
+                    output: MlirVal(2),
+                    tile_size: None,
+                },
+            },
+        );
+        f0.body.insts.insert(
+            2,
+            MlirInst {
+                result: Some((MlirVal(201), MlirType::MemRef1D(MlirElemTy::F64))),
+                op: MlirOp::LinalgGeneric1D {
+                    kernel: ElementalKernelOp::Mul,
+                    elem: MlirElemTy::F64,
+                    inputs: vec![MlirVal(1)],
+                    output: MlirVal(2),
+                    tile_size: None,
+                },
+            },
+        );
+        f0.body.insts.insert(
+            3,
+            MlirInst {
+                result: Some((MlirVal(202), MlirType::MemRef1D(MlirElemTy::F64))),
+                op: MlirOp::LinalgGeneric1D {
+                    kernel: ElementalKernelOp::Add,
+                    elem: MlirElemTy::F64,
+                    inputs: vec![MlirVal(1)],
+                    output: MlirVal(2),
+                    tile_size: None,
+                },
+            },
+        );
+    }
+    let nl_opt = run_mlir_passes(&ctx_o2, &nl_mlir)?;
+    let _ = translate_mlir_to_llvm_ir(&ctx_o2, &nl_opt)?;
+
+    // Leaky module rejected by run_mlir_passes
+    let mut leaky_mod = m_direct.clone();
+    if let Some(f0) = leaky_mod.funcs.first_mut() {
+        f0.body.insts.insert(
+            0,
+            MlirInst {
+                result: None,
+                op: MlirOp::Retain { value: MlirVal(1) },
+            },
+        );
+    }
+    ensure(
+        run_mlir_passes(&ctx_o2, &leaky_mod).is_err(),
+        "run_mlir_passes rejects leak",
+    )?;
+    let leaky = MlirBlock {
+        insts: vec![MlirInst {
+            result: None,
+            op: MlirOp::Retain { value: MlirVal(1) },
+        }],
+    };
+    ensure(
+        verify_balanced_refcounts(&leaky).is_err(),
+        "leaky retain rejected",
+    )?;
+    for nested_op in [
+        MlirOp::ScfIf {
+            cond: MlirVal(1),
+            then_body: leaky.clone(),
+            else_body: MlirBlock::default(),
+        },
+        MlirOp::ScfIf {
+            cond: MlirVal(1),
+            then_body: MlirBlock::default(),
+            else_body: leaky.clone(),
+        },
+        MlirOp::ScfFor {
+            iv: MlirVal(2),
+            lower: MlirVal(3),
+            upper: MlirVal(3),
+            iter_args: vec![],
+            body: leaky.clone(),
+        },
+        MlirOp::ScfWhile {
+            init_args: vec![],
+            cond_block: leaky.clone(),
+            body_block: MlirBlock::default(),
+        },
+        MlirOp::ScfWhile {
+            init_args: vec![],
+            cond_block: MlirBlock::default(),
+            body_block: leaky,
+        },
+    ] {
+        let blk = MlirBlock {
+            insts: vec![MlirInst {
+                result: None,
+                op: nested_op,
+            }],
+        };
+        ensure(
+            verify_balanced_refcounts(&blk).is_err(),
+            "nested leaky rejected",
+        )?;
+    }
+
+    // Multi-block CFG Br + Logical AllocVec + I1 ScfIf + else-early-return + zero-result ScfFor/While + Ptr const
+    let cfg_rir_src = r#"
+    rir.module {
+      rir.func #fn1 "cfg_br" -> !rir.sexp purity=closed_well_behaved {
+      ^bb1(%v1 : !rir.sexp):
+        %v2 : !rir.index = rir.const_index 1
+        %v3 : !rir.vec_box<logical, rank(1), unique, no_na=true, obj=false, attrs=false> = rir.alloc_vec logical len=%v2 no_na=true
+        rir.br ^bb2(%v1)
+      ^bb2(%v4 : !rir.sexp):
+        rir.return %v4
+      }
+    }
+    "#;
+    let mut cfg_int = SymbolInterner::new();
+    let cfg_rir = verify_rir(parse_rir(cfg_rir_src, &mut cfg_int)?)?;
+    let mut cfg_mlir = lower_rir_to_mlir(&ctx_o2, &cfg_rir, &cfg_int)?;
+    if let Some(f0) = cfg_mlir.funcs.first_mut() {
+        f0.body.insts.insert(
+            0,
+            MlirInst {
+                result: Some((MlirVal(70), MlirType::I1)),
+                op: MlirOp::ArithConstant {
+                    literal: "true".to_owned(),
+                },
+            },
+        );
+        f0.body.insts.insert(
+            1,
+            MlirInst {
+                result: Some((MlirVal(71), MlirType::SexpStruct)),
+                op: MlirOp::ArithConstant {
+                    literal: "null".to_owned(),
+                },
+            },
+        );
+        f0.body.insts.insert(
+            2,
+            MlirInst {
+                result: None,
+                op: MlirOp::ScfIf {
+                    cond: MlirVal(70),
+                    then_body: MlirBlock::default(),
+                    else_body: MlirBlock {
+                        insts: vec![MlirInst {
+                            result: None,
+                            op: MlirOp::FuncReturn { value: MlirVal(71) },
+                        }],
+                    },
+                },
+            },
+        );
+        f0.body.insts.insert(
+            3,
+            MlirInst {
+                result: None,
+                op: MlirOp::ScfFor {
+                    iv: MlirVal(72),
+                    lower: MlirVal(2),
+                    upper: MlirVal(2),
+                    iter_args: vec![],
+                    body: MlirBlock::default(),
+                },
+            },
+        );
+        f0.body.insts.insert(
+            4,
+            MlirInst {
+                result: None,
+                op: MlirOp::ScfWhile {
+                    init_args: vec![],
+                    cond_block: MlirBlock::default(),
+                    body_block: MlirBlock::default(),
+                },
+            },
+        );
+    }
+    let _ = translate_mlir_to_llvm_ir(&ctx_o2, &cfg_mlir)?;
+
+    // Missing dialect errors in lower_rir_to_mlir & run_mlir_passes + empty LLVM IR module error
+    let no_linalg = CodegenContext::with_dialects(
+        vec![
+            MlirDialect::Func,
+            MlirDialect::Arith,
+            MlirDialect::Math,
+            MlirDialect::Scf,
+            MlirDialect::MemRef,
+        ],
+        TargetConfig::host(),
+        OptLevel::O2,
+    )?;
+    ensure(
+        lower_rir_to_mlir(&no_linalg, &sq_rir, &sq_int).is_err(),
+        "missing linalg err",
+    )?;
+    let no_vec = CodegenContext::with_dialects(
+        vec![MlirDialect::Func, MlirDialect::Llvm],
+        TargetConfig::host(),
+        OptLevel::O2,
+    )?;
+    ensure(
+        run_mlir_passes(&no_vec, &m_direct).is_err(),
+        "missing vector err",
+    )?;
+    let no_llvm = CodegenContext::with_dialects(
+        vec![MlirDialect::Func, MlirDialect::Vector],
+        TargetConfig::host(),
+        OptLevel::O1,
+    )?;
+    ensure(
+        run_mlir_passes(&no_llvm, &m_direct).is_err(),
+        "missing llvm err",
+    )?;
+    ensure(
+        translate_mlir_to_llvm_ir(
+            &ctx_o2,
+            &MlirModule {
+                target_triple: "arm64-apple-macosx14.0.0".to_owned(),
+                funcs: vec![],
+            },
+        )
+        .is_err(),
+        "empty MlirModule rejected",
+    )?;
+    Ok(())
+}
+
+/// Tests `AotCompiler` `.o` object emission, standalone executable linking & execution, and `ClangToolDriver` error paths.
+///
+/// # Returns
+/// `Ok(())` when native `.o` and executable builds run cleanly and error paths fail gracefully.
+///
+/// # Errors
+/// Returns [`rook_error::RookError`] on assertion failure.
+#[test]
+fn aot_object_and_standalone_executable_compile_and_run() -> RookResult<()> {
+    let rir_src = r#"
+    rir.module {
+      rir.func #fn1 "aot_probe" -> !rir.sexp purity=closed_well_behaved {
+      ^bb1(%v1 : !rir.sexp, %v7 : !rir.vec_box<f64, rank(1), unique, no_na=true, obj=false, attrs=false>):
+        %v2 : !rir.i1 = rir.fast_guard (%v1) unshadowed=true
+        %v3 : !rir.index = rir.vec_len %v1
+        %v4 : !rir.i32 = rir.const_i32 7
+        %v5 : !rir.i32 = rir.unboxed_arith add %v4, %v4 checked_i32=true
+        %v6 : !rir.f64 = rir.const_f64 1.5
+        rir.set_no_na %v7, true
+        rir.return %v1
+      }
+    }
+    "#;
+    let mut interner = SymbolInterner::new();
+    let rir = verify_rir(parse_rir(rir_src, &mut interner)?)?;
+    let ctx = CodegenContext::new(TargetConfig::host(), OptLevel::O2)?;
+    let mlir = run_mlir_passes(&ctx, &lower_rir_to_mlir(&ctx, &rir, &interner)?)?;
+
+    // Inject double-returning & ptr-returning external calls so generate_c_runtime_stub covers all return types
+    let mut mlir_ext = mlir;
+    if let Some(f0) = mlir_ext.funcs.first_mut() {
+        f0.body.insts.insert(
+            0,
+            MlirInst {
+                result: Some((MlirVal(88), MlirType::F64)),
+                op: MlirOp::RuntimeCall {
+                    callee: "rook_rt_dbl_probe".to_owned(),
+                    args: vec![],
+                },
+            },
+        );
+        f0.body.insts.insert(
+            1,
+            MlirInst {
+                result: Some((MlirVal(89), MlirType::SexpStruct)),
+                op: MlirOp::RuntimeCall {
+                    callee: "rook_rt_ptr_probe".to_owned(),
+                    args: vec![],
+                },
+            },
+        );
+    }
+
+    let clang = ClangToolDriver::default();
+    let aot = AotCompiler::new(&ctx, &clang);
+    let tmp_dir = std::env::temp_dir().join(format!("rook_codegen_aot_{}", std::process::id()));
+    fs::create_dir_all(&tmp_dir).map_err(|e| rook_error::RookError::io_with_path(&tmp_dir, e))?;
+
+    let obj_path = tmp_dir.join("probe.o");
+    aot.emit_object_file(&mlir_ext, &obj_path)?;
+    ensure(obj_path.exists(), ".o object file created")?;
+
+    // Standalone binary without runtime_driver_bin (both empty and non-empty r_source)
+    let bin_plain = tmp_dir.join("probe_plain");
+    aot.emit_standalone_executable(&mlir_ext, &bin_plain, "1 + 1\n", None)?;
+    let st_plain = Command::new(&bin_plain)
+        .status()
+        .map_err(|e| rook_error::RookError::io_with_path(&bin_plain, e))?;
+    ensure(st_plain.success(), "standalone native executable exited 0")?;
+
+    // Standalone binary WITH runtime_driver_bin ("/usr/bin/true" exits 0 on execv!)
+    let bin_drv = tmp_dir.join("probe_drv");
+    aot.emit_standalone_executable(&mlir_ext, &bin_drv, "", Some(Path::new("/usr/bin/true")))?;
+    let st_drv = Command::new(&bin_drv)
+        .arg("--sample-arg")
+        .status()
+        .map_err(|e| rook_error::RookError::io_with_path(&bin_drv, e))?;
+    ensure(
+        st_drv.success(),
+        "driver-backed standalone executable exited 0",
+    )?;
+
+    // ClangToolDriver & AotCompiler error paths: missing temp dir, missing binary, invalid LLVM IR/C, empty MlirModule
+    let bad_tmp_clang = ClangToolDriver::with_binary_and_temp(
+        PathBuf::from("clang"),
+        PathBuf::from("/nonexistent_dir_rook_aot/sub"),
+    );
+    ensure(
+        bad_tmp_clang
+            .ir_to_assembly("invalid", OptLevel::O0)
+            .is_err(),
+        "bad temp dir err",
+    )?;
+    let missing_clang = ClangToolDriver::with_binary_and_temp(
+        PathBuf::from("/nonexistent/rook_clang_xyz"),
+        std::env::temp_dir(),
+    );
+    ensure(
+        missing_clang
+            .ir_to_assembly("invalid", OptLevel::O0)
+            .is_err(),
+        "missing clang asm",
+    )?;
+    ensure(
+        missing_clang
+            .ir_to_object("invalid", OptLevel::O0, &obj_path)
+            .is_err(),
+        "missing clang obj",
+    )?;
+    ensure(
+        missing_clang
+            .link_executable(&obj_path, "invalid", OptLevel::O0, &bin_plain)
+            .is_err(),
+        "missing clang link",
+    )?;
+    ensure(
+        clang
+            .ir_to_assembly("not valid llvm ir {{{", OptLevel::O0)
+            .is_err(),
+        "bad IR err",
+    )?;
+    let aot_bad = AotCompiler::new(&ctx, &missing_clang);
+    ensure(
+        aot_bad
+            .emit_standalone_executable(&mlir_ext, &bin_plain, "", None)
+            .is_err(),
+        "aot obj err",
+    )?;
+    let empty_m = MlirModule {
+        target_triple: "arm64-apple-macosx14.0.0".to_owned(),
+        funcs: vec![],
+    };
+    ensure(aot.emit_assembly(&empty_m).is_err(), "empty asm err")?;
+    ensure(
+        aot.emit_object_file(&empty_m, &obj_path).is_err(),
+        "empty obj err",
+    )?;
+    ensure(
+        aot.emit_standalone_executable(&empty_m, &bin_plain, "", None)
+            .is_err(),
+        "empty bin err",
+    )?;
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+    Ok(())
+}
+
+/// Tests `JitEngine` runtime symbol registration, caching, `base_guard_epoch` speculative invalidation,
+/// and all `f64`/`i32` SIMD fast-path & `DeoptimizedToDynamic` fallback branches.
+///
+/// # Returns
+/// `Ok(())` when all JIT symbol, cache, and fast/slow execution invariants hold.
+///
+/// # Errors
+/// Returns [`rook_error::RookError`] on assertion failure.
+#[test]
+fn jit_engine_registers_symbols_caches_and_invalidates_on_shadowing() -> RookResult<()> {
+    let ctx = CodegenContext::new(TargetConfig::host(), OptLevel::O3)?;
+    let mut jit = JitEngine::new(ctx);
+    ensure(
+        jit.registered_symbol_count() >= 25,
+        "rook-rt symbols registered",
+    )?;
+    ensure(
+        jit.lookup_runtime_symbol("no_such_sym").is_none(),
+        "unknown sym None",
+    )?;
+
+    // Exercise callable `RuntimeSymbol` pointers registered in-process!
+    if let Some(RuntimeSymbol::NullarySexp(f)) = jit.lookup_runtime_symbol("rook_rt_sexp_null") {
+        ensure(f().is_null(), "rook_rt_sexp_null via JIT symbol table")?;
+    }
+    if let Some(RuntimeSymbol::IntToSexp(f)) = jit.lookup_runtime_symbol("rook_rt_sexp_from_int") {
+        ensure(f(5).tag == SexpTag::IntScalar, "rook_rt_sexp_from_int")?;
+    }
+    if let Some(RuntimeSymbol::BitsToSexp(f)) =
+        jit.lookup_runtime_symbol("rook_rt_sexp_from_double_bits")
+    {
+        ensure(
+            f(1.0_f64.to_bits()).tag == SexpTag::DoubleScalar,
+            "from_double_bits",
+        )?;
+    }
+    if let Some(RuntimeSymbol::RefIsUnique(f)) =
+        jit.lookup_runtime_symbol("rook_rt_refcount_is_unique")
+    {
+        ensure(f(RefCountWord::UNIQUE), "refcount unique")?;
+    }
+    if let Some(RuntimeSymbol::RefRetain(f)) = jit.lookup_runtime_symbol("rook_rt_refcount_retain")
+    {
+        ensure(!f(RefCountWord::UNIQUE).is_unique(), "refcount retain")?;
+    }
+    if let Some(RuntimeSymbol::RefRelease(f)) =
+        jit.lookup_runtime_symbol("rook_rt_refcount_release")
+    {
+        ensure(
+            f(RefCountWord::UNIQUE).should_deallocate,
+            "refcount release",
+        )?;
+    }
+    let mut hdr = VecHeader::new_unique(VecElemKind::Int, 1, true, 0);
+    if let Some(RuntimeSymbol::VecHdrRetain(f)) =
+        jit.lookup_runtime_symbol("rook_rt_vec_header_retain")
+    {
+        f(&mut hdr);
+    }
+    if let Some(RuntimeSymbol::VecHdrRelease(f)) =
+        jit.lookup_runtime_symbol("rook_rt_vec_header_release")
+    {
+        ensure(!f(&mut hdr), "hdr release 2->1")?;
+    }
+    if let Some(RuntimeSymbol::NullaryBits(f)) = jit.lookup_runtime_symbol("rook_rt_na_real_bits") {
+        ensure(f() != 0, "na_real_bits")?;
+    }
+    if let Some(RuntimeSymbol::BitsPred(f)) = jit.lookup_runtime_symbol("rook_rt_is_na_real") {
+        ensure(!f(0), "is_na_real(0)")?;
+    }
+    if let Some(RuntimeSymbol::F64Bin(f)) = jit.lookup_runtime_symbol("rook_rt_f64_add") {
+        ensure(
+            f(1.0_f64.to_bits(), 2.0_f64.to_bits()) == 3.0_f64.to_bits(),
+            "f64_add",
+        )?;
+    }
+    if let Some(RuntimeSymbol::F64Unary(f)) = jit.lookup_runtime_symbol("rook_rt_f64_neg") {
+        ensure(f(1.0_f64.to_bits()) == (-1.0_f64).to_bits(), "f64_neg")?;
+    }
+    if let Some(RuntimeSymbol::F64Math(f)) = jit.lookup_runtime_symbol("rook_rt_f64_sqrt") {
+        ensure(!f(4.0_f64.to_bits()).nan_produced, "f64_sqrt")?;
+    }
+    if let Some(RuntimeSymbol::I32CheckedBin(f)) = jit.lookup_runtime_symbol("rook_rt_i32_add") {
+        ensure(!f(2, 3).overflowed, "i32_add")?;
+    }
+    if let Some(RuntimeSymbol::I32Bin(f)) = jit.lookup_runtime_symbol("rook_rt_i32_idiv") {
+        ensure(f(6, 2) == 3, "i32_idiv")?;
+    }
+    if let Some(RuntimeSymbol::I32Unary(f)) = jit.lookup_runtime_symbol("rook_rt_i32_neg") {
+        ensure(f(3) == -3, "i32_neg")?;
+    }
+
+    // Empty RirModule rejected by JIT
+    let mut heap = RtHeap::new();
+    let mut interner = SymbolInterner::new();
+    let empty_rir = verify_rir(Unverified::new(RirModule::new()))?;
+    ensure(
+        jit.compile_module(&empty_rir, &interner, &heap).is_err(),
+        "empty RIR err",
+    )?;
+
+    // Compile valid RIR module -> hits cache on second compile -> invalidates when `+` is shadowed!
+    let plus_sym = interner.intern("+")?;
+    heap.envs.watch_base_primitive(plus_sym);
+    let rir_src = r#"
+    rir.module {
+      rir.func #fn1 "jit_k" -> !rir.sexp purity=closed_well_behaved {
+      ^bb1(%v1 : !rir.sexp):
+        rir.return %v1
+      }
+    }
+    "#;
+    let rir = verify_rir(parse_rir(rir_src, &mut interner)?)?;
+    let unit_e0 = jit.compile_module(&rir, &interner, &heap)?;
+    let unit_cached = jit.compile_module(&rir, &interner, &heap)?;
+    ensure(
+        unit_e0.compiled_guard_epoch == 0
+            && unit_cached.compiled_guard_epoch == 0
+            && jit.invalidation_count == 0,
+        "cache hit",
+    )?;
+
+    // Execute f64 & i32 fast paths across all ElementalKernelOp variants before shadowing
+    let (_, vf1) = heap.alloc_vec(VecData::Double(vec![
+        RDouble::from_f64(4.0),
+        RDouble::from_f64(9.0),
+    ]));
+    let (_, vf2) = heap.alloc_vec(VecData::Double(vec![
+        RDouble::from_f64(2.0),
+        RDouble::from_f64(3.0),
+    ]));
+    for fk in [
+        ElementalKernelOp::Add,
+        ElementalKernelOp::Sub,
+        ElementalKernelOp::Mul,
+        ElementalKernelOp::Div,
+        ElementalKernelOp::Fma,
+        ElementalKernelOp::Sqrt,
+    ] {
+        ensure(
+            matches!(
+                jit.execute_simd_elemental(&unit_e0, fk, &[vf1, vf2, vf1], &mut heap),
+                JitExecOutcome::FastPath(_)
+            ),
+            "f64 fast path",
+        )?;
+    }
+
+    let (_, vi1) = heap.alloc_vec(VecData::Int(vec![
+        RInteger::from_raw_abi(10),
+        RInteger::from_raw_abi(20),
+    ]));
+    let (_, vi2) = heap.alloc_vec(VecData::Int(vec![
+        RInteger::from_raw_abi(3),
+        RInteger::from_raw_abi(4),
+    ]));
+    for ik in [
+        ElementalKernelOp::Add,
+        ElementalKernelOp::Sub,
+        ElementalKernelOp::Mul,
+    ] {
+        ensure(
+            matches!(
+                jit.execute_simd_elemental(&unit_e0, ik, &[vi1, vi2], &mut heap),
+                JitExecOutcome::FastPath(_)
+            ),
+            "i32 fast path",
+        )?;
+    }
+
+    // Exercise all DeoptimizedToDynamic fallback guards!
+    ensure(
+        matches!(
+            jit.execute_simd_elemental(&unit_e0, ElementalKernelOp::Add, &[], &mut heap),
+            JitExecOutcome::DeoptimizedToDynamic { .. }
+        ),
+        "empty args deopt",
+    )?;
+    let (_, v_na) = heap.alloc_vec(VecData::Double(vec![RDouble::NA]));
+    ensure(
+        matches!(
+            jit.execute_simd_elemental(&unit_e0, ElementalKernelOp::Add, &[v_na], &mut heap),
+            JitExecOutcome::DeoptimizedToDynamic { .. }
+        ),
+        "NA flag deopt",
+    )?;
+    let mut obj_s = vf1;
+    obj_s.flags.set_is_object(true);
+    ensure(
+        matches!(
+            jit.execute_simd_elemental(&unit_e0, ElementalKernelOp::Add, &[obj_s], &mut heap),
+            JitExecOutcome::DeoptimizedToDynamic { .. }
+        ),
+        "classed object deopt",
+    )?;
+    let mut nonvec_no_na = Sexp::int(RInteger::ONE);
+    nonvec_no_na.flags.set_no_na(true);
+    ensure(
+        matches!(
+            jit.execute_simd_elemental(
+                &unit_e0,
+                ElementalKernelOp::Add,
+                &[nonvec_no_na],
+                &mut heap
+            ),
+            JitExecOutcome::DeoptimizedToDynamic { .. }
+        ),
+        "non-vector deopt",
+    )?;
+    let dead_no_na = Sexp::vector(
+        VecId::from_zero_index(999).unwrap_or(VecId::MIN),
+        VecFlags::new(true, false),
+    );
+    ensure(
+        matches!(
+            jit.execute_simd_elemental(&unit_e0, ElementalKernelOp::Add, &[dead_no_na], &mut heap),
+            JitExecOutcome::DeoptimizedToDynamic { .. }
+        ),
+        "dead vec0 deopt",
+    )?;
+    let (_, v_raw) = heap.alloc_vec(VecData::Raw(vec![RRaw::ZERO]));
+    ensure(
+        matches!(
+            jit.execute_simd_elemental(&unit_e0, ElementalKernelOp::Add, &[v_raw], &mut heap),
+            JitExecOutcome::DeoptimizedToDynamic { .. }
+        ),
+        "raw vec deopt",
+    )?;
+    // Mixed / unequal / NaN-producing f64 & i32 deopt paths
+    ensure(
+        matches!(
+            jit.execute_simd_elemental(
+                &unit_e0,
+                ElementalKernelOp::Add,
+                &[vf1, nonvec_no_na],
+                &mut heap
+            ),
+            JitExecOutcome::DeoptimizedToDynamic { .. }
+        ),
+        "f64 mixed nonvec",
+    )?;
+    ensure(
+        matches!(
+            jit.execute_simd_elemental(
+                &unit_e0,
+                ElementalKernelOp::Add,
+                &[vf1, dead_no_na],
+                &mut heap
+            ),
+            JitExecOutcome::DeoptimizedToDynamic { .. }
+        ),
+        "f64 dead 2nd",
+    )?;
+    ensure(
+        matches!(
+            jit.execute_simd_elemental(&unit_e0, ElementalKernelOp::Add, &[vf1, vi1], &mut heap),
+            JitExecOutcome::DeoptimizedToDynamic { .. }
+        ),
+        "f64 mixed int",
+    )?;
+    let (_, vf_len1) = heap.alloc_vec(VecData::Double(vec![RDouble::from_f64(-1.0)]));
+    ensure(
+        matches!(
+            jit.execute_simd_elemental(
+                &unit_e0,
+                ElementalKernelOp::Add,
+                &[vf1, vf_len1],
+                &mut heap
+            ),
+            JitExecOutcome::DeoptimizedToDynamic { .. }
+        ),
+        "f64 unequal len",
+    )?;
+    ensure(
+        matches!(
+            jit.execute_simd_elemental(&unit_e0, ElementalKernelOp::Sqrt, &[vf_len1], &mut heap),
+            JitExecOutcome::DeoptimizedToDynamic { .. }
+        ),
+        "f64 sqrt(-1) NaN deopt",
+    )?;
+    ensure(
+        matches!(
+            jit.execute_simd_elemental(
+                &unit_e0,
+                ElementalKernelOp::Add,
+                &[vi1, nonvec_no_na],
+                &mut heap
+            ),
+            JitExecOutcome::DeoptimizedToDynamic { .. }
+        ),
+        "i32 mixed nonvec",
+    )?;
+    ensure(
+        matches!(
+            jit.execute_simd_elemental(
+                &unit_e0,
+                ElementalKernelOp::Add,
+                &[vi1, dead_no_na],
+                &mut heap
+            ),
+            JitExecOutcome::DeoptimizedToDynamic { .. }
+        ),
+        "i32 dead 2nd",
+    )?;
+    ensure(
+        matches!(
+            jit.execute_simd_elemental(&unit_e0, ElementalKernelOp::Add, &[vi1, vf1], &mut heap),
+            JitExecOutcome::DeoptimizedToDynamic { .. }
+        ),
+        "i32 mixed dbl",
+    )?;
+    let (_, vi_max) = heap.alloc_vec(VecData::Int(vec![RInteger::MAX_FINITE]));
+    ensure(
+        matches!(
+            jit.execute_simd_elemental(&unit_e0, ElementalKernelOp::Add, &[vi1, vi_max], &mut heap),
+            JitExecOutcome::DeoptimizedToDynamic { .. }
+        ),
+        "i32 unequal len",
+    )?;
+    ensure(
+        matches!(
+            jit.execute_simd_elemental(
+                &unit_e0,
+                ElementalKernelOp::Add,
+                &[vi_max, vi_max],
+                &mut heap
+            ),
+            JitExecOutcome::DeoptimizedToDynamic { .. }
+        ),
+        "i32 overflow deopt",
+    )?;
+    ensure(
+        matches!(
+            jit.execute_simd_elemental(
+                &unit_e0,
+                ElementalKernelOp::Div,
+                &[vi_max, vi_max],
+                &mut heap
+            ),
+            JitExecOutcome::DeoptimizedToDynamic { .. }
+        ),
+        "i32 non-int op deopt",
+    )?;
+
+    // Shadow `+` in .GlobalEnv -> invalidates stale unit_e0 AND triggers recompile in compile_module!
+    heap.envs
+        .define(heap.envs.global_env, plus_sym, Sexp::NULL)?;
+    ensure(
+        matches!(
+            jit.execute_simd_elemental(&unit_e0, ElementalKernelOp::Add, &[vf1, vf2], &mut heap),
+            JitExecOutcome::DeoptimizedToDynamic { .. }
+        ),
+        "shadowed '+' invalidates unit_e0",
+    )?;
+    let unit_e1 = jit.compile_module(&rir, &interner, &heap)?;
+    ensure(
+        unit_e1.compiled_guard_epoch == 1 && jit.invalidation_count == 2,
+        "recompiled at epoch 1",
+    )?;
+
+    // Missing dialect error propagation in JitEngine::compile_module
+    let ctx_no_linalg =
+        CodegenContext::with_dialects(vec![MlirDialect::Func], TargetConfig::host(), OptLevel::O2)?;
+    let mut jit_bad1 = JitEngine::new(ctx_no_linalg);
+    ensure(
+        jit_bad1.compile_module(&rir, &interner, &heap).is_err(),
+        "jit lower err",
+    )?;
+
+    let ctx_no_llvm = CodegenContext::with_dialects(
+        vec![
+            MlirDialect::Func,
+            MlirDialect::Arith,
+            MlirDialect::Math,
+            MlirDialect::Scf,
+            MlirDialect::MemRef,
+            MlirDialect::Linalg,
+            MlirDialect::Vector,
+        ],
+        TargetConfig::host(),
+        OptLevel::O2,
+    )?;
+    let mut jit_bad2 = JitEngine::new(ctx_no_llvm);
+    ensure(
+        jit_bad2.compile_module(&rir, &interner, &heap).is_err(),
+        "jit passes err",
+    )
+}

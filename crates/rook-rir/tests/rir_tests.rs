@@ -154,7 +154,8 @@ fn bufferizes_all_hlrir_ops_types_and_cfg_edges() -> RookResult<()> {
       %v17 : !hlrir.tensor<int, scalar, no_na, unclassed, unique> = hlrir.const_scalar int 3L
       %v18 : !hlrir.tensor<double, scalar, no_na, unclassed, unique> = hlrir.arith add %v15, %v16
       %v19 : !hlrir.tensor<double, scalar, no_na, unclassed, unique> = hlrir.arith add %v18, %v17
-      hlrir.yield (%v19)
+      %v41 : !hlrir.tensor<double, scalar, no_na, unclassed, unique> = hlrir.math sqrt %v19
+      hlrir.yield (%v41)
     }
     %v20 : !hlrir.tensor<logical, len(4), may_na, unclassed, unique> = hlrir.elemental (%v13) {
     ^bb3(%v21 : !hlrir.index):
@@ -188,6 +189,24 @@ fn bufferizes_all_hlrir_ops_types_and_cfg_edges() -> RookResult<()> {
       hlrir.yield (%v8)
     }
     %v38 : !hlrir.tensor<int, scalar, no_na, unclassed, unique> = hlrir.promise.force %v37
+    %v42 : !hlrir.tensor<double, len(4), may_na, unclassed, unique> = hlrir.elemental () {
+    ^bb11(%v43 : !hlrir.index):
+      %v44 : !hlrir.tensor<double, scalar, no_na, unclassed, unique> = hlrir.const_scalar double bits(0x3ff0000000000000)
+      hlrir.yield (%v44)
+    }
+    %v45 : !hlrir.tensor<double, len(4), may_na, unclassed, unique> = hlrir.elemental (%v13) {
+    ^bb12(%v46 : !hlrir.index):
+      %v47 : !hlrir.tensor<double, scalar, may_na, unclassed, unique> = hlrir.call builtin("f") (%v13)
+      hlrir.yield (%v47)
+    }
+    %v48 : !hlrir.tensor<double, scalar, no_na, unclassed, unique> = hlrir.reduce sum %v1 na_rm=false
+    %v49 : !hlrir.tensor<double, scalar, no_na, unclassed, unique> = hlrir.reduce prod %v1 na_rm=false
+    %v50 : !hlrir.tensor<double, scalar, may_na, unclassed, unique> = hlrir.reduce min %v1 na_rm=true
+    %v51 : !hlrir.tensor<int, scalar, may_na, unclassed, unique> = hlrir.reduce sum %v3 na_rm=false
+    %v52 : !hlrir.tensor<double, scalar, no_na, unclassed, unique> = hlrir.reduce sum %v30 na_rm=false
+    %v53 : !hlrir.tensor<double, dims(2x2), may_na, unclassed, unique> = hlrir.matmul %v1, %v1
+    %v54 : !hlrir.tensor<closure, scalar, no_na, unclassed, unique> = hlrir.closure.create #fn1 ()
+    %v55 : !hlrir.tensor<any, unknown, may_na, may_obj, unique> = hlrir.call indirect(%v54) ()
     hlrir.cond_br %v8, ^bb9(%v36), ^bb10(%v36)
   ^bb9(%v39 : !hlrir.tensor<any, unknown, may_na, may_obj, unique>):
     hlrir.br ^bb10(%v39)

@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+[package]
+name = "rook-eval"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Clean-room R 4.x runtime evaluator, homoiconic NSE engine, COW memory model, and formatter for Rook"
+
+[dependencies]
+regex.workspace = true
+rook-ast.workspace = true
+rook-core.workspace = true
+rook-error.workspace = true
+rook-lexer.workspace = true
+rook-parser.workspace = true
+rook-rt.workspace = true
+rook-source.workspace = true
+
+[dev-dependencies]
+rook-lit.workspace = true
+
+[lints]
+workspace = true

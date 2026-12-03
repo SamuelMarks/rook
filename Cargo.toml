@@ -13,6 +13,10 @@ members = [
     "crates/rook-sema",
     "crates/rook-hlrir",
     "crates/rook-rir",
+    "crates/rook-rt",
+    "crates/rook-codegen",
+    "crates/rook-eval",
+    "crates/rook-driver",
     "crates/tools/rook-doc-check",
     "crates/tools/rook-cov-check",
     "crates/tools/rook-quality",
@@ -20,6 +24,7 @@ members = [
     "crates/tools/rook-cran-harvest",
     "crates/tools/rook-oracle",
     "crates/tools/rook-spec-gen",
+    "crates/tools/rook-bench",
 ]
 
 [workspace.package]
@@ -46,6 +51,11 @@ rook-parser = { path = "crates/rook-parser", version = "0.1.0" }
 rook-unparser = { path = "crates/rook-unparser", version = "0.1.0" }
 rook-sema = { path = "crates/rook-sema", version = "0.1.0" }
 rook-hlrir = { path = "crates/rook-hlrir", version = "0.1.0" }
+rook-rir = { path = "crates/rook-rir", version = "0.1.0" }
+rook-rt = { path = "crates/rook-rt", version = "0.1.0" }
+rook-codegen = { path = "crates/rook-codegen", version = "0.1.0" }
+rook-eval = { path = "crates/rook-eval", version = "0.1.0" }
+rook-lit = { path = "crates/tools/rook-lit", version = "0.1.0" }
 rook-doc-check = { path = "crates/tools/rook-doc-check", version = "0.1.0" }
 rook-cov-check = { path = "crates/tools/rook-cov-check", version = "0.1.0" }
 

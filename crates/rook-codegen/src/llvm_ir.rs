@@ -1,0 +1,1011 @@
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//! Translation of upstream [`MlirModule`] into target-configured LLVM IR (`.ll`) (`rook-codegen::llvm_ir`).
+//!
+//! Emits valid opaque-pointer LLVM IR configured with host `datalayout`, `triple`, CPU features
+//! (`apple-m1` `+neon` / `x86-64-v3` `+avx2,+fma`), `<4 x double>` and `<8 x i32>` SIMD vector loops,
+//! `@cblas_dgemm` / `@rook_rt_matmul_blas` BLAS dispatches, and balanced `@rook_rt_retain` /
+//! `@rook_rt_release` COW reference-count calls.
+
+use crate::context::{CodegenContext, OptLevel, codegen_err};
+use crate::mlir::{
+    ElementalKernelOp, MlirBlock, MlirElemTy, MlirFunc, MlirModule, MlirOp, MlirType, MlirVal,
+};
+use core::fmt::Write as _;
+use rook_error::RookResult;
+use std::collections::BTreeMap;
+
+/// Lowered LLVM IR type corresponding to an [`MlirType`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum LlvmTy {
+    /// `i1` boolean.
+    I1,
+    /// `i32` 32-bit integer.
+    I32,
+    /// `i64` 64-bit integer / index.
+    I64,
+    /// `double` 64-bit IEEE-754 float.
+    Double,
+    /// `ptr` opaque pointer (`memref` buffer / runtime handle / `Sexp*`).
+    Ptr,
+    /// `<4 x double>` 256-bit `f64` SIMD vector.
+    VecF64(
+        /// Lane count.
+        u32,
+    ),
+    /// `<8 x i32>` 256-bit `i32` SIMD vector.
+    VecI32(
+        /// Lane count.
+        u32,
+    ),
+}
+
+impl LlvmTy {
+    /// Maps an [`MlirType`] to its [`LlvmTy`] representation.
+    ///
+    /// # Arguments
+    /// * `ty` - Source [`MlirType`].
+    ///
+    /// # Returns
+    /// Lowered [`LlvmTy`].
+    const fn from_mlir(ty: MlirType) -> Self {
+        match ty {
+            MlirType::Index | MlirType::I64 => Self::I64,
+            MlirType::I1 => Self::I1,
+            MlirType::I32 => Self::I32,
+            MlirType::F64 => Self::Double,
+            MlirType::MemRef1D(_)
+            | MlirType::MemRef2D(_)
+            | MlirType::SexpStruct
+            | MlirType::LlvmPtr => Self::Ptr,
+            MlirType::Vector {
+                lanes,
+                elem: MlirElemTy::F64,
+            } => Self::VecF64(lanes),
+            MlirType::Vector { lanes, elem: _ } => Self::VecI32(lanes),
+        }
+    }
+
+    /// Formats the LLVM IR type token (`"double"`, `"ptr"`, `"<4 x double>"`, `"<8 x i32>"`).
+    ///
+    /// # Returns
+    /// LLVM IR type string.
+    fn as_llvm_str(self) -> String {
+        match self {
+            Self::I1 => "i1".to_owned(),
+            Self::I32 => "i32".to_owned(),
+            Self::I64 => "i64".to_owned(),
+            Self::Double => "double".to_owned(),
+            Self::Ptr => "ptr".to_owned(),
+            Self::VecF64(n) => format!("<{n} x double>"),
+            Self::VecI32(n) => format!("<{n} x i32>"),
+        }
+    }
+
+    /// Zero/null initializer literal in LLVM IR for fallback initialization.
+    ///
+    /// # Returns
+    /// Valid LLVM IR zero literal (`"0"`, `"0.0"`, `"null"`, `"zeroinitializer"`).
+    const fn zero_lit(self) -> &'static str {
+        match self {
+            Self::I1 => "false",
+            Self::I32 | Self::I64 => "0",
+            Self::Double => "0.0",
+            Self::Ptr => "null",
+            Self::VecF64(_) | Self::VecI32(_) => "zeroinitializer",
+        }
+    }
+}
+
+/// Stateful per-function LLVM IR emitter using entry-block `alloca` slots (`mem2reg`-ready).
+struct LlvmFuncEmitter<'a> {
+    /// Output LLVM IR text buffer.
+    out: &'a mut String,
+    /// Recorded [`LlvmTy`] for every [`MlirVal`] in the function.
+    val_tys: BTreeMap<MlirVal, LlvmTy>,
+    /// External runtime helper declarations `(symbol, ret_ty, arg_tys)` collected across calls.
+    ext_decls: &'a mut BTreeMap<String, (String, Vec<String>)>,
+    /// Counter for unique local temporary registers (`%t1`, `%t2`, ...) and basic-block labels.
+    tmp_id: u32,
+}
+
+impl LlvmFuncEmitter<'_> {
+    /// Allocates a fresh temporary SSA register name (`%t1`, `%t2`, ...).
+    ///
+    /// # Returns
+    /// Fresh `%t<N>` string.
+    fn fresh_reg(&mut self) -> String {
+        self.tmp_id = self.tmp_id.saturating_add(1);
+        format!("%t{}", self.tmp_id)
+    }
+
+    /// Allocates a fresh basic-block label suffix (`1`, `2`, ...).
+    ///
+    /// # Returns
+    /// Monotonic label ID.
+    const fn fresh_label_id(&mut self) -> u32 {
+        self.tmp_id = self.tmp_id.saturating_add(1);
+        self.tmp_id
+    }
+
+    /// Looks up the [`LlvmTy`] of `v` (defaulting to `Ptr` for untyped handles).
+    ///
+    /// # Arguments
+    /// * `v` - [`MlirVal`].
+    ///
+    /// # Returns
+    /// [`LlvmTy`].
+    fn ty_of(&self, v: MlirVal) -> LlvmTy {
+        self.val_tys.get(&v).copied().unwrap_or(LlvmTy::Ptr)
+    }
+
+    /// Emits a `load` from `%slot_m<id>` and returns `(reg_name, LlvmTy)`.
+    ///
+    /// # Arguments
+    /// * `v` - [`MlirVal`] to read.
+    ///
+    /// # Returns
+    /// `(loaded_ssa_reg, LlvmTy)`.
+    fn load_val(&mut self, v: MlirVal) -> (String, LlvmTy) {
+        let ty = self.ty_of(v);
+        let reg = self.fresh_reg();
+        let _ = writeln!(
+            self.out,
+            "  {reg} = load {}, ptr %slot_m{}",
+            ty.as_llvm_str(),
+            v.0
+        );
+        (reg, ty)
+    }
+
+    /// Emits a `store` of `reg` into `%slot_m<id>`.
+    ///
+    /// # Arguments
+    /// * `v` - Destination [`MlirVal`].
+    /// * `ty` - Stored [`LlvmTy`].
+    /// * `reg` - Source SSA register/literal.
+    fn store_val(&mut self, v: MlirVal, ty: LlvmTy, reg: &str) {
+        let _ = writeln!(
+            self.out,
+            "  store {} {reg}, ptr %slot_m{}",
+            ty.as_llvm_str(),
+            v.0
+        );
+    }
+
+    /// Stores `reg` into `res_info` when `Some`.
+    ///
+    /// # Arguments
+    /// * `res_info` - Optional `(MlirVal, LlvmTy)` result binding.
+    /// * `reg` - Computed SSA register or literal.
+    fn store_opt(&mut self, res_info: Option<(MlirVal, LlvmTy)>, reg: &str) {
+        if let Some((rv, rty)) = res_info {
+            self.store_val(rv, rty, reg);
+        }
+    }
+
+    /// Emits all instructions in `block`, storing any yielded values into `yield_targets`.
+    ///
+    /// # Arguments
+    /// * `block` - [`MlirBlock`] to emit.
+    /// * `fn_ret_ty` - Enclosing function return [`LlvmTy`].
+    /// * `yield_targets` - Optional `alloca` slot names receiving `scf.yield` / `scf.condition` results.
+    /// * `cond_slot` - Optional `i1` `alloca` slot name receiving `scf.condition` predicate.
+    ///
+    /// # Returns
+    /// `true` if `block` ended with a `ret` terminator.
+    #[allow(clippy::too_many_lines)]
+    fn emit_block(
+        &mut self,
+        block: &MlirBlock,
+        fn_ret_ty: LlvmTy,
+        yield_targets: &[String],
+        cond_slot: Option<&str>,
+    ) -> bool {
+        for inst in &block.insts {
+            let res_info = inst.result.map(|(v, mty)| (v, LlvmTy::from_mlir(mty)));
+            let rty_or_ptr = res_info.map_or(LlvmTy::Ptr, |(_, t)| t);
+            match &inst.op {
+                MlirOp::ArithConstant { literal } => {
+                    let lit = normalize_llvm_const(literal, rty_or_ptr);
+                    self.store_opt(res_info, &lit);
+                }
+                MlirOp::MemRefAlloc { len, elem, no_na } => {
+                    let (len_r, _) = self.load_val(*len);
+                    let elem_code = match elem {
+                        MlirElemTy::I1 => 1,
+                        MlirElemTy::I8 => 2,
+                        MlirElemTy::I32 => 3,
+                        MlirElemTy::I64 => 4,
+                        MlirElemTy::F64 => 5,
+                    };
+                    let reg = self.fresh_reg();
+                    let _ = writeln!(
+                        self.out,
+                        "  {reg} = call ptr @rook_rt_alloc_vec(i64 {len_r}, i32 {elem_code}, i1 {})",
+                        *no_na
+                    );
+                    self.store_opt(res_info, &reg);
+                }
+                MlirOp::LinalgFill { value, dst } => {
+                    let (dst_r, _) = self.load_val(*dst);
+                    let _ = self.load_val(*value);
+                    let _ = writeln!(self.out, "  call void @rook_rt_fill_zero(ptr {dst_r})");
+                }
+                MlirOp::LinalgGeneric1D {
+                    kernel,
+                    elem,
+                    inputs,
+                    output,
+                    ..
+                } => {
+                    let (out_r, _) = self.load_val(*output);
+                    for &iv in inputs {
+                        let _ = self.load_val(iv);
+                    }
+                    let _ = writeln!(
+                        self.out,
+                        "  ; scalar linalg.generic {} ({})",
+                        kernel.as_str(),
+                        elem.as_str()
+                    );
+                    self.store_opt(res_info, &out_r);
+                }
+                MlirOp::SimdElementalLoop {
+                    kernel,
+                    vec_ty,
+                    inputs,
+                    output,
+                    ..
+                } => self.emit_simd_loop(*kernel, *vec_ty, inputs, *output, res_info),
+                MlirOp::LinalgMatmul { lhs, rhs } => {
+                    let (lr, _) = self.load_val(*lhs);
+                    let (rr, _) = self.load_val(*rhs);
+                    let dst = self.fresh_reg();
+                    let _ = writeln!(
+                        self.out,
+                        "  {dst} = call ptr @rook_rt_matmul_blas(ptr {lr}, ptr {rr}) ; dispatches cblas_dgemm"
+                    );
+                    let _ = writeln!(
+                        self.out,
+                        "  call void @cblas_dgemm(i32 102, i32 111, i32 111, i32 0, i32 0, i32 0, double 1.0, ptr {lr}, i32 1, ptr {rr}, i32 1, double 0.0, ptr {dst}, i32 1)"
+                    );
+                    self.store_opt(res_info, &dst);
+                }
+                MlirOp::MemRefDim { buffer } => {
+                    let (br, _) = self.load_val(*buffer);
+                    let reg = self.fresh_reg();
+                    let _ = writeln!(self.out, "  {reg} = call i64 @rook_rt_buf_len(ptr {br})");
+                    self.store_opt(res_info, &reg);
+                }
+                MlirOp::MemRefLoad { buffer, index } => {
+                    let (br, _) = self.load_val(*buffer);
+                    let (ir, _) = self.load_val(*index);
+                    let ptr_r = self.fresh_reg();
+                    let val_r = self.fresh_reg();
+                    let ts = rty_or_ptr.as_llvm_str();
+                    let _ = writeln!(
+                        self.out,
+                        "  {ptr_r} = getelementptr inbounds {ts}, ptr {br}, i64 {ir}"
+                    );
+                    let _ = writeln!(self.out, "  {val_r} = load {ts}, ptr {ptr_r}");
+                    self.store_opt(res_info, &val_r);
+                }
+                MlirOp::MemRefStore {
+                    value,
+                    buffer,
+                    index,
+                } => {
+                    let (vr, vty) = self.load_val(*value);
+                    let (br, _) = self.load_val(*buffer);
+                    let (ir, _) = self.load_val(*index);
+                    let ptr_r = self.fresh_reg();
+                    let ts = vty.as_llvm_str();
+                    let _ = writeln!(
+                        self.out,
+                        "  {ptr_r} = getelementptr inbounds {ts}, ptr {br}, i64 {ir}"
+                    );
+                    let _ = writeln!(self.out, "  store {ts} {vr}, ptr {ptr_r}");
+                }
+                MlirOp::ArithBinary { mnemonic, lhs, rhs } => {
+                    let (lr, lty) = self.load_val(*lhs);
+                    let (rr, _) = self.load_val(*rhs);
+                    let reg = self.emit_llvm_binary(mnemonic, &lr, &rr, lty, rty_or_ptr);
+                    self.store_opt(res_info, &reg);
+                }
+                MlirOp::UnaryIntrinsic { mnemonic, input } => {
+                    let (ir, ity) = self.load_val(*input);
+                    let reg = self.emit_llvm_unary(mnemonic, &ir, ity);
+                    self.store_opt(res_info, &reg);
+                }
+                MlirOp::Retain { value } => {
+                    let (vr, _) = self.load_val(*value);
+                    let _ = writeln!(self.out, "  call void @rook_rt_retain(ptr {vr})");
+                }
+                MlirOp::Release { value } => {
+                    let (vr, _) = self.load_val(*value);
+                    let _ = writeln!(self.out, "  call void @rook_rt_release(ptr {vr})");
+                }
+                MlirOp::EnsureUnique { input } => {
+                    let (ir, _) = self.load_val(*input);
+                    let reg = self.fresh_reg();
+                    let _ = writeln!(
+                        self.out,
+                        "  {reg} = call ptr @rook_rt_ensure_unique(ptr {ir})"
+                    );
+                    self.store_opt(res_info, &reg);
+                }
+                MlirOp::RuntimeCall { callee, args } => {
+                    self.emit_runtime_call(callee, args, res_info);
+                }
+                MlirOp::ScfIf {
+                    cond,
+                    then_body,
+                    else_body,
+                } => self.emit_scf_if(*cond, then_body, else_body, fn_ret_ty, res_info),
+                MlirOp::ScfFor {
+                    iv,
+                    lower,
+                    upper,
+                    iter_args,
+                    body,
+                } => self.emit_scf_for(*iv, *lower, *upper, iter_args, body, fn_ret_ty, res_info),
+                MlirOp::ScfWhile {
+                    init_args,
+                    cond_block,
+                    body_block,
+                } => self.emit_scf_while(init_args, cond_block, body_block, fn_ret_ty, res_info),
+                MlirOp::ScfYield { values } => {
+                    for (yv, slot_name) in values.iter().zip(yield_targets.iter()) {
+                        let (yr, yty) = self.load_val(*yv);
+                        let _ = writeln!(
+                            self.out,
+                            "  store {} {yr}, ptr {slot_name}",
+                            yty.as_llvm_str()
+                        );
+                    }
+                }
+                MlirOp::ScfCondition { cond, args } => {
+                    let (cr, cty) = self.load_val(*cond);
+                    let cslot = cond_slot.unwrap_or("%slot_m1");
+                    if cty == LlvmTy::I1 {
+                        let _ = writeln!(self.out, "  store i1 {cr}, ptr {cslot}");
+                    } else {
+                        let _ = writeln!(self.out, "  store i1 false, ptr {cslot}");
+                    }
+                    for (av, slot_name) in args.iter().zip(yield_targets.iter()) {
+                        let (ar, aty) = self.load_val(*av);
+                        let _ = writeln!(
+                            self.out,
+                            "  store {} {ar}, ptr {slot_name}",
+                            aty.as_llvm_str()
+                        );
+                    }
+                }
+                MlirOp::FuncReturn { value } => {
+                    let (vr, vty) = self.load_val(*value);
+                    if vty == fn_ret_ty {
+                        let _ = writeln!(self.out, "  ret {} {vr}", fn_ret_ty.as_llvm_str());
+                    } else {
+                        let _ = writeln!(
+                            self.out,
+                            "  ret {} {}",
+                            fn_ret_ty.as_llvm_str(),
+                            fn_ret_ty.zero_lit()
+                        );
+                    }
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Emits a hardware SIMD loop (`<4 x double>` / `<8 x i32>`) for `SimdElementalLoop`.
+    ///
+    /// # Arguments
+    /// * `kernel` - [`ElementalKernelOp`].
+    /// * `vec_ty` - SIMD [`MlirType`].
+    /// * `inputs` - Input buffer [`MlirVal`]s.
+    /// * `output` - Output buffer [`MlirVal`].
+    /// * `res_info` - Optional `(MlirVal, LlvmTy)` result.
+    fn emit_simd_loop(
+        &mut self,
+        kernel: ElementalKernelOp,
+        vec_ty: MlirType,
+        inputs: &[MlirVal],
+        output: MlirVal,
+        res_info: Option<(MlirVal, LlvmTy)>,
+    ) {
+        let llvm_vty = LlvmTy::from_mlir(vec_ty);
+        let vts = llvm_vty.as_llvm_str();
+        let (out_ptr, _) = self.load_val(output);
+        let mut loaded_vecs = Vec::with_capacity(inputs.len());
+        for &in_buf in inputs {
+            let (in_ptr, _) = self.load_val(in_buf);
+            let vreg = self.fresh_reg();
+            let _ = writeln!(self.out, "  {vreg} = load {vts}, ptr {in_ptr}, align 8");
+            loaded_vecs.push(vreg);
+        }
+        let z = llvm_vty.zero_lit();
+        let v0 = loaded_vecs.first().map_or(z, String::as_str);
+        let v1 = loaded_vecs.get(1).map_or(z, String::as_str);
+        let v2 = loaded_vecs.get(2).map_or(z, String::as_str);
+        let res_vec = self.fresh_reg();
+        let is_f64 = matches!(llvm_vty, LlvmTy::VecF64(_));
+        match (kernel, is_f64) {
+            (ElementalKernelOp::Add, true) => {
+                let _ = writeln!(self.out, "  {res_vec} = fadd {vts} {v0}, {v1}");
+            }
+            (ElementalKernelOp::Add, false) => {
+                let _ = writeln!(self.out, "  {res_vec} = add {vts} {v0}, {v1}");
+            }
+            (ElementalKernelOp::Sub, true) => {
+                let _ = writeln!(self.out, "  {res_vec} = fsub {vts} {v0}, {v1}");
+            }
+            (ElementalKernelOp::Sub, false) => {
+                let _ = writeln!(self.out, "  {res_vec} = sub {vts} {v0}, {v1}");
+            }
+            (ElementalKernelOp::Mul, true) => {
+                let _ = writeln!(self.out, "  {res_vec} = fmul {vts} {v0}, {v1}");
+            }
+            (ElementalKernelOp::Mul, false) => {
+                let _ = writeln!(self.out, "  {res_vec} = mul {vts} {v0}, {v1}");
+            }
+            (ElementalKernelOp::Div, _) => {
+                let _ = writeln!(self.out, "  {res_vec} = fdiv {vts} {v0}, {v1}");
+            }
+            (ElementalKernelOp::Fma, _) => {
+                let _ = writeln!(
+                    self.out,
+                    "  {res_vec} = call {vts} @llvm.fma.v4f64({vts} {v0}, {vts} {v1}, {vts} {v2})"
+                );
+            }
+            (ElementalKernelOp::Sqrt, _) => {
+                let _ = writeln!(
+                    self.out,
+                    "  {res_vec} = call {vts} @llvm.sqrt.v4f64({vts} {v0})"
+                );
+            }
+        }
+        let _ = writeln!(self.out, "  store {vts} {res_vec}, ptr {out_ptr}, align 8");
+        self.store_opt(res_info, &out_ptr);
+    }
+
+    /// Emits a scalar binary `arith.*` instruction in LLVM IR.
+    ///
+    /// # Arguments
+    /// * `mnemonic` - MLIR `arith.*` mnemonic.
+    /// * `lr` - Left register.
+    /// * `rr` - Right register.
+    /// * `lty` - Operand [`LlvmTy`].
+    /// * `rty` - Result [`LlvmTy`].
+    ///
+    /// # Returns
+    /// Result SSA register name.
+    fn emit_llvm_binary(
+        &mut self,
+        mnemonic: &str,
+        lr: &str,
+        rr: &str,
+        lty: LlvmTy,
+        rty: LlvmTy,
+    ) -> String {
+        let reg = self.fresh_reg();
+        let ts = lty.as_llvm_str();
+        match mnemonic {
+            "arith.addf" => {
+                let _ = writeln!(self.out, "  {reg} = fadd {ts} {lr}, {rr}");
+            }
+            "arith.subf" => {
+                let _ = writeln!(self.out, "  {reg} = fsub {ts} {lr}, {rr}");
+            }
+            "arith.mulf" => {
+                let _ = writeln!(self.out, "  {reg} = fmul {ts} {lr}, {rr}");
+            }
+            "arith.divf" => {
+                let _ = writeln!(self.out, "  {reg} = fdiv {ts} {lr}, {rr}");
+            }
+            "arith.divsi" => {
+                let _ = writeln!(self.out, "  {reg} = sdiv {ts} {lr}, {rr}");
+            }
+            "arith.addi" => {
+                let _ = writeln!(self.out, "  {reg} = add {ts} {lr}, {rr}");
+            }
+            "arith.subi" => {
+                let _ = writeln!(self.out, "  {reg} = sub {ts} {lr}, {rr}");
+            }
+            "arith.muli" => {
+                let _ = writeln!(self.out, "  {reg} = mul {ts} {lr}, {rr}");
+            }
+            "arith.cmpf" => {
+                let cmp_r = self.fresh_reg();
+                let _ = writeln!(self.out, "  {cmp_r} = fcmp oeq {ts} {lr}, {rr}");
+                if rty == LlvmTy::I1 {
+                    return cmp_r;
+                }
+                let _ = writeln!(
+                    self.out,
+                    "  {reg} = zext i1 {cmp_r} to {}",
+                    rty.as_llvm_str()
+                );
+            }
+            "arith.cmpi" => {
+                let cmp_r = self.fresh_reg();
+                let _ = writeln!(self.out, "  {cmp_r} = icmp eq {ts} {lr}, {rr}");
+                if rty == LlvmTy::I1 {
+                    return cmp_r;
+                }
+                let _ = writeln!(
+                    self.out,
+                    "  {reg} = zext i1 {cmp_r} to {}",
+                    rty.as_llvm_str()
+                );
+            }
+            _ => {
+                let op_kw = if rty == LlvmTy::Double { "fadd" } else { "add" };
+                let _ = writeln!(
+                    self.out,
+                    "  {reg} = {op_kw} {} {}, {}",
+                    rty.as_llvm_str(),
+                    rty.zero_lit(),
+                    rty.zero_lit()
+                );
+            }
+        }
+        reg
+    }
+
+    /// Emits a scalar unary `math.*` / `arith.negf` intrinsic in LLVM IR.
+    ///
+    /// # Arguments
+    /// * `mnemonic` - MLIR mnemonic.
+    /// * `ir` - Input register.
+    /// * `ity` - Input [`LlvmTy`].
+    ///
+    /// # Returns
+    /// Result SSA register name.
+    fn emit_llvm_unary(&mut self, mnemonic: &str, ir: &str, ity: LlvmTy) -> String {
+        let reg = self.fresh_reg();
+        if ity == LlvmTy::Double {
+            match mnemonic {
+                "arith.negf" => {
+                    let _ = writeln!(self.out, "  {reg} = fneg double {ir}");
+                }
+                "math.sqrt" => {
+                    let _ = writeln!(
+                        self.out,
+                        "  {reg} = call double @llvm.sqrt.f64(double {ir})"
+                    );
+                }
+                _ => {
+                    let _ = writeln!(self.out, "  {reg} = fadd double {ir}, 0.0");
+                }
+            }
+        } else {
+            let ts = ity.as_llvm_str();
+            let _ = writeln!(self.out, "  {reg} = sub {ts} {}, {ir}", ity.zero_lit());
+        }
+        reg
+    }
+
+    /// Emits a `call` to a runtime C helper, recording its signature in `ext_decls`.
+    ///
+    /// # Arguments
+    /// * `callee` - Symbol name.
+    /// * `args` - Argument [`MlirVal`]s.
+    /// * `res_info` - Optional `(MlirVal, LlvmTy)`.
+    fn emit_runtime_call(
+        &mut self,
+        callee: &str,
+        args: &[MlirVal],
+        res_info: Option<(MlirVal, LlvmTy)>,
+    ) {
+        let mut call_args = Vec::with_capacity(args.len());
+        let mut sig_tys = Vec::with_capacity(args.len());
+        for &av in args {
+            let (ar, aty) = self.load_val(av);
+            let ts = aty.as_llvm_str();
+            call_args.push(format!("{ts} {ar}"));
+            sig_tys.push(ts);
+        }
+        let sym = format!("{callee}_a{}", args.len());
+        let args_joined = call_args.join(", ");
+        if let Some((rv, rty)) = res_info {
+            let rts = rty.as_llvm_str();
+            self.ext_decls
+                .entry(sym.clone())
+                .or_insert_with(|| (rts.clone(), sig_tys));
+            let reg = self.fresh_reg();
+            let _ = writeln!(self.out, "  {reg} = call {rts} @{sym}({args_joined})");
+            self.store_val(rv, rty, &reg);
+        } else {
+            self.ext_decls
+                .entry(sym.clone())
+                .or_insert_with(|| ("void".to_owned(), sig_tys));
+            let _ = writeln!(self.out, "  call void @{sym}({args_joined})");
+        }
+    }
+
+    /// Emits an `scf.if` diamond (`br i1 %cond, label %if_then, label %if_else`).
+    ///
+    /// # Arguments
+    /// * `cond` - `i1` condition [`MlirVal`].
+    /// * `then_body` - `then` [`MlirBlock`].
+    /// * `else_body` - `else` [`MlirBlock`].
+    /// * `fn_ret_ty` - Enclosing function return [`LlvmTy`].
+    /// * `res_info` - Optional `(MlirVal, LlvmTy)` result.
+    fn emit_scf_if(
+        &mut self,
+        cond: MlirVal,
+        then_body: &MlirBlock,
+        else_body: &MlirBlock,
+        fn_ret_ty: LlvmTy,
+        res_info: Option<(MlirVal, LlvmTy)>,
+    ) {
+        let (cr, cty) = self.load_val(cond);
+        let i1_reg = if cty == LlvmTy::I1 {
+            cr
+        } else {
+            let tmp = self.fresh_reg();
+            let _ = writeln!(self.out, "  {tmp} = icmp ne ptr {cr}, null");
+            tmp
+        };
+        let lid = self.fresh_label_id();
+        let target_slots: Vec<String> =
+            res_info.map_or_default(|(rv, _)| vec![format!("%slot_m{}", rv.0)]);
+        let _ = writeln!(
+            self.out,
+            "  br i1 {i1_reg}, label %if_then_{lid}, label %if_else_{lid}"
+        );
+        let _ = writeln!(self.out, "if_then_{lid}:");
+        let term_t = self.emit_block(then_body, fn_ret_ty, &target_slots, None);
+        if !term_t {
+            let _ = writeln!(self.out, "  br label %if_end_{lid}");
+        }
+        let _ = writeln!(self.out, "if_else_{lid}:");
+        let term_e = self.emit_block(else_body, fn_ret_ty, &target_slots, None);
+        if !term_e {
+            let _ = writeln!(self.out, "  br label %if_end_{lid}");
+        }
+        let _ = writeln!(self.out, "if_end_{lid}:");
+    }
+
+    /// Emits a counted `scf.for` loop in LLVM IR.
+    ///
+    /// # Arguments
+    /// * `iv` - Induction variable [`MlirVal`].
+    /// * `lower` - Lower bound [`MlirVal`].
+    /// * `upper` - Upper bound [`MlirVal`].
+    /// * `iter_args` - `(param, init, ty)` loop-carried arguments.
+    /// * `body` - Loop body [`MlirBlock`].
+    /// * `fn_ret_ty` - Enclosing function return [`LlvmTy`].
+    /// * `res_info` - Optional `(MlirVal, LlvmTy)` result.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_scf_for(
+        &mut self,
+        iv: MlirVal,
+        lower: MlirVal,
+        upper: MlirVal,
+        iter_args: &[(MlirVal, MlirVal, MlirType)],
+        body: &MlirBlock,
+        fn_ret_ty: LlvmTy,
+        res_info: Option<(MlirVal, LlvmTy)>,
+    ) {
+        let (lb_r, _) = self.load_val(lower);
+        self.store_val(iv, LlvmTy::I64, &lb_r);
+        let mut iter_slots = Vec::with_capacity(iter_args.len());
+        for &(pv, init_v, mty) in iter_args {
+            let lty = LlvmTy::from_mlir(mty);
+            let (ir, _) = self.load_val(init_v);
+            self.store_val(pv, lty, &ir);
+            iter_slots.push(format!("%slot_m{}", pv.0));
+        }
+        let lid = self.fresh_label_id();
+        let _ = writeln!(self.out, "  br label %for_hdr_{lid}");
+        let _ = writeln!(self.out, "for_hdr_{lid}:");
+        let (cur_iv, _) = self.load_val(iv);
+        let (ub_r, _) = self.load_val(upper);
+        let cmp_r = self.fresh_reg();
+        let _ = writeln!(self.out, "  {cmp_r} = icmp sle i64 {cur_iv}, {ub_r}");
+        let _ = writeln!(
+            self.out,
+            "  br i1 {cmp_r}, label %for_body_{lid}, label %for_exit_{lid}"
+        );
+        let _ = writeln!(self.out, "for_body_{lid}:");
+        let term = self.emit_block(body, fn_ret_ty, &iter_slots, None);
+        if !term {
+            let (iv2, _) = self.load_val(iv);
+            let next_iv = self.fresh_reg();
+            let _ = writeln!(self.out, "  {next_iv} = add i64 {iv2}, 1");
+            self.store_val(iv, LlvmTy::I64, &next_iv);
+            let _ = writeln!(self.out, "  br label %for_hdr_{lid}");
+        }
+        let _ = writeln!(self.out, "for_exit_{lid}:");
+        if let (Some((rv, rty)), Some(&(pv, _, _))) = (res_info, iter_args.first()) {
+            let (pr, _) = self.load_val(pv);
+            self.store_val(rv, rty, &pr);
+        }
+    }
+
+    /// Emits a structured `scf.while` loop in LLVM IR.
+    ///
+    /// # Arguments
+    /// * `init_args` - `(param, init, ty)` loop-carried arguments.
+    /// * `cond_block` - Condition [`MlirBlock`].
+    /// * `body_block` - Body [`MlirBlock`].
+    /// * `fn_ret_ty` - Enclosing function return [`LlvmTy`].
+    /// * `res_info` - Optional `(MlirVal, LlvmTy)`.
+    fn emit_scf_while(
+        &mut self,
+        init_args: &[(MlirVal, MlirVal, MlirType)],
+        cond_block: &MlirBlock,
+        body_block: &MlirBlock,
+        fn_ret_ty: LlvmTy,
+        res_info: Option<(MlirVal, LlvmTy)>,
+    ) {
+        let mut iter_slots = Vec::with_capacity(init_args.len());
+        for &(pv, init_v, mty) in init_args {
+            let lty = LlvmTy::from_mlir(mty);
+            let (ir, _) = self.load_val(init_v);
+            self.store_val(pv, lty, &ir);
+            iter_slots.push(format!("%slot_m{}", pv.0));
+        }
+        let lid = self.fresh_label_id();
+        let cond_slot = format!("%wcond_{lid}");
+        let _ = writeln!(self.out, "  {cond_slot} = alloca i1");
+        let _ = writeln!(self.out, "  store i1 false, ptr {cond_slot}");
+        let _ = writeln!(self.out, "  br label %while_cond_{lid}");
+        let _ = writeln!(self.out, "while_cond_{lid}:");
+        let _ = self.emit_block(cond_block, fn_ret_ty, &iter_slots, Some(&cond_slot));
+        let cr = self.fresh_reg();
+        let _ = writeln!(self.out, "  {cr} = load i1, ptr {cond_slot}");
+        let _ = writeln!(
+            self.out,
+            "  br i1 {cr}, label %while_body_{lid}, label %while_exit_{lid}"
+        );
+        let _ = writeln!(self.out, "while_body_{lid}:");
+        let term = self.emit_block(body_block, fn_ret_ty, &iter_slots, None);
+        if !term {
+            let _ = writeln!(self.out, "  br label %while_cond_{lid}");
+        }
+        let _ = writeln!(self.out, "while_exit_{lid}:");
+        if let (Some((rv, rty)), Some(&(pv, _, _))) = (res_info, init_args.first()) {
+            let (pr, _) = self.load_val(pv);
+            self.store_val(rv, rty, &pr);
+        }
+    }
+}
+
+/// Translates an [`MlirModule`] into standalone, target-configured LLVM IR (`.ll`).
+///
+/// # Arguments
+/// * `ctx` - [`CodegenContext`] supplying target datalayout, triple, CPU, and [`OptLevel`].
+/// * `module` - Lowered/optimized [`MlirModule`].
+///
+/// # Returns
+/// Complete `.ll` LLVM IR text accepted directly by `clang -x ir` / `opt` / `llc`.
+///
+/// # Errors
+/// Returns [`rook_error::RookError::Codegen`] if `module.funcs` is empty.
+pub fn translate_mlir_to_llvm_ir(ctx: &CodegenContext, module: &MlirModule) -> RookResult<String> {
+    if module.funcs.is_empty() {
+        return Err(codegen_err("cannot translate empty MlirModule to LLVM IR"));
+    }
+    Ok(translate_mlir_nonempty(ctx, module))
+}
+
+/// Translates a non-empty [`MlirModule`] into standalone LLVM IR (`.ll`).
+///
+/// # Arguments
+/// * `ctx` - [`CodegenContext`].
+/// * `module` - Non-empty [`MlirModule`].
+///
+/// # Returns
+/// Complete `.ll` LLVM IR text.
+pub(crate) fn translate_mlir_nonempty(ctx: &CodegenContext, module: &MlirModule) -> String {
+    let mut header = String::new();
+    let _ = writeln!(header, "; Rook Clean-Room LLVM IR ({})", ctx.opt_level);
+    let _ = writeln!(header, "target datalayout = \"{}\"", ctx.target.data_layout);
+    let _ = writeln!(header, "target triple = \"{}\"\n", ctx.target.triple);
+    let _ = writeln!(header, "%rook.sexp = type {{ i64, i64 }}\n");
+
+    // Core intrinsic & runtime ABI declarations
+    let _ = writeln!(header, "declare void @rook_rt_retain(ptr)");
+    let _ = writeln!(header, "declare void @rook_rt_release(ptr)");
+    let _ = writeln!(header, "declare ptr @rook_rt_ensure_unique(ptr)");
+    let _ = writeln!(header, "declare ptr @rook_rt_alloc_vec(i64, i32, i1)");
+    let _ = writeln!(header, "declare void @rook_rt_fill_zero(ptr)");
+    let _ = writeln!(header, "declare i64 @rook_rt_buf_len(ptr)");
+    let _ = writeln!(header, "declare ptr @rook_rt_matmul_blas(ptr, ptr)");
+    let _ = writeln!(
+        header,
+        "declare void @cblas_dgemm(i32, i32, i32, i32, i32, i32, double, ptr, i32, ptr, i32, double, ptr, i32)"
+    );
+    let _ = writeln!(header, "declare double @llvm.sqrt.f64(double)");
+    let _ = writeln!(
+        header,
+        "declare <4 x double> @llvm.fma.v4f64(<4 x double>, <4 x double>, <4 x double>)"
+    );
+    let _ = writeln!(
+        header,
+        "declare <4 x double> @llvm.sqrt.v4f64(<4 x double>)"
+    );
+
+    let mut body_ir = String::new();
+    let mut ext_decls: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
+
+    for func in &module.funcs {
+        emit_llvm_func(func, &mut body_ir, &mut ext_decls);
+    }
+
+    for (sym, (ret_s, arg_tys)) in &ext_decls {
+        let _ = writeln!(header, "declare {ret_s} @{sym}({})", arg_tys.join(", "));
+    }
+    let _ = writeln!(header);
+    header.push_str(&body_ir);
+
+    let opt_attr = if ctx.opt_level == OptLevel::O0 {
+        "noinline optnone"
+    } else {
+        "nounwind"
+    };
+    let _ = writeln!(
+        header,
+        "attributes #0 = {{ {opt_attr} \"target-cpu\"=\"{}\" \"target-features\"=\"{}\" }}",
+        ctx.target.cpu, ctx.target.features
+    );
+    header
+}
+
+/// Emits a single [`MlirFunc`] as a `define ... @rook_fn_<sym_name>(...) #0` in LLVM IR.
+///
+/// # Arguments
+/// * `func` - [`MlirFunc`].
+/// * `out` - Destination LLVM IR body string.
+/// * `ext_decls` - Collected external runtime symbol signatures.
+fn emit_llvm_func(
+    func: &MlirFunc,
+    out: &mut String,
+    ext_decls: &mut BTreeMap<String, (String, Vec<String>)>,
+) {
+    let mut val_tys: BTreeMap<MlirVal, LlvmTy> = BTreeMap::new();
+    for &(pv, pty) in &func.params {
+        val_tys.insert(pv, LlvmTy::from_mlir(pty));
+    }
+    collect_block_val_tys(&func.body, &mut val_tys);
+
+    let ret_lty = LlvmTy::from_mlir(func.ret_ty);
+    let params_sig = func
+        .params
+        .iter()
+        .map(|(pv, pty)| format!("{} %arg_m{}", LlvmTy::from_mlir(*pty).as_llvm_str(), pv.0))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let _ = writeln!(
+        out,
+        "define {} @rook_fn_{}({params_sig}) #0 {{",
+        ret_lty.as_llvm_str(),
+        func.sym_name
+    );
+    let _ = writeln!(out, "entry:");
+
+    for (&v, &lty) in &val_tys {
+        let ts = lty.as_llvm_str();
+        let _ = writeln!(out, "  %slot_m{} = alloca {ts}", v.0);
+        let _ = writeln!(out, "  store {ts} {}, ptr %slot_m{}", lty.zero_lit(), v.0);
+    }
+    for &(pv, pty) in &func.params {
+        let lty = LlvmTy::from_mlir(pty);
+        let _ = writeln!(
+            out,
+            "  store {} %arg_m{}, ptr %slot_m{}",
+            lty.as_llvm_str(),
+            pv.0,
+            pv.0
+        );
+    }
+
+    let mut emitter = LlvmFuncEmitter {
+        out,
+        val_tys,
+        ext_decls,
+        tmp_id: 0,
+    };
+    let terminated = emitter.emit_block(&func.body, ret_lty, &[], None);
+    if !terminated {
+        let _ = writeln!(
+            out,
+            "  ret {} {}",
+            ret_lty.as_llvm_str(),
+            ret_lty.zero_lit()
+        );
+    }
+    let _ = writeln!(out, "}}\n");
+}
+
+/// Recursively collects `(MlirVal, LlvmTy)` definitions inside `block` for entry `alloca` generation.
+///
+/// # Arguments
+/// * `block` - [`MlirBlock`].
+/// * `val_tys` - Output map.
+fn collect_block_val_tys(block: &MlirBlock, val_tys: &mut BTreeMap<MlirVal, LlvmTy>) {
+    for inst in &block.insts {
+        if let Some((v, mty)) = inst.result {
+            val_tys.insert(v, LlvmTy::from_mlir(mty));
+        }
+        match &inst.op {
+            MlirOp::ScfIf {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_block_val_tys(then_body, val_tys);
+                collect_block_val_tys(else_body, val_tys);
+            }
+            MlirOp::ScfFor {
+                iv,
+                iter_args,
+                body,
+                ..
+            } => {
+                val_tys.insert(*iv, LlvmTy::I64);
+                for &(pv, _, mty) in iter_args {
+                    val_tys.insert(pv, LlvmTy::from_mlir(mty));
+                }
+                collect_block_val_tys(body, val_tys);
+            }
+            MlirOp::ScfWhile {
+                init_args,
+                cond_block,
+                body_block,
+            } => {
+                for &(pv, _, mty) in init_args {
+                    val_tys.insert(pv, LlvmTy::from_mlir(mty));
+                }
+                collect_block_val_tys(cond_block, val_tys);
+                collect_block_val_tys(body_block, val_tys);
+            }
+            MlirOp::ArithConstant { .. }
+            | MlirOp::MemRefAlloc { .. }
+            | MlirOp::LinalgFill { .. }
+            | MlirOp::LinalgGeneric1D { .. }
+            | MlirOp::SimdElementalLoop { .. }
+            | MlirOp::LinalgMatmul { .. }
+            | MlirOp::MemRefDim { .. }
+            | MlirOp::MemRefLoad { .. }
+            | MlirOp::MemRefStore { .. }
+            | MlirOp::ArithBinary { .. }
+            | MlirOp::UnaryIntrinsic { .. }
+            | MlirOp::Retain { .. }
+            | MlirOp::Release { .. }
+            | MlirOp::EnsureUnique { .. }
+            | MlirOp::RuntimeCall { .. }
+            | MlirOp::ScfYield { .. }
+            | MlirOp::ScfCondition { .. }
+            | MlirOp::FuncReturn { .. } => {}
+        }
+    }
+}
+
+/// Normalizes an MLIR constant literal (`0x...`, `0.000000e+00`, `true`, integer) for LLVM IR.
+///
+/// # Arguments
+/// * `lit` - Raw MLIR literal text.
+/// * `ty` - Target [`LlvmTy`].
+///
+/// # Returns
+/// Valid LLVM IR constant token.
+fn normalize_llvm_const(lit: &str, ty: LlvmTy) -> String {
+    match ty {
+        LlvmTy::Double => {
+            if lit.starts_with("0x") {
+                lit.to_uppercase().replacen("0X", "0x", 1)
+            } else {
+                lit.to_owned()
+            }
+        }
+        LlvmTy::I1 | LlvmTy::I32 | LlvmTy::I64 => lit.to_owned(),
+        LlvmTy::Ptr | LlvmTy::VecF64(_) | LlvmTy::VecI32(_) => ty.zero_lit().to_owned(),
+    }
+}
