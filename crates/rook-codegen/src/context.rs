@@ -161,10 +161,68 @@ impl MlirDialect {
     ];
 }
 
+/// Strongly-typed host CPU architecture family for [`TargetConfig`] selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HostArch {
+    /// 64-bit ARM (`aarch64` / `arm64`).
+    Aarch64,
+    /// 64-bit x86 (`x86_64`).
+    X86_64,
+}
+
+impl HostArch {
+    /// Classifies a Rust `std::env::consts::ARCH` identifier with zero `#[cfg]` branches.
+    ///
+    /// # Arguments
+    /// * `arch` - Architecture string (e.g., `"aarch64"`, `"arm64"`, or `"x86_64"`).
+    ///
+    /// # Returns
+    /// Matching [`HostArch`].
+    #[must_use]
+    pub const fn from_env_arch(arch: &str) -> Self {
+        if arch.eq_ignore_ascii_case("aarch64") || arch.eq_ignore_ascii_case("arm64") {
+            Self::Aarch64
+        } else {
+            Self::X86_64
+        }
+    }
+}
+
+/// Strongly-typed host operating system binary format family for [`TargetConfig`] selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HostOs {
+    /// Apple macOS / Darwin Mach-O (`"macos"` / `"darwin"`).
+    MacOs,
+    /// Microsoft Windows PE/COFF (`"windows"`).
+    Windows,
+    /// Linux, BSD, or POSIX ELF (`"linux"`, `"freebsd"`, etc.).
+    LinuxOrBsd,
+}
+
+impl HostOs {
+    /// Classifies a Rust `std::env::consts::OS` identifier with zero `#[cfg]` branches.
+    ///
+    /// # Arguments
+    /// * `os` - Operating system string (e.g., `"macos"`, `"windows"`, or `"linux"`).
+    ///
+    /// # Returns
+    /// Matching [`HostOs`].
+    #[must_use]
+    pub const fn from_env_os(os: &str) -> Self {
+        if os.eq_ignore_ascii_case("macos") || os.eq_ignore_ascii_case("darwin") {
+            Self::MacOs
+        } else if os.eq_ignore_ascii_case("windows") {
+            Self::Windows
+        } else {
+            Self::LinuxOrBsd
+        }
+    }
+}
+
 /// Target triple, CPU microarchitecture, and SIMD lane configuration for LLVM code generation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetConfig {
-    /// LLVM target triple (e.g., `"arm64-apple-macosx14.0.0"` or `"x86_64-unknown-linux-gnu"`).
+    /// LLVM target triple (e.g., `"arm64-apple-macosx14.0.0"`, `"x86_64-unknown-linux-gnu"`, or `"x86_64-pc-windows-msvc"`).
     pub triple: String,
     /// LLVM target CPU name (e.g., `"apple-m1"`, `"x86-64-v3"`, or `"generic"`).
     pub cpu: String,
@@ -195,7 +253,25 @@ impl TargetConfig {
         }
     }
 
-    /// Constructs a [`TargetConfig`] tuned for `x86_64` `AVX2` + `FMA` Linux targets.
+    /// Constructs a [`TargetConfig`] tuned for `x86_64` macOS Mach-O (`x86_64-apple-macosx` + `AVX2`/`FMA`).
+    ///
+    /// # Returns
+    /// `x86_64` macOS [`TargetConfig`].
+    #[must_use]
+    pub fn x86_64_macos() -> Self {
+        Self {
+            triple: "x86_64-apple-macosx14.0.0".to_owned(),
+            cpu: "x86-64-v3".to_owned(),
+            features: "+avx2,+fma".to_owned(),
+            data_layout:
+                "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+                    .to_owned(),
+            f64_simd_lanes: 4,
+            i32_simd_lanes: 8,
+        }
+    }
+
+    /// Constructs a [`TargetConfig`] tuned for `x86_64` `AVX2` + `FMA` Linux/ELF targets.
     ///
     /// # Returns
     /// `x86_64` `AVX2` [`TargetConfig`].
@@ -213,20 +289,86 @@ impl TargetConfig {
         }
     }
 
-    /// Detects the active host [`TargetConfig`].
+    /// Constructs a [`TargetConfig`] tuned for `aarch64` Linux/ELF targets (`aarch64-unknown-linux-gnu` + `NEON`).
+    ///
+    /// # Returns
+    /// `aarch64` Linux [`TargetConfig`].
+    #[must_use]
+    pub fn aarch64_linux() -> Self {
+        Self {
+            triple: "aarch64-unknown-linux-gnu".to_owned(),
+            cpu: "generic".to_owned(),
+            features: "+neon,+fp-armv8".to_owned(),
+            data_layout: "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128".to_owned(),
+            f64_simd_lanes: 4,
+            i32_simd_lanes: 8,
+        }
+    }
+
+    /// Constructs a [`TargetConfig`] tuned for `x86_64` Windows MSVC PE/COFF targets (`x86_64-pc-windows-msvc`).
+    ///
+    /// # Returns
+    /// `x86_64` Windows MSVC [`TargetConfig`].
+    #[must_use]
+    pub fn x86_64_windows_msvc() -> Self {
+        Self {
+            triple: "x86_64-pc-windows-msvc".to_owned(),
+            cpu: "x86-64-v3".to_owned(),
+            features: "+avx2,+fma".to_owned(),
+            data_layout:
+                "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+                    .to_owned(),
+            f64_simd_lanes: 4,
+            i32_simd_lanes: 8,
+        }
+    }
+
+    /// Constructs a [`TargetConfig`] tuned for `aarch64` Windows MSVC PE/COFF targets (`aarch64-pc-windows-msvc`).
+    ///
+    /// # Returns
+    /// `aarch64` Windows MSVC [`TargetConfig`].
+    #[must_use]
+    pub fn aarch64_windows_msvc() -> Self {
+        Self {
+            triple: "aarch64-pc-windows-msvc".to_owned(),
+            cpu: "generic".to_owned(),
+            features: "+neon,+fp-armv8".to_owned(),
+            data_layout: "e-m:w-p:64:64-i32:32-i64:64-i128:128-n32:64-S128".to_owned(),
+            f64_simd_lanes: 4,
+            i32_simd_lanes: 8,
+        }
+    }
+
+    /// Selects the canonical [`TargetConfig`] for `(arch, os)` with zero `#[cfg]` branches.
+    ///
+    /// # Arguments
+    /// * `arch` - Strongly-typed [`HostArch`].
+    /// * `os` - Strongly-typed [`HostOs`].
+    ///
+    /// # Returns
+    /// Platform-matched [`TargetConfig`] whose LLVM triple aligns with [`crate::aot::LinkerStripPolicy`].
+    #[must_use]
+    pub fn for_host_platform(arch: HostArch, os: HostOs) -> Self {
+        match (arch, os) {
+            (HostArch::Aarch64, HostOs::MacOs) => Self::apple_silicon(),
+            (HostArch::X86_64, HostOs::MacOs) => Self::x86_64_macos(),
+            (HostArch::Aarch64, HostOs::Windows) => Self::aarch64_windows_msvc(),
+            (HostArch::X86_64, HostOs::Windows) => Self::x86_64_windows_msvc(),
+            (HostArch::Aarch64, HostOs::LinuxOrBsd) => Self::aarch64_linux(),
+            (HostArch::X86_64, HostOs::LinuxOrBsd) => Self::x86_64_avx2(),
+        }
+    }
+
+    /// Detects the active host [`TargetConfig`] from `std::env::consts::{ARCH, OS}`.
     ///
     /// # Returns
     /// Host-matched [`TargetConfig`].
     #[must_use]
     pub fn host() -> Self {
-        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-        {
-            Self::apple_silicon()
-        }
-        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
-        {
-            Self::x86_64_avx2()
-        }
+        Self::for_host_platform(
+            HostArch::from_env_arch(std::env::consts::ARCH),
+            HostOs::from_env_os(std::env::consts::OS),
+        )
     }
 }
 

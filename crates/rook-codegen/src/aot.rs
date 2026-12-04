@@ -698,6 +698,8 @@ fn generate_c_runtime_stub(
     let mut c = String::new();
     c.push_str("#ifdef _WIN32\n");
     c.push_str("#define _CRT_SECURE_NO_WARNINGS 1\n");
+    c.push_str("#define WIN32_LEAN_AND_MEAN 1\n");
+    c.push_str("#include <windows.h>\n");
     c.push_str("#include <stdint.h>\n");
     c.push_str("#include <stdlib.h>\n");
     c.push_str("#include <fcntl.h>\n");
@@ -810,6 +812,7 @@ fn generate_c_runtime_stub(
         c.push_str("  _close(pfd[1]);\n");
         c.push_str("  if (_dup2(pfd[0], 0) < 0) { _close(pfd[0]); return 1; }\n");
         c.push_str("  _close(pfd[0]);\n");
+        c.push_str("  SetStdHandle(STD_INPUT_HANDLE, (HANDLE)_get_osfhandle(0));\n");
         let _ = writeln!(c, "  char qdrv[] = \"\\\"{escaped_drv}\\\"\";");
         c.push_str(
             "  const char **nargv = (const char **)calloc((size_t)argc + 4, sizeof(const char *));\n",

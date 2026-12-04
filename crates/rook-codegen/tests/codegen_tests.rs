@@ -3,12 +3,13 @@
 #![allow(clippy::too_many_lines, clippy::similar_names)]
 
 use rook_codegen::{
-    AotCompiler, ClangToolDriver, CodegenContext, ElementalKernelOp, JitEngine, JitExecOutcome,
-    LinkerStripPolicy, LlvmToolDriver, MlirBlock, MlirDialect, MlirElemTy, MlirFunc, MlirInst,
-    MlirModule, MlirOp, MlirType, MlirVal, OptLevel, RuntimeSymbol, TargetConfig,
-    build_self_contained_driver_ll, codegen_err, extract_link_dir_from_ir, extract_triple_from_ir,
-    locate_driver_shared_lib_dir, lower_rir_to_mlir, print_mlir, resolve_clang_toolchain,
-    run_mlir_passes, sanitize_ident, translate_mlir_to_llvm_ir, verify_balanced_refcounts,
+    AotCompiler, ClangToolDriver, CodegenContext, ElementalKernelOp, HostArch, HostOs, JitEngine,
+    JitExecOutcome, LinkerStripPolicy, LlvmToolDriver, MlirBlock, MlirDialect, MlirElemTy,
+    MlirFunc, MlirInst, MlirModule, MlirOp, MlirType, MlirVal, OptLevel, RuntimeSymbol,
+    TargetConfig, build_self_contained_driver_ll, codegen_err, extract_link_dir_from_ir,
+    extract_triple_from_ir, locate_driver_shared_lib_dir, lower_rir_to_mlir, print_mlir,
+    resolve_clang_toolchain, run_mlir_passes, sanitize_ident, translate_mlir_to_llvm_ir,
+    verify_balanced_refcounts,
 };
 use rook_core::{
     BlockId, FileId, FuncId, InstId, RComplex, RDouble, RInteger, RLogical, RRaw, RegionId,
@@ -116,12 +117,77 @@ fn context_dialects_opt_levels_and_types_validate_cleanly() -> RookResult<()> {
     }
 
     let apple = TargetConfig::apple_silicon();
+    let x86_mac = TargetConfig::x86_64_macos();
     let x86 = TargetConfig::x86_64_avx2();
+    let arm_linux = TargetConfig::aarch64_linux();
+    let x86_win = TargetConfig::x86_64_windows_msvc();
+    let arm_win = TargetConfig::aarch64_windows_msvc();
     let def_t = TargetConfig::default();
     ensure(
-        apple.cpu == "apple-m1" && x86.cpu == "x86-64-v3" && !def_t.triple.is_empty(),
+        apple.cpu == "apple-m1"
+            && x86_mac.cpu == "x86-64-v3"
+            && x86.cpu == "x86-64-v3"
+            && arm_linux.cpu == "generic"
+            && x86_win.cpu == "x86-64-v3"
+            && arm_win.cpu == "generic"
+            && !def_t.triple.is_empty(),
         "targets",
     )?;
+    ensure(
+        HostArch::from_env_arch("aarch64") == HostArch::Aarch64
+            && HostArch::from_env_arch("arm64") == HostArch::Aarch64
+            && HostArch::from_env_arch("x86_64") == HostArch::X86_64
+            && HostOs::from_env_os("macos") == HostOs::MacOs
+            && HostOs::from_env_os("darwin") == HostOs::MacOs
+            && HostOs::from_env_os("windows") == HostOs::Windows
+            && HostOs::from_env_os("linux") == HostOs::LinuxOrBsd,
+        "HostArch::from_env_arch & HostOs::from_env_os cover all branches",
+    )?;
+    for (arch, os, expected_cfg, expected_policy) in [
+        (
+            HostArch::Aarch64,
+            HostOs::MacOs,
+            apple.clone(),
+            LinkerStripPolicy::MachODeadStrip,
+        ),
+        (
+            HostArch::X86_64,
+            HostOs::MacOs,
+            x86_mac,
+            LinkerStripPolicy::MachODeadStrip,
+        ),
+        (
+            HostArch::Aarch64,
+            HostOs::Windows,
+            arm_win,
+            LinkerStripPolicy::PeOrDefault,
+        ),
+        (
+            HostArch::X86_64,
+            HostOs::Windows,
+            x86_win,
+            LinkerStripPolicy::PeOrDefault,
+        ),
+        (
+            HostArch::Aarch64,
+            HostOs::LinuxOrBsd,
+            arm_linux,
+            LinkerStripPolicy::ElfGcSections,
+        ),
+        (
+            HostArch::X86_64,
+            HostOs::LinuxOrBsd,
+            x86.clone(),
+            LinkerStripPolicy::ElfGcSections,
+        ),
+    ] {
+        let selected = TargetConfig::for_host_platform(arch, os);
+        ensure(
+            selected == expected_cfg
+                && LinkerStripPolicy::for_target_triple(&selected.triple) == expected_policy,
+            "TargetConfig::for_host_platform aligns with LinkerStripPolicy",
+        )?;
+    }
 
     let mut empty_triple = apple.clone();
     empty_triple.triple = "   ".to_owned();
@@ -1579,9 +1645,10 @@ fn aot_object_and_standalone_executable_compile_and_run() -> RookResult<()> {
             ) == Some(tmp_dir.clone()),
         "locate_driver_shared_lib_dir Mach-O & ELF hits",
     )?;
+    let macho_ctx = CodegenContext::new(TargetConfig::apple_silicon(), OptLevel::O2)?;
     ensure(
         AotCompiler::new(
-            &ctx,
+            &macho_ctx,
             &ClangToolDriver::with_binary_and_temp(
                 PathBuf::from("/nonexistent/rook_clang_fused"),
                 std::env::temp_dir(),
