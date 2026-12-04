@@ -105,7 +105,7 @@ The workspace comprises **22 crates**: **14 compiler, runtime, & driver crates**
 | **`rook-cran-harvest`** | [`crates/tools/rook-cran-harvest`](crates/tools/rook-cran-harvest) | Lib | SPDX-verified permissive (`MIT`/`Apache-2.0`/`BSD`/`CC0`) test harvester & `NOTICE` recorder |
 | **`rook-oracle`** | [`crates/tools/rook-oracle`](crates/tools/rook-oracle) | Lib | Clean-room `SplitMix64` R expression synthesizer & offline black-box `Rscript` golden test freezer |
 | **`rook-spec-gen`** | [`crates/tools/rook-spec-gen`](crates/tools/rook-spec-gen) | Lib | Room-1 behavioral `.spec` card validator & deterministic `rook-lit` test generator |
-| **`rook-bench`** | [`crates/tools/rook-bench`](crates/tools/rook-bench) | **Bin** (`rook-bench`) + Lib | Clean-room R numerical benchmark harness & `-O0` vs `-O3` IR/allocation/SIMD verifier |
+| **`rook-bench`** | [`crates/tools/rook-bench`](crates/tools/rook-bench) | **Bin** (`rook-bench`) + Lib | Clean-room R benchmark harness (`run-all` `-O3` IR/SIMD audit & `compare` differential `hyperfine` runner vs. official GNU R `4.x`) |
 
 ---
 
@@ -179,7 +179,7 @@ See [`USAGE.md`](USAGE.md) for complete Rust embedding recipes, `.hlrir` assembl
 | **Domain 02: Parser & Unparser** | [`tests/conformance/02_parser/`](tests/conformance/02_parser) | 148 `.R` suites: 4 hand-authored (`18`-tier precedence, dangling `else`, lambdas/pipes, replacements), 55 `tree-sitter-r` (MIT), 44 `posit-dev/air` (MIT), 45 negative syntax rejections | `FileCheck` S-exp AST + canonical & lossless round-trip + 10,000-AST fuzzer |
 | **Domains 03–11: Runtime & Language Conformance** | [`tests/conformance/`](tests/conformance) | Scalars/`NA` payloads, COW/compact vectors, indexing/replacement, arrays/linalg, closures/promises, environments, NSE, S3/S4 OOP, & conditions/restarts | End-to-end `rook run` / `RSession` `rook-lit` `FileCheck` |
 | **Domain 12: Multi-Level IR `lit` Suites** | [`tests/lit/`](tests/lit) | `.hlrir`, `.rir`, `.mlir`, and `.ll` `FileCheck` suites verifying fusion, unboxing, COW elision, fast/slow loop versioning, and `<4 x double>` SIMD emission | `rook-fc1` & in-process IR `FileCheck` |
-| **Numerical & Statistical Benchmarks** | [`benches/`](benches) | 7 clean-room R benchmarks (Mandelbrot, N-body, dense matrix ops, Monte Carlo, bootstrap, grouped reductions, S3 dispatch) | Verified via `cargo run -p rook-bench -- run-all` |
+| **Numerical & Statistical Benchmarks** | [`benches/`](benches) & [`BENCHMARKS.md`](BENCHMARKS.md) | 7 clean-room R benchmarks (Mandelbrot, N-body, dense matrix ops, Monte Carlo, bootstrap, grouped reductions, S3 dispatch) | Verified via `cargo run -p rook-bench -- run-all` and compared head-to-head against GNU R `4.x` via `./benches/run_benchmarks.sh` |
 | **Room-1 Spec Cards** | [`specs/`](specs) | Clean-room behavioral specification cards (e.g., [`specs/domain_03/na_real_payload.spec`](specs/domain_03/na_real_payload.spec)) | Validated & compiled via `rook-spec-gen` |
 
 ---
@@ -201,6 +201,7 @@ GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs aut
 |---|---|
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | Deep architectural blueprint, 8 Mermaid diagrams, crate dependency DAG, data structures, 18-tier precedence table, 5-axis lattice, HLRIR/RIR ops & passes, and MLIR/LLVM backend design |
 | [`USAGE.md`](USAGE.md) | Hands-on guide for building, testing, running `rook-quality`, embedding all compiler & tool crates in Rust, writing `.hlrir` / `rook-lit` / `.spec` files, diagnostic codes, and `rook` / `rook-fc1` / `rook-bench` CLIs |
+| [`BENCHMARKS.md`](BENCHMARKS.md) | Reproducible differential benchmarks (`rook -O2/-O3` vs. official GNU R `4.x` `compiler::cmpfile`), root-cause bottleneck analysis, and `P0`–`P4` optimization roadmap |
 | [`third_party/NOTICE`](third_party/NOTICE) | Provenance and MIT license attributions for harvested conformance corpora (`tree-sitter-r`, `posit-dev/air`) |
 | [`LICENSE`](LICENSE) | Full `Apache-2.0 WITH LLVM-exception` license text |
 

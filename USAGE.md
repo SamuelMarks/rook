@@ -735,10 +735,22 @@ pub fn checked_add_offset(lhs: u32, rhs: u32) -> RookResult<u32> {
 | `--emit-rir` | Bufferized and fast/slow loop-versioned low-level `.rir` IR (`rook-rir::print_rir`) |
 | `--emit-mlir` / `--emit-llvm` / `--emit-asm` | Lowered MLIR, LLVM IR, and target assembly (`rook-codegen`) |
 
-### Clean-Room Benchmark Runner (`rook-bench`)
+### Clean-Room & Differential Benchmark Runner (`rook-bench`)
 
 ```sh
+# Offline RSession evaluation + -O0 vs -O3 fusion, compact-range, COW, & SIMD audit:
 cargo run --locked -p rook-bench -- run-all
+
+# Differential compile/run/RSS/size comparison against official GNU R 4.x (`compiler::cmpfile`)
+# via `hyperfine`, surgically updating the live table in `BENCHMARKS.md`:
+./benches/run_benchmarks.sh [--warmup <N>] [--runs <N>] [--filter <substr>]
+
+# Or invoke `rook-bench compare` directly with explicit paths:
+cargo run --release --locked -p rook-bench -- compare \
+  --suite-dir benches \
+  --markdown-out BENCHMARKS.md \
+  --work-dir target/benchmarks-work \
+  --warmup 2 --runs 5
 ```
 
-Executes all 7 `.R` suites in [`benches/`](benches) via `rook-lit` `FileCheck` and verifies `-O0` vs `-O3` elemental kernel fusion, zero-allocation `CompactSeqDesc` ranges, zero-copy single-owner COW updates, and `<4 x double>` SIMD LLVM vectorization.
+`run-all` executes all 7 `.R` suites in [`benches/`](benches) via `rook-lit` `FileCheck` and verifies `-O0` vs `-O3` elemental kernel fusion, zero-allocation `CompactSeqDesc` ranges, zero-copy single-owner COW updates, and `<4 x double>` SIMD LLVM vectorization. `compare` (wrapped by [`benches/run_benchmarks.sh`](benches/run_benchmarks.sh)) verifies byte-exact `stdout` parity across official GNU R `4.x` (`compiler::cmpfile(..., options = list(optimize = 3L))` + `compiler::loadcmp(...)`), `rook build -O2`, and `rook build -O3` before measuring warm compile/run latencies and Peak `RSS` via `hyperfine` into [`BENCHMARKS.md`](BENCHMARKS.md).

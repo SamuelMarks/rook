@@ -33,7 +33,7 @@ pub use lower::lower_sema_module;
 pub use parser::parse_hlrir;
 pub use passes::{
     elide_cow_copies, fold_constants_and_propagate_facts, fuse_elementals,
-    inline_and_elide_promises, optimize_hlrir,
+    inline_and_elide_promises, optimize_hlrir, promote_scalar_loop_accumulators,
 };
 pub use printer::print_hlrir;
 pub use verify::{HlVerifier, verify_hlrir};

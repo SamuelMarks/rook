@@ -9,7 +9,10 @@ use crate::coerce::{
     CoerceRank, rank_of, to_chr_vec, to_cplx_vec, to_dbl_vec, to_int_vec, to_lgl_vec,
     to_list_elems, to_raw_vec,
 };
-use crate::value::{AtomicStorage, LangCall, ListBox, RAttrs, RVal, VecBox, rt_err};
+use crate::value::{
+    AtomicStorage, CompactSeqMode, LangCall, ListBox, RAttrs, RVal, VecBox,
+    materialize_compact_storage, rt_err,
+};
 use rook_core::{RComplex, RDouble, RInteger, RLogical};
 use rook_error::RookResult;
 use std::collections::BTreeSet;
@@ -80,7 +83,7 @@ struct SelectedSlot {
 /// # Errors
 /// Propagates coercion errors.
 fn numeric_subscripts(idx: &RVal, warns: &mut Vec<&'static str>) -> RookResult<Vec<Option<i64>>> {
-    if let RVal::CompactSeq(seq, _) = idx {
+    if let RVal::CompactSeq(seq, ..) = idx {
         if seq.len > rook_rt::CompactSeqDesc::MAX_MATERIALIZE_LEN {
             return Err(rt_err("subscript too long"));
         }
@@ -416,11 +419,9 @@ fn subset_coord_matrix(
     }
     match base {
         RVal::Atomic(vb) => Ok(gather_atomic(&vb.storage, &slots, None)),
-        RVal::CompactSeq(seq, _) => {
-            let ints = seq
-                .materialize_i32()
-                .ok_or_else(|| rt_err("sequence too long"))?;
-            Ok(gather_atomic(&AtomicStorage::Integer(ints), &slots, None))
+        RVal::CompactSeq(seq, mode, _) => {
+            let st = materialize_compact_storage(seq, *mode)?;
+            Ok(gather_atomic(&st, &slots, None))
         }
         RVal::Null
         | RVal::MissingArg
@@ -499,11 +500,9 @@ fn subset_multi_dim(
 
     let mut res = match base {
         RVal::Atomic(vb) => gather_atomic(&vb.storage, &flat_slots, None),
-        RVal::CompactSeq(seq, _) => {
-            let ints = seq
-                .materialize_i32()
-                .ok_or_else(|| rt_err("sequence too long"))?;
-            gather_atomic(&AtomicStorage::Integer(ints), &flat_slots, None)
+        RVal::CompactSeq(seq, mode, _) => {
+            let st = materialize_compact_storage(seq, *mode)?;
+            gather_atomic(&st, &flat_slots, None)
         }
         RVal::Null
         | RVal::MissingArg
@@ -575,6 +574,155 @@ fn subset_multi_dim(
     Ok(res)
 }
 
+/// Fast 1-element scalar read (`x[i]`) when `base` is an attribute-free `Double` or `Integer`
+/// atomic vector and `idx` is a finite positive `1..=len` scalar `Integer`.
+///
+/// # Arguments
+/// * `base` - Indexed container [`RVal`].
+/// * `idx` - Subscript [`RVal`].
+///
+/// # Returns
+/// `Some(RVal)` scalar when eligible and in bounds, else `None`.
+#[must_use]
+#[inline]
+pub fn vec_get_scalar_fast(base: &RVal, idx: &RVal) -> Option<RVal> {
+    let (RVal::Atomic(bvb), RVal::Atomic(ivb)) = (base, idx) else {
+        return None;
+    };
+    if !bvb.attrs.is_completely_empty() {
+        return None;
+    }
+    let AtomicStorage::Integer(iv) = &ivb.storage else {
+        return None;
+    };
+    let [ri] = iv.as_slice() else {
+        return None;
+    };
+    let k = ri.to_finite_i32()?;
+    if k < 1 {
+        return None;
+    }
+    let zb = usize::try_from(k.saturating_sub(1)).unwrap_or(usize::MAX);
+    match &bvb.storage {
+        AtomicStorage::Double(v) => v.get(zb).copied().map(RVal::scalar_dbl),
+        AtomicStorage::Integer(v) => v.get(zb).copied().map(RVal::scalar_int),
+        AtomicStorage::Raw(_)
+        | AtomicStorage::Logical(_)
+        | AtomicStorage::Complex(_)
+        | AtomicStorage::Character(_) => None,
+    }
+}
+
+/// Fast in-place 1-element scalar subassignment (`x[i] <- rhs`) for unattributed numeric vectors.
+///
+/// Applies when `target` and `rhs` have matching `Double`/`Integer` storage and `idx` is `1..=len`.
+///
+/// # Arguments
+/// * `target` - Mutable target container [`RVal`].
+/// * `idx` - Subscript [`RVal`].
+/// * `rhs` - Replacement scalar [`RVal`].
+/// * `cow_copies` - Copy-On-Modify clone counter incremented iff `Rc::strong_count > 1`.
+///
+/// # Returns
+/// `true` when updated via the fast path, `false` when general subassignment is required.
+#[inline]
+pub fn vec_set_scalar_fast(
+    target: &mut RVal,
+    idx: &RVal,
+    rhs: &RVal,
+    cow_copies: &mut u64,
+) -> bool {
+    let (RVal::Atomic(rc), RVal::Atomic(ivb), RVal::Atomic(rvb)) = (target, idx, rhs) else {
+        return false;
+    };
+    if !rc.attrs.is_completely_empty() || rvb.storage.len() != 1 {
+        return false;
+    }
+    let AtomicStorage::Integer(iv) = &ivb.storage else {
+        return false;
+    };
+    let [ri] = iv.as_slice() else {
+        return false;
+    };
+    let Some(k) = ri.to_finite_i32() else {
+        return false;
+    };
+    if k < 1 {
+        return false;
+    }
+    let zb = usize::try_from(k.saturating_sub(1)).unwrap_or(usize::MAX);
+    if zb >= rc.storage.len()
+        || !matches!(
+            (&rc.storage, &rvb.storage),
+            (AtomicStorage::Double(_), AtomicStorage::Double(_))
+                | (AtomicStorage::Integer(_), AtomicStorage::Integer(_))
+        )
+    {
+        return false;
+    }
+    if Rc::strong_count(rc) > 1 {
+        *cow_copies = cow_copies.saturating_add(1);
+    }
+    let vb = Rc::make_mut(rc);
+    set_fast_scalar_slot(&mut vb.storage, zb, &rvb.storage);
+    true
+}
+
+/// Contiguous integer-vector gather fast path (`x[idx]`) for attribute-free `Double` or `Integer`
+/// vectors indexed by a non-empty `AtomicStorage::Integer` slice of in-bounds `1..=len` indices.
+///
+/// # Arguments
+/// * `base` - Source vector [`RVal`].
+/// * `idx` - Integer index vector [`RVal`].
+///
+/// # Returns
+/// `Some(RVal)` gathered in a single tight slice loop, or `None` if `0`, negative, `NA`, or OOB indices appear.
+#[must_use]
+pub fn vec_gather_contiguous_int_fast(base: &RVal, idx: &RVal) -> Option<RVal> {
+    let (RVal::Atomic(bvb), RVal::Atomic(ivb)) = (base, idx) else {
+        return None;
+    };
+    if !bvb.attrs.is_completely_empty() || ivb.attrs.dim.is_some() {
+        return None;
+    }
+    let AtomicStorage::Integer(indices) = &ivb.storage else {
+        return None;
+    };
+    if indices.is_empty() {
+        return None;
+    }
+    match &bvb.storage {
+        AtomicStorage::Double(src) => {
+            let mut out = Vec::with_capacity(indices.len());
+            for &ri in indices {
+                let k = ri.to_finite_i32()?;
+                if k < 1 {
+                    return None;
+                }
+                let zb = usize::try_from(k.saturating_sub(1)).unwrap_or(usize::MAX);
+                out.push(*src.get(zb)?);
+            }
+            Some(RVal::dbl_vec(out))
+        }
+        AtomicStorage::Integer(src) => {
+            let mut out = Vec::with_capacity(indices.len());
+            for &ri in indices {
+                let k = ri.to_finite_i32()?;
+                if k < 1 {
+                    return None;
+                }
+                let zb = usize::try_from(k.saturating_sub(1)).unwrap_or(usize::MAX);
+                out.push(*src.get(zb)?);
+            }
+            Some(RVal::int_vec(out))
+        }
+        AtomicStorage::Raw(_)
+        | AtomicStorage::Logical(_)
+        | AtomicStorage::Complex(_)
+        | AtomicStorage::Character(_) => None,
+    }
+}
+
 /// Evaluates single-bracket `[` extraction (`x[...]`, `m[i, j, drop = ...]`).
 ///
 /// # Arguments
@@ -623,9 +771,15 @@ pub fn eval_subset_single(
         return Err(rt_err("incorrect number of dimensions"));
     }
     let idx = subscripts.first().unwrap_or(&RVal::MissingArg);
+    if let Some(scalar_hit) = vec_get_scalar_fast(base, idx) {
+        return Ok(scalar_hit);
+    }
+    if let Some(gather_hit) = vec_gather_contiguous_int_fast(base, idx) {
+        return Ok(gather_hit);
+    }
 
     // O(1) CompactSeq fast path for billion-element sequences!
-    if let RVal::CompactSeq(seq, attrs) = base
+    if let RVal::CompactSeq(seq, mode, attrs) = base
         && attrs.names.is_none()
         && matches!(rank_of(idx)?, CoerceRank::Integer | CoerceRank::Double)
         && idx.r_len_u64() <= 65_536
@@ -633,24 +787,48 @@ pub fn eval_subset_single(
         let nums = numeric_subscripts(idx, warns).unwrap_or_default();
         let any_neg = nums.iter().any(|x| x.is_some_and(|n| n < 0));
         if !any_neg {
-            let mut out = Vec::with_capacity(nums.len());
-            for item in nums {
-                match item {
-                    Some(0) => {}
-                    None => out.push(RInteger::NA),
-                    Some(k) => {
-                        let zb = u64::try_from(k.saturating_sub(1)).unwrap_or(u64::MAX);
-                        if let Some(val64) = seq.get_zero_based(zb)
-                            && let Ok(v32) = i32::try_from(val64)
-                        {
-                            out.push(RInteger::from_raw_abi(v32));
-                        } else {
-                            out.push(RInteger::NA);
+            match mode {
+                CompactSeqMode::Integer => {
+                    let mut out = Vec::with_capacity(nums.len());
+                    for item in nums {
+                        match item {
+                            Some(0) => {}
+                            None => out.push(RInteger::NA),
+                            Some(k) => {
+                                let zb = u64::try_from(k.saturating_sub(1)).unwrap_or(u64::MAX);
+                                if let Some(val64) = seq.get_zero_based(zb)
+                                    && let Ok(v32) = i32::try_from(val64)
+                                {
+                                    out.push(RInteger::from_raw_abi(v32));
+                                } else {
+                                    out.push(RInteger::NA);
+                                }
+                            }
                         }
                     }
+                    return Ok(RVal::int_vec(out));
+                }
+                CompactSeqMode::Double => {
+                    let mut out = Vec::with_capacity(nums.len());
+                    for item in nums {
+                        match item {
+                            Some(0) => {}
+                            None => out.push(RDouble::NA),
+                            Some(k) => {
+                                let zb = u64::try_from(k.saturating_sub(1)).unwrap_or(u64::MAX);
+                                if let Some(val64) = seq.get_zero_based(zb) {
+                                    out.push(RDouble::from_f64(rook_rt::seq::i64_to_f64_approx(
+                                        val64,
+                                    )));
+                                } else {
+                                    out.push(RDouble::NA);
+                                }
+                            }
+                        }
+                    }
+                    return Ok(RVal::dbl_vec(out));
                 }
             }
-            return Ok(RVal::int_vec(out));
         }
     }
 
@@ -669,15 +847,9 @@ pub fn eval_subset_single(
 
     match base {
         RVal::Atomic(vb) => Ok(gather_atomic(&vb.storage, &slots, out_names)),
-        RVal::CompactSeq(seq, _) => {
-            let ints = seq
-                .materialize_i32()
-                .ok_or_else(|| rt_err("sequence too long"))?;
-            Ok(gather_atomic(
-                &AtomicStorage::Integer(ints),
-                &slots,
-                out_names,
-            ))
+        RVal::CompactSeq(seq, mode, _) => {
+            let st = materialize_compact_storage(seq, *mode)?;
+            Ok(gather_atomic(&st, &slots, out_names))
         }
         RVal::List(lb) => {
             let elems = slots
@@ -769,7 +941,7 @@ fn extract_single_at(base: &RVal, pos: usize) -> RookResult<RVal> {
             }
             AtomicStorage::Character(v) => RVal::scalar_chr(v.get(pos).cloned().flatten()),
         }),
-        RVal::CompactSeq(seq, _) => {
+        RVal::CompactSeq(seq, CompactSeqMode::Integer, _) => {
             let v64 = seq
                 .get_zero_based(u64::try_from(pos).unwrap_or(u64::MAX))
                 .unwrap_or(i64::MIN);
@@ -778,6 +950,14 @@ fn extract_single_at(base: &RVal, pos: usize) -> RookResult<RVal> {
                 .and_then(RInteger::from_finite_i32)
                 .unwrap_or(RInteger::NA);
             Ok(RVal::scalar_int(ri))
+        }
+        RVal::CompactSeq(seq, CompactSeqMode::Double, _) => {
+            let v64 = seq
+                .get_zero_based(u64::try_from(pos).unwrap_or(u64::MAX))
+                .unwrap_or(0);
+            Ok(RVal::scalar_dbl(RDouble::from_f64(
+                rook_rt::seq::i64_to_f64_approx(v64),
+            )))
         }
         RVal::List(lb) => Ok(lb.elems.get(pos).cloned().unwrap_or(RVal::Null)),
         RVal::Call(lc) => {
@@ -975,48 +1155,53 @@ pub fn apply_subassign_single(
     warns: &mut Vec<&'static str>,
 ) -> RookResult<()> {
     // Ultra-fast zero-copy single-owner scalar subassign path (`x[i] <- v`):
-    if let [idx_one] = subscripts
-        && let RVal::Atomic(rc) = target
-        && let RVal::Atomic(rhs_vb) = rhs
-        && rhs_vb.storage.len() == 1
-    {
-        let scalar_idx = if let RVal::Atomic(ivb) = idx_one {
-            match &ivb.storage {
-                AtomicStorage::Integer(v) if v.len() == 1 => {
-                    v.first().and_then(|i| i.to_finite_i32()).map(i64::from)
-                }
-                AtomicStorage::Double(v) if v.len() == 1 => v.first().and_then(|d| {
-                    if d.is_na_or_nan() || d.is_infinite() {
-                        None
-                    } else {
-                        format!("{:.0}", d.to_f64().trunc()).parse::<i64>().ok()
-                    }
-                }),
-                AtomicStorage::Raw(_)
-                | AtomicStorage::Logical(_)
-                | AtomicStorage::Integer(_)
-                | AtomicStorage::Double(_)
-                | AtomicStorage::Complex(_)
-                | AtomicStorage::Character(_) => None,
-            }
-        } else {
-            None
-        };
-        let zb = usize::try_from(scalar_idx.unwrap_or(0).saturating_sub(1)).unwrap_or(usize::MAX);
-        if scalar_idx.is_some_and(|k| k >= 1)
-            && zb < rc.storage.len()
-            && matches!(
-                (&rc.storage, &rhs_vb.storage),
-                (AtomicStorage::Integer(_), AtomicStorage::Integer(_))
-                    | (AtomicStorage::Double(_), AtomicStorage::Double(_))
-            )
-        {
-            if Rc::strong_count(rc) > 1 {
-                *cow_copies = cow_copies.saturating_add(1);
-            }
-            let vb = Rc::make_mut(rc);
-            set_fast_scalar_slot(&mut vb.storage, zb, &rhs_vb.storage);
+    if let [idx_one] = subscripts {
+        if vec_set_scalar_fast(target, idx_one, rhs, cow_copies) {
             return Ok(());
+        }
+        if let RVal::Atomic(rc) = target
+            && let RVal::Atomic(rhs_vb) = rhs
+            && rhs_vb.storage.len() == 1
+        {
+            let scalar_idx = if let RVal::Atomic(ivb) = idx_one {
+                match &ivb.storage {
+                    AtomicStorage::Integer(v) if v.len() == 1 => {
+                        v.first().and_then(|i| i.to_finite_i32()).map(i64::from)
+                    }
+                    AtomicStorage::Double(v) if v.len() == 1 => v.first().and_then(|d| {
+                        if d.is_na_or_nan() || d.is_infinite() {
+                            None
+                        } else {
+                            format!("{:.0}", d.to_f64().trunc()).parse::<i64>().ok()
+                        }
+                    }),
+                    AtomicStorage::Raw(_)
+                    | AtomicStorage::Logical(_)
+                    | AtomicStorage::Integer(_)
+                    | AtomicStorage::Double(_)
+                    | AtomicStorage::Complex(_)
+                    | AtomicStorage::Character(_) => None,
+                }
+            } else {
+                None
+            };
+            let zb =
+                usize::try_from(scalar_idx.unwrap_or(0).saturating_sub(1)).unwrap_or(usize::MAX);
+            if scalar_idx.is_some_and(|k| k >= 1)
+                && zb < rc.storage.len()
+                && matches!(
+                    (&rc.storage, &rhs_vb.storage),
+                    (AtomicStorage::Integer(_), AtomicStorage::Integer(_))
+                        | (AtomicStorage::Double(_), AtomicStorage::Double(_))
+                )
+            {
+                if Rc::strong_count(rc) > 1 {
+                    *cow_copies = cow_copies.saturating_add(1);
+                }
+                let vb = Rc::make_mut(rc);
+                set_fast_scalar_slot(&mut vb.storage, zb, &rhs_vb.storage);
+                return Ok(());
+            }
         }
     }
 
@@ -1309,7 +1494,7 @@ fn write_positions_into_target(
     }
 
     // Materialize or promote atomic target
-    if promoted > t_rank || matches!(target, RVal::CompactSeq(_, _)) {
+    if promoted > t_rank || matches!(target, RVal::CompactSeq(..)) {
         let existing_attrs = target.attrs().cloned().unwrap_or_default();
         let promoted_storage = match promoted {
             CoerceRank::Raw | CoerceRank::Logical => {

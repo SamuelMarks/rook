@@ -5,7 +5,7 @@
 //! character < list < expression`), coercion warning messages, and binary attribute precedence.
 
 use crate::format::{deparse_val, double_to_char_opt, format_complex_slice};
-use crate::value::{AtomicStorage, ListBox, RAttrs, RVal, VecBox, rt_err};
+use crate::value::{AtomicStorage, CompactSeqMode, ListBox, RAttrs, RVal, VecBox, rt_err};
 use rook_core::{RComplex, RDouble, RInteger, RLogical};
 use rook_error::RookResult;
 use std::collections::BTreeMap;
@@ -55,7 +55,8 @@ pub fn rank_of(val: &RVal) -> RookResult<CoerceRank> {
             AtomicStorage::Complex(_) => CoerceRank::Complex,
             AtomicStorage::Character(_) => CoerceRank::Character,
         }),
-        RVal::CompactSeq(_, _) => Ok(CoerceRank::Integer),
+        RVal::CompactSeq(_, CompactSeqMode::Integer, _) => Ok(CoerceRank::Integer),
+        RVal::CompactSeq(_, CompactSeqMode::Double, _) => Ok(CoerceRank::Double),
         RVal::List(lb) => Ok(if lb.is_expr_vec {
             CoerceRank::Expression
         } else {
@@ -140,7 +141,7 @@ pub fn to_raw_vec(val: &RVal, warns: &mut Vec<&'static str>) -> RookResult<Vec<u
                     .collect()
             }
         },
-        RVal::CompactSeq(seq, _) => {
+        RVal::CompactSeq(seq, ..) => {
             let ints = seq
                 .materialize_i32()
                 .ok_or_else(|| rt_err("sequence too long"))?;
@@ -221,7 +222,7 @@ pub fn to_lgl_vec(val: &RVal) -> RookResult<Vec<RLogical>> {
                 })
                 .collect(),
         }),
-        RVal::CompactSeq(seq, _) => {
+        RVal::CompactSeq(seq, ..) => {
             let ints = seq
                 .materialize_i32()
                 .ok_or_else(|| rt_err("sequence too long"))?;
@@ -272,7 +273,7 @@ fn f64_trunc_to_rint(v: f64) -> Option<RInteger> {
 pub fn to_int_vec(val: &RVal, warns: &mut Vec<&'static str>) -> RookResult<Vec<RInteger>> {
     match val {
         RVal::Null => Ok(Vec::new()),
-        RVal::CompactSeq(seq, _) => seq
+        RVal::CompactSeq(seq, ..) => seq
             .materialize_i32()
             .ok_or_else(|| rt_err("sequence too long")),
         RVal::Atomic(vb) => match &vb.storage {
@@ -416,7 +417,7 @@ fn parse_str_to_rdouble(s: &str) -> Option<RDouble> {
 pub fn to_dbl_vec(val: &RVal, warns: &mut Vec<&'static str>) -> RookResult<Vec<RDouble>> {
     match val {
         RVal::Null => Ok(Vec::new()),
-        RVal::CompactSeq(seq, _) => seq.materialize_f64(),
+        RVal::CompactSeq(seq, ..) => seq.materialize_f64(),
         RVal::Atomic(vb) => match &vb.storage {
             AtomicStorage::Raw(v) => {
                 Ok(v.iter().map(|&b| RDouble::from_f64(f64::from(b))).collect())
@@ -528,7 +529,7 @@ pub fn to_chr_vec(val: &RVal) -> RookResult<Vec<Option<String>>> {
     match val {
         RVal::Null => Ok(Vec::new()),
         RVal::Symbol(s) => Ok(vec![Some(s.clone())]),
-        RVal::CompactSeq(seq, _) => {
+        RVal::CompactSeq(seq, ..) => {
             let ints = seq
                 .materialize_i32()
                 .ok_or_else(|| rt_err("sequence too long"))?;
@@ -604,11 +605,15 @@ pub fn to_list_elems(val: &RVal) -> RookResult<Vec<RVal>> {
     match val {
         RVal::Null => Ok(Vec::new()),
         RVal::List(lb) => Ok(lb.elems.clone()),
-        RVal::CompactSeq(seq, _) => {
+        RVal::CompactSeq(seq, CompactSeqMode::Integer, _) => {
             let ints = seq
                 .materialize_i32()
                 .ok_or_else(|| rt_err("sequence too long"))?;
             Ok(ints.into_iter().map(RVal::scalar_int).collect())
+        }
+        RVal::CompactSeq(seq, CompactSeqMode::Double, _) => {
+            let dbls = seq.materialize_f64()?;
+            Ok(dbls.into_iter().map(RVal::scalar_dbl).collect())
         }
         RVal::Atomic(vb) => Ok(match &vb.storage {
             AtomicStorage::Raw(v) => v.iter().map(|&b| RVal::raw_vec(vec![b])).collect(),

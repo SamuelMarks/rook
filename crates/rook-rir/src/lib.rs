@@ -31,7 +31,7 @@ pub mod printer;
 pub mod verify;
 
 pub use bufferize::bufferize_hlrir;
-pub use cow_opt::{elide_redundant_rc, optimize_rir};
+pub use cow_opt::{elide_redundant_rc, hoist_invariant_vec_len_and_bounds, optimize_rir};
 pub use ir::{
     RIR_STAGE, RirBlock, RirBlockParam, RirBoxMeta, RirElemTy, RirFunc, RirInst, RirModule, RirOp,
     RirRank, RirRegion, RirType, ValId, rir_err,

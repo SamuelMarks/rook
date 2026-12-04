@@ -5,7 +5,10 @@
 //! `numeric(0)` empty vector naming, character left-padding without trailing spaces, and
 //! minimal-parenthesis `deparse()` formatting.
 
-use crate::value::{AtomicStorage, ClosureVal, LangCall, ListBox, RAttrs, RVal, S4Box};
+use crate::value::{
+    AtomicStorage, ClosureVal, CompactSeqMode, LangCall, ListBox, RAttrs, RVal, S4Box,
+    materialize_compact_storage,
+};
 use core::fmt::Write as _;
 use rook_core::{RComplex, RDouble, RInteger, RLogical};
 use rook_rt::CompactSeqDesc;
@@ -736,14 +739,15 @@ pub fn format_atomic_with_attrs(storage: &AtomicStorage, attrs: &RAttrs) -> Stri
 /// Formats a [`CompactSeqDesc`] for `print()` (materializing display items when small).
 ///
 /// # Arguments
-/// * `seq` - Compact integer sequence descriptor.
+/// * `seq` - Compact arithmetic sequence descriptor.
+/// * `mode` - Logical storage mode (`Integer` vs `Double`).
 /// * `attrs` - Optional attributes.
 ///
 /// # Returns
 /// Formatted sequence display string.
-fn format_compact_seq(seq: &CompactSeqDesc, attrs: &RAttrs) -> String {
-    if let Some(ints) = seq.materialize_i32() {
-        return format_atomic_with_attrs(&AtomicStorage::Integer(ints), attrs);
+fn format_compact_seq(seq: &CompactSeqDesc, mode: CompactSeqMode, attrs: &RAttrs) -> String {
+    if let Ok(st) = materialize_compact_storage(seq, mode) {
+        return format_atomic_with_attrs(&st, attrs);
     }
     format!("[1] {} .. ({} elements)", seq.start, seq.len)
 }
@@ -849,7 +853,7 @@ pub fn format_rval_for_print(val: &RVal) -> String {
         RVal::MissingArg => String::new(),
         RVal::Symbol(s) => format_symbol_ident(s),
         RVal::Atomic(vb) => format_atomic_with_attrs(&vb.storage, &vb.attrs),
-        RVal::CompactSeq(seq, attrs) => format_compact_seq(seq, attrs),
+        RVal::CompactSeq(seq, mode, attrs) => format_compact_seq(seq, *mode, attrs),
         RVal::List(lb) => format_list_box(lb, ""),
         RVal::Call(_) => deparse_val(val),
         RVal::Closure(cl) => format_closure(cl),
@@ -1075,14 +1079,18 @@ fn deparse_inner(val: &RVal, parent_prec: u8) -> String {
         RVal::MissingArg => String::new(),
         RVal::Symbol(s) => format_symbol_ident(s),
         RVal::Call(lc) => deparse_call(lc, parent_prec),
-        RVal::CompactSeq(seq, _) => {
+        RVal::CompactSeq(seq, mode, _) => {
             let end = i128::from(seq.start).saturating_add(
                 i128::from(seq.step).saturating_mul(i128::from(seq.len.saturating_sub(1))),
             );
-            if seq.step == 1 || seq.step == -1 {
+            let base_s = if seq.step == 1 || seq.step == -1 {
                 format!("{}L:{end}L", seq.start)
             } else {
                 format!("seq.int({}L, {end}L, {}L)", seq.start, seq.step)
+            };
+            match mode {
+                CompactSeqMode::Integer => base_s,
+                CompactSeqMode::Double => format!("as.numeric({base_s})"),
             }
         }
         RVal::Atomic(vb) => deparse_atomic(&vb.storage),

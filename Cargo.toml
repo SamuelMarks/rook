@@ -97,3 +97,6 @@ cast_sign_loss = "deny"
 cast_precision_loss = "deny"
 arithmetic_side_effects = "deny"
 wildcard_enum_match_arm = "deny"
+
+[profile.release]
+strip = "symbols"

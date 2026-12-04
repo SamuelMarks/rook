@@ -49,6 +49,8 @@ pub enum DiagnosticCode {
     IrVerificationFailed,
     /// `E0500`: MLIR or LLVM lowering / JIT compilation failed.
     CodegenError,
+    /// `E0501`: Embedded pre-lowered AOT program bundle failed magic, tag, or checksum validation.
+    AotBundleCorrupt,
     /// `E0600`: Runtime evaluation raised an R error condition.
     RuntimeError,
     /// `E0700`: Quality gate (`rook-doc-check` / `rook-cov-check` / `rook-quality`) failed.
@@ -57,6 +59,14 @@ pub enum DiagnosticCode {
     LitDirectiveError,
     /// `E0702`: `rook-lit` command execution or `FileCheck` pattern verification failed.
     LitCheckFailed,
+    /// `E0703`: Invalid CLI arguments or missing table markers in `rook-bench`.
+    BenchmarkCliUsage,
+    /// `E0704`: Malformed or negative numeric field in `hyperfine` JSON export.
+    BenchmarkJsonParse,
+    /// `E0705`: External benchmark subprocess (`Rscript`, `rook`, or `hyperfine`) failed.
+    BenchmarkProcessFailed,
+    /// `E0706`: Output mismatch or version check failure against official GNU R.
+    BenchmarkParityMismatch,
 }
 
 impl DiagnosticCode {
@@ -87,10 +97,15 @@ impl DiagnosticCode {
             Self::SemaResolutionError => "E0300",
             Self::IrVerificationFailed => "E0400",
             Self::CodegenError => "E0500",
+            Self::AotBundleCorrupt => "E0501",
             Self::RuntimeError => "E0600",
             Self::ToolQualityGateFailed => "E0700",
             Self::LitDirectiveError => "E0701",
             Self::LitCheckFailed => "E0702",
+            Self::BenchmarkCliUsage => "E0703",
+            Self::BenchmarkJsonParse => "E0704",
+            Self::BenchmarkProcessFailed => "E0705",
+            Self::BenchmarkParityMismatch => "E0706",
         }
     }
 }

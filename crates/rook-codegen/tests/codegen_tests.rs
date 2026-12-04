@@ -4,10 +4,11 @@
 
 use rook_codegen::{
     AotCompiler, ClangToolDriver, CodegenContext, ElementalKernelOp, JitEngine, JitExecOutcome,
-    LlvmToolDriver, MlirBlock, MlirDialect, MlirElemTy, MlirFunc, MlirInst, MlirModule, MlirOp,
-    MlirType, MlirVal, OptLevel, RuntimeSymbol, TargetConfig, codegen_err, lower_rir_to_mlir,
-    print_mlir, run_mlir_passes, sanitize_ident, translate_mlir_to_llvm_ir,
-    verify_balanced_refcounts,
+    LinkerStripPolicy, LlvmToolDriver, MlirBlock, MlirDialect, MlirElemTy, MlirFunc, MlirInst,
+    MlirModule, MlirOp, MlirType, MlirVal, OptLevel, RuntimeSymbol, TargetConfig,
+    build_self_contained_driver_ll, codegen_err, extract_link_dir_from_ir, extract_triple_from_ir,
+    locate_driver_shared_lib_dir, lower_rir_to_mlir, print_mlir, resolve_clang_toolchain,
+    run_mlir_passes, sanitize_ident, translate_mlir_to_llvm_ir, verify_balanced_refcounts,
 };
 use rook_core::{
     BlockId, FileId, FuncId, InstId, RComplex, RDouble, RInteger, RLogical, RRaw, RegionId,
@@ -703,9 +704,10 @@ fn verify_synthetic_rir_all_ops() -> RookResult<()> {
         },
     )?);
 
-    // Non-elemental ScfFor (contains an internal constant for LICM + retain/release!) and ScfWhile
+    // Non-elemental ScfFor (contains 2 iter_args, internal constant for LICM + retain/release!) and ScfWhile
     let for_iv = m.fresh_val();
     let for_acc = m.fresh_val();
+    let for_acc2 = m.fresh_val();
     let for_c = m.fresh_val();
     let fc_i = push_inst(&mut m, Some((for_c, RirType::Index)), RirOp::ConstIndex(2))?;
     let fr_ret = push_inst(&mut m, None, RirOp::Retain { value: v_sexp0 })?;
@@ -714,7 +716,7 @@ fn verify_synthetic_rir_all_ops() -> RookResult<()> {
         &mut m,
         None,
         RirOp::Yield {
-            values: vec![for_acc],
+            values: vec![for_acc, for_acc2],
         },
     )?;
     let for_bb = BlockId::from_zero_index(m.blocks.len()).ok_or_else(|| codegen_err("for bb"))?;
@@ -729,6 +731,10 @@ fn verify_synthetic_rir_all_ops() -> RookResult<()> {
                 val: for_acc,
                 ty: RirType::Sexp,
             },
+            RirBlockParam {
+                val: for_acc2,
+                ty: RirType::Sexp,
+            },
         ],
         insts: vec![fc_i, fr_ret, fr_rel, fy_i],
     });
@@ -739,16 +745,20 @@ fn verify_synthetic_rir_all_ops() -> RookResult<()> {
         blocks: vec![for_bb],
     });
     let for_out = m.fresh_val();
-    entry_insts.push(push_inst(
-        &mut m,
-        Some((for_out, RirType::Sexp)),
-        RirOp::ScfFor {
+    let for_out2 = m.fresh_val();
+    let for_iid = InstId::from_zero_index(m.insts.len()).ok_or_else(|| codegen_err("for iid"))?;
+    m.insts.push(RirInst {
+        id: for_iid,
+        results: vec![(for_out, RirType::Sexp), (for_out2, RirType::Sexp)],
+        op: RirOp::ScfFor {
             lower: v_idx1,
             upper: v_idx1_dup,
-            iter_args: vec![v_sexp0],
+            iter_args: vec![v_sexp0, v_sexp0],
             body: for_reg,
         },
-    )?);
+        span: None,
+    });
+    entry_insts.push(for_iid);
 
     // ScfWhile with iter_args
     let w_p = m.fresh_val();
@@ -1340,7 +1350,7 @@ fn verify_mlir_passes_and_error_contracts() -> RookResult<()> {
                 result: None,
                 op: MlirOp::ScfFor {
                     iv: MlirVal(72),
-                    lower: MlirVal(2),
+                    lower: MlirVal(1),
                     upper: MlirVal(2),
                     iter_args: vec![],
                     body: MlirBlock::default(),
@@ -1471,9 +1481,161 @@ fn aot_object_and_standalone_executable_compile_and_run() -> RookResult<()> {
     aot.emit_object_file(&mlir_ext, &obj_path)?;
     ensure(obj_path.exists(), ".o object file created")?;
 
-    // Standalone binary without runtime_driver_bin (both empty and non-empty r_source)
+    // Exercise LinkerStripPolicy & extract_triple_from_ir across Mach-O, ELF, and PE/Windows triples
+    for (triple, expected_pol, strip_o3, libm) in [
+        (
+            "arm64-apple-macosx14.0.0",
+            LinkerStripPolicy::MachODeadStrip,
+            &["-Wl,-dead_strip"][..],
+            &["-lm"][..],
+        ),
+        (
+            "x86_64-pc-darwin23.0.0",
+            LinkerStripPolicy::MachODeadStrip,
+            &["-Wl,-dead_strip"][..],
+            &["-lm"][..],
+        ),
+        (
+            "x86_64-unknown-linux-gnu",
+            LinkerStripPolicy::ElfGcSections,
+            &["-Wl,--gc-sections"][..],
+            &["-lm"][..],
+        ),
+        (
+            "x86_64-unknown-freebsd14",
+            LinkerStripPolicy::ElfGcSections,
+            &["-Wl,--gc-sections"][..],
+            &["-lm"][..],
+        ),
+        (
+            "x86_64-pc-windows-msvc",
+            LinkerStripPolicy::PeOrDefault,
+            &[][..],
+            &[][..],
+        ),
+    ] {
+        let pol = LinkerStripPolicy::for_target_triple(triple);
+        ensure(pol == expected_pol, triple)?;
+        ensure(pol.dead_strip_flags(OptLevel::O0).is_empty(), "O0 no strip")?;
+        ensure(pol.dead_strip_flags(OptLevel::O1).is_empty(), "O1 no strip")?;
+        ensure(pol.dead_strip_flags(OptLevel::O2) == strip_o3, "O2 strip")?;
+        ensure(pol.dead_strip_flags(OptLevel::O3) == strip_o3, "O3 strip")?;
+        ensure(pol.libm_flags() == libm, "libm flags")?;
+    }
+    ensure(
+        extract_triple_from_ir("; hdr\ntarget triple = \"x86_64-unknown-linux-gnu\"\n")
+            == Some("x86_64-unknown-linux-gnu")
+            && extract_triple_from_ir("; no triple\ntarget triple = \"unclosed\n").is_none()
+            && extract_link_dir_from_ir("; rook-link-dir: /tmp/lib\n") == Some("/tmp/lib")
+            && extract_link_dir_from_ir("; plain\n").is_none(),
+        "extract_triple_from_ir & extract_link_dir_from_ir branches",
+    )?;
+
+    // Exercise resolve_clang_toolchain, locate_driver_shared_lib_dir, and build_self_contained_driver_ll
+    let fake_clang_file = tmp_dir.join("fake_clang_bin");
+    fs::write(&fake_clang_file, b"stub")?;
+    let missing_p = tmp_dir.join("missing_entry");
+    let (res_fb, args_fb) = resolve_clang_toolchain(
+        Path::new("clang"),
+        &[(&missing_p, &tmp_dir), (&fake_clang_file, &missing_p)],
+    );
+    ensure(
+        res_fb == Path::new("clang") && args_fb.is_empty(),
+        "fallback",
+    )?;
+    let (res_ok, args_ok) =
+        resolve_clang_toolchain(Path::new("clang"), &[(&fake_clang_file, &tmp_dir)]);
+    ensure(
+        res_ok == fake_clang_file && args_ok.len() == 2,
+        "resolved direct clang + -isysroot",
+    )?;
+
+    ensure(
+        locate_driver_shared_lib_dir(None, LinkerStripPolicy::MachODeadStrip).is_none()
+            && locate_driver_shared_lib_dir(Some(Path::new("")), LinkerStripPolicy::MachODeadStrip)
+                .is_none()
+            && locate_driver_shared_lib_dir(
+                Some(Path::new("rel_rook")),
+                LinkerStripPolicy::MachODeadStrip,
+            )
+            .is_none()
+            && locate_driver_shared_lib_dir(Some(&fake_clang_file), LinkerStripPolicy::PeOrDefault)
+                .is_none()
+            && locate_driver_shared_lib_dir(
+                Some(&fake_clang_file),
+                LinkerStripPolicy::MachODeadStrip,
+            )
+            .is_none(),
+        "locate_driver_shared_lib_dir negative cases",
+    )?;
+    fs::write(tmp_dir.join("librook_driver.dylib"), b"macho")?;
+    fs::write(tmp_dir.join("librook_driver.so"), b"elf")?;
+    ensure(
+        locate_driver_shared_lib_dir(Some(&fake_clang_file), LinkerStripPolicy::MachODeadStrip)
+            == Some(tmp_dir.clone())
+            && locate_driver_shared_lib_dir(
+                Some(&fake_clang_file),
+                LinkerStripPolicy::ElfGcSections,
+            ) == Some(tmp_dir.clone()),
+        "locate_driver_shared_lib_dir Mach-O & ELF hits",
+    )?;
+    ensure(
+        AotCompiler::new(
+            &ctx,
+            &ClangToolDriver::with_binary_and_temp(
+                PathBuf::from("/nonexistent/rook_clang_fused"),
+                std::env::temp_dir(),
+            ),
+        )
+        .emit_standalone_executable(
+            &mlir_ext,
+            &tmp_dir.join("fused_probe_bin"),
+            b"bundle",
+            Some(&fake_clang_file),
+        )
+        .is_err(),
+        "emit_standalone_executable exercises fused shared-lib IR branch",
+    )?;
+    let _ = fs::remove_file(tmp_dir.join("librook_driver.dylib"));
+    let _ = fs::remove_file(tmp_dir.join("librook_driver.so"));
+
+    let all_decl_ir = concat!(
+        "; sample\n",
+        "declare void @rt_v(ptr)\n",
+        "declare i1 @rt_b(ptr)\n",
+        "declare i32 @rt_i32(ptr)\n",
+        "declare i64 @rt_i64(ptr)\n",
+        "declare double @rt_f64(ptr)\n",
+        "declare ptr @rt_ptr(ptr)\n",
+        "declare double @llvm.sqrt.f64(double)\n",
+        "define ptr @rook_fn_main() {\nentry:\n  ret ptr null\n}\n",
+    );
+    let fused_text = build_self_contained_driver_ll(all_decl_ir, b"AB", &tmp_dir);
+    ensure(
+        fused_text.contains("@rook_driver_exec_bundle_c")
+            && fused_text.contains("declare double @llvm.sqrt.f64(double)")
+            && fused_text.contains("define internal ptr @rook_fn_main()"),
+        "build_self_contained_driver_ll rewrites all return types",
+    )?;
+
+    // Also exercise explicit `.o` + C-stub `link_executable` AND triple-less `compile_ir_and_link_executable`
+    let min_ir = "define internal void @rook_min_probe() {\n  ret void\n}\n";
+    let min_c = "int main(void) { return 0; }\n";
+    let min_obj = tmp_dir.join("min_probe.o");
+    clang.ir_to_object(min_ir, OptLevel::O2, &min_obj)?;
+    let bin_linked_obj = tmp_dir.join(format!("probe_obj_lnk{}", std::env::consts::EXE_SUFFIX));
+    clang.link_executable(&min_obj, min_c, OptLevel::O2, &bin_linked_obj)?;
+    ensure(bin_linked_obj.exists(), "link_executable created binary")?;
+    let bin_notriple = tmp_dir.join(format!("probe_notriple{}", std::env::consts::EXE_SUFFIX));
+    clang.compile_ir_and_link_executable(min_ir, min_c, OptLevel::O0, &bin_notriple)?;
+    ensure(
+        bin_notriple.exists(),
+        "compile_ir_and_link_executable without target triple succeeded",
+    )?;
+
+    // Standalone binary without runtime_driver_bin (both empty and non-empty bundle_bytes)
     let bin_plain = tmp_dir.join(format!("probe_plain{}", std::env::consts::EXE_SUFFIX));
-    aot.emit_standalone_executable(&mlir_ext, &bin_plain, "1 + 1\n", None)?;
+    aot.emit_standalone_executable(&mlir_ext, &bin_plain, b"1 + 1\n", None)?;
     let st_plain = Command::new(&bin_plain)
         .status()
         .map_err(|e| rook_error::RookError::io_with_path(&bin_plain, e))?;
@@ -1481,7 +1643,7 @@ fn aot_object_and_standalone_executable_compile_and_run() -> RookResult<()> {
 
     // Standalone binary WITH runtime_driver_bin (`bin_plain` exits 0 across Unix and Windows!)
     let bin_drv = tmp_dir.join(format!("probe_drv{}", std::env::consts::EXE_SUFFIX));
-    aot.emit_standalone_executable(&mlir_ext, &bin_drv, "", Some(&bin_plain))?;
+    aot.emit_standalone_executable(&mlir_ext, &bin_drv, b"", Some(&bin_plain))?;
     let st_drv = Command::new(&bin_drv)
         .arg("--sample-arg")
         .status()
@@ -1525,6 +1687,28 @@ fn aot_object_and_standalone_executable_compile_and_run() -> RookResult<()> {
         "missing clang link",
     )?;
     ensure(
+        missing_clang
+            .compile_ir_and_link_executable(
+                "target triple = \"x86_64-pc-windows-msvc\"\n",
+                min_c,
+                OptLevel::O2,
+                &bin_plain,
+            )
+            .is_err(),
+        "missing clang single-step compile+link",
+    )?;
+    ensure(
+        missing_clang
+            .compile_ir_and_link_executable(
+                "; rook-link-dir: /tmp\ntarget triple = \"x86_64-pc-windows-msvc\"\n",
+                "",
+                OptLevel::O2,
+                &bin_plain,
+            )
+            .is_err(),
+        "missing clang single-unit IR compile+link with link-dir",
+    )?;
+    ensure(
         clang
             .ir_to_assembly("not valid llvm ir {{{", OptLevel::O0)
             .is_err(),
@@ -1533,7 +1717,7 @@ fn aot_object_and_standalone_executable_compile_and_run() -> RookResult<()> {
     let aot_bad = AotCompiler::new(&ctx, &missing_clang);
     ensure(
         aot_bad
-            .emit_standalone_executable(&mlir_ext, &bin_plain, "", None)
+            .emit_standalone_executable(&mlir_ext, &bin_plain, b"", None)
             .is_err(),
         "aot obj err",
     )?;
@@ -1547,7 +1731,7 @@ fn aot_object_and_standalone_executable_compile_and_run() -> RookResult<()> {
         "empty obj err",
     )?;
     ensure(
-        aot.emit_standalone_executable(&empty_m, &bin_plain, "", None)
+        aot.emit_standalone_executable(&empty_m, &bin_plain, b"", None)
             .is_err(),
         "empty bin err",
     )?;

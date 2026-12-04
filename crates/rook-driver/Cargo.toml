@@ -14,6 +14,11 @@ categories.workspace = true
 [lints]
 workspace = true
 
+[lib]
+name = "rook_driver"
+path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]
+
 [[bin]]
 name = "rook"
 path = "src/bin/rook.rs"

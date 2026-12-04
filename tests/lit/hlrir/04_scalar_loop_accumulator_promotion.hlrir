@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+# RUN: %rook_fc1 --opt-hlrir %s | FileCheck %s
+#
+# Domain 12.4: Verifies `promote_scalar_loop_accumulators` refines loop-carried scalar `Double`
+# `hlrir.scf.for` `iter_args` and propagates `no_na` across `hlrir.arith` (`add`, `sub`, `mul`).
+
+# CHECK-LABEL: hlrir.func #fn1 "scalar_accum_loop"
+# CHECK: %v5 : !hlrir.tensor<double, scalar, no_na, unclassed, borrowed> = hlrir.scf.for %v2 to %v3 iter_args(%v1) {
+# CHECK: ^bb2(%v6 : !hlrir.index, %v7 : !hlrir.tensor<double, scalar, no_na, unclassed, unique>):
+# CHECK: %v8 : !hlrir.tensor<double, scalar, no_na, unclassed, borrowed> = hlrir.arith mul %v7, %v4
+# CHECK: %v9 : !hlrir.tensor<double, scalar, no_na, unclassed, borrowed> = hlrir.arith add %v8, %v2
+# CHECK: hlrir.yield (%v9)
+# CHECK: hlrir.return %v5
+
+hlrir.module {
+  hlrir.func #fn1 "scalar_accum_loop" -> !hlrir.tensor<double, scalar, may_na, unclassed, shared> purity=closed_well_behaved {
+  ^bb1():
+    %v1 : !hlrir.tensor<double, scalar, no_na, unclassed, unique> = hlrir.const_scalar double bits(0x3ff0000000000000)
+    %v2 : !hlrir.tensor<int, scalar, no_na, unclassed, unique> = hlrir.const_scalar int 1L
+    %v3 : !hlrir.tensor<int, scalar, no_na, unclassed, unique> = hlrir.const_scalar int 8L
+    %v4 : !hlrir.tensor<double, scalar, no_na, unclassed, unique> = hlrir.const_scalar double bits(0x4000000000000000)
+    %v5 : !hlrir.tensor<double, scalar, may_na, unclassed, shared> = hlrir.scf.for %v2 to %v3 iter_args(%v1) {
+    ^bb2(%v6 : !hlrir.index, %v7 : !hlrir.tensor<double, scalar, may_na, unclassed, shared>):
+      %v8 : !hlrir.tensor<double, scalar, may_na, unclassed, unique> = hlrir.arith mul %v7, %v4
+      %v9 : !hlrir.tensor<double, scalar, may_na, unclassed, unique> = hlrir.arith add %v8, %v2
+      hlrir.yield (%v9)
+    }
+    hlrir.return %v5
+  }
+}

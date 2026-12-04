@@ -9,6 +9,7 @@
 use crate::context::{CodegenContext, OptLevel, codegen_err};
 use crate::mlir::{
     ElementalKernelOp, MlirBlock, MlirElemTy, MlirFunc, MlirModule, MlirOp, MlirType, MlirVal,
+    sanitize_ident,
 };
 use core::fmt::Write as _;
 use rook_error::RookResult;
@@ -180,6 +181,28 @@ impl LlvmFuncEmitter<'_> {
     fn store_opt(&mut self, res_info: Option<(MlirVal, LlvmTy)>, reg: &str) {
         if let Some((rv, rty)) = res_info {
             self.store_val(rv, rty, reg);
+        }
+    }
+
+    /// Coerces a loop bound register `reg` of type `ty` into an `i64` SSA register.
+    ///
+    /// # Arguments
+    /// * `reg` - Loaded SSA register name.
+    /// * `ty` - Source [`LlvmTy`] (`I64` for unboxed indices or `Ptr` for boxed `Sexp` bounds).
+    ///
+    /// # Returns
+    /// `i64`-typed SSA register name.
+    fn as_i64_reg(&mut self, reg: String, ty: LlvmTy) -> String {
+        if ty == LlvmTy::I64 {
+            reg
+        } else {
+            let conv = self.fresh_reg();
+            let _ = writeln!(
+                self.out,
+                "  {conv} = ptrtoint {} {reg} to i64",
+                ty.as_llvm_str()
+            );
+            conv
         }
     }
 
@@ -608,10 +631,15 @@ impl LlvmFuncEmitter<'_> {
             call_args.push(format!("{ts} {ar}"));
             sig_tys.push(ts);
         }
-        let sym = format!("{callee}_a{}", args.len());
         let args_joined = call_args.join(", ");
+        let arg_sig = sanitize_ident(&sig_tys.join("_"));
         if let Some((rv, rty)) = res_info {
             let rts = rty.as_llvm_str();
+            let sym = format!(
+                "{callee}_a{}_{}_{arg_sig}",
+                args.len(),
+                sanitize_ident(&rts)
+            );
             self.ext_decls
                 .entry(sym.clone())
                 .or_insert_with(|| (rts.clone(), sig_tys));
@@ -619,6 +647,7 @@ impl LlvmFuncEmitter<'_> {
             let _ = writeln!(self.out, "  {reg} = call {rts} @{sym}({args_joined})");
             self.store_val(rv, rty, &reg);
         } else {
+            let sym = format!("{callee}_a{}_void_{arg_sig}", args.len());
             self.ext_decls
                 .entry(sym.clone())
                 .or_insert_with(|| ("void".to_owned(), sig_tys));
@@ -691,8 +720,9 @@ impl LlvmFuncEmitter<'_> {
         fn_ret_ty: LlvmTy,
         res_info: Option<(MlirVal, LlvmTy)>,
     ) {
-        let (lb_r, _) = self.load_val(lower);
-        self.store_val(iv, LlvmTy::I64, &lb_r);
+        let (lb_r, lb_ty) = self.load_val(lower);
+        let lb_i64 = self.as_i64_reg(lb_r, lb_ty);
+        self.store_val(iv, LlvmTy::I64, &lb_i64);
         let mut iter_slots = Vec::with_capacity(iter_args.len());
         for &(pv, init_v, mty) in iter_args {
             let lty = LlvmTy::from_mlir(mty);
@@ -704,9 +734,10 @@ impl LlvmFuncEmitter<'_> {
         let _ = writeln!(self.out, "  br label %for_hdr_{lid}");
         let _ = writeln!(self.out, "for_hdr_{lid}:");
         let (cur_iv, _) = self.load_val(iv);
-        let (ub_r, _) = self.load_val(upper);
+        let (ub_r, ub_ty) = self.load_val(upper);
+        let ub_i64 = self.as_i64_reg(ub_r, ub_ty);
         let cmp_r = self.fresh_reg();
-        let _ = writeln!(self.out, "  {cmp_r} = icmp sle i64 {cur_iv}, {ub_r}");
+        let _ = writeln!(self.out, "  {cmp_r} = icmp sle i64 {cur_iv}, {ub_i64}");
         let _ = writeln!(
             self.out,
             "  br i1 {cmp_r}, label %for_body_{lid}, label %for_exit_{lid}"

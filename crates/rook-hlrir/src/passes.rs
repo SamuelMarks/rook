@@ -11,6 +11,8 @@
 //! 4. [`fold_constants_and_propagate_facts`]: Scalar constant folding (preserving `NA_real_`
 //!    payload `1954` and checked `NA_integer_` overflow), constant `scf.if` folding, shape
 //!    inference (`compact_seq`, `transpose`, `matmul`), and `GuaranteedNoNa` propagation.
+//! 5. [`promote_scalar_loop_accumulators`]: Unboxed scalar (`f64`/`i32`) `hlrir.scf.for`
+//!    loop-accumulator promotion and `GuaranteedNoNa` propagation across scalar `Add`/`Sub`/`Mul`.
 
 use crate::ir::{
     HlArithOp, HlCallee, HlInst, HlMathOp, HlModule, HlOp, HlScalar, HlType, HlUnaryOp, ValId,
@@ -21,10 +23,10 @@ use rook_core::{
     Unverified, Verified,
 };
 use rook_error::RookResult;
-use rook_sema::{CowState, NaState, ObjectState, ShapeDims, ShapeState};
+use rook_sema::{CowState, NaState, ObjectState, RDataType, ShapeDims, ShapeState};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Runs the standard `HLRIR` high-level optimization pipeline (`fold` -> `promises` -> `fusion` -> `fold` -> `cow`).
+/// Runs the standard `HLRIR` high-level optimization pipeline (`fold` -> `promises` -> `fusion` -> `fold` -> `scalar_accum` -> `cow`).
 ///
 /// # Arguments
 /// * `verified` - Input [`Verified<HlModule>`].
@@ -40,6 +42,7 @@ pub fn optimize_hlrir(verified: Verified<HlModule>) -> RookResult<Verified<HlMod
     inline_promises_in_module(&mut module);
     fuse_elementals_in_module(&mut module);
     fold_in_module(&mut module);
+    promote_scalar_accumulators_in_module(&mut module);
     elide_cow_in_module(&mut module);
     verify_hlrir(Unverified::new(module))
 }
@@ -1462,6 +1465,8 @@ fn refine_inst_types_and_children(
                 });
             });
         }
+    } else if let HlOp::Arith { op: aop, lhs, rhs } = inst.op {
+        refine_scalar_arith_no_na(inst, aop, lhs, rhs, consts, types);
     } else if let HlOp::MatMul { lhs, rhs } = inst.op {
         refine_matmul_shape_and_na(inst, lhs, rhs, types);
     } else if let HlOp::Elemental {
@@ -1471,6 +1476,249 @@ fn refine_inst_types_and_children(
         let in_copy = inputs.clone();
         refine_elemental_shape_and_na(module, inst, &in_copy, body, types);
     }
+}
+
+/// Checks whether `val` is a finite scalar constant or an unclassed `GuaranteedNoNa` `Double` scalar.
+///
+/// # Arguments
+/// * `val` - Operand [`ValId`].
+/// * `consts` - Known scalar constants.
+/// * `types` - Known SSA types.
+///
+/// # Returns
+/// `Some(RDataType)` (`Double` or `Int`) when `val` cannot introduce `NA` or `NaN` in `Double` `+`/`-`/`*`.
+fn finite_or_no_na_double_scalar_dt(
+    val: ValId,
+    consts: &BTreeMap<ValId, HlScalar>,
+    types: &BTreeMap<ValId, HlType>,
+) -> Option<RDataType> {
+    if let Some(&sc) = consts.get(&val) {
+        return match sc {
+            HlScalar::Double(d) if !d.is_na_or_nan() && !d.is_infinite() => Some(RDataType::Double),
+            HlScalar::Int(i) if !i.is_na() => Some(RDataType::Int),
+            HlScalar::Null
+            | HlScalar::Logical(_)
+            | HlScalar::Int(_)
+            | HlScalar::Double(_)
+            | HlScalar::Complex(_)
+            | HlScalar::Str(_)
+            | HlScalar::Raw(_) => None,
+        };
+    }
+    let lat = types.get(&val).and_then(HlType::as_tensor)?;
+    (lat.data_type == RDataType::Double
+        && matches!(lat.shape, ShapeState::Scalar)
+        && lat.object == ObjectState::GuaranteedUnclassed
+        && lat.na == NaState::GuaranteedNoNa)
+        .then_some(RDataType::Double)
+}
+
+/// Propagates `ShapeState::Scalar`, `ObjectState::GuaranteedUnclassed`, and `NaState::GuaranteedNoNa`
+/// across `HlOp::Arith` (`Add`, `Sub`, `Mul`) on finite constants or `GuaranteedNoNa` `Double` scalars.
+///
+/// # Arguments
+/// * `inst` - Mutable `Arith` [`HlInst`].
+/// * `aop` - Arithmetic opcode.
+/// * `lhs` - Left operand [`ValId`].
+/// * `rhs` - Right operand [`ValId`].
+/// * `consts` - Known scalar constants.
+/// * `types` - Known SSA types.
+fn refine_scalar_arith_no_na(
+    inst: &mut HlInst,
+    aop: HlArithOp,
+    lhs: ValId,
+    rhs: ValId,
+    consts: &BTreeMap<ValId, HlScalar>,
+    types: &BTreeMap<ValId, HlType>,
+) {
+    if !matches!(aop, HlArithOp::Add | HlArithOp::Sub | HlArithOp::Mul) {
+        return;
+    }
+    let (Some(ldt), Some(rdt)) = (
+        finite_or_no_na_double_scalar_dt(lhs, consts, types),
+        finite_or_no_na_double_scalar_dt(rhs, consts, types),
+    ) else {
+        return;
+    };
+    if ldt == RDataType::Double || rdt == RDataType::Double {
+        let _ = inst.results.first_mut().map(|(_, rty)| {
+            *rty = HlType::scalar_tensor(RDataType::Double, NaState::GuaranteedNoNa);
+        });
+    }
+}
+
+/// Promotes eligible `hlrir.scf.for` scalar `Double`/`Int` loop accumulators to `GuaranteedNoNa`.
+///
+/// Enables `RIR` bufferization to lower scalar accumulators directly to `!rir.f64` / `!rir.i32`.
+///
+/// # Arguments
+/// * `verified` - Input [`Verified<HlModule>`].
+///
+/// # Returns
+/// Promoted and re-verified [`Verified<HlModule>`].
+///
+/// # Errors
+/// Propagates post-pass [`crate::verify::HlVerifier`] errors.
+pub fn promote_scalar_loop_accumulators(
+    verified: Verified<HlModule>,
+) -> RookResult<Verified<HlModule>> {
+    let mut module = verified.into_inner();
+    promote_scalar_accumulators_in_module(&mut module);
+    verify_hlrir(Unverified::new(module))
+}
+
+/// Runs scalar loop-accumulator promotion in-place across every function in `module`.
+///
+/// # Arguments
+/// * `module` - Mutable [`HlModule`].
+fn promote_scalar_accumulators_in_module(module: &mut HlModule) {
+    let func_bodies: Vec<RegionId> = module.funcs.iter().map(|f| f.body).collect();
+    for root_reg in func_bodies {
+        let mut consts = BTreeMap::new();
+        let mut types = BTreeMap::new();
+        promote_accumulators_in_region(module, root_reg, &mut consts, &mut types);
+    }
+}
+
+/// Checks if `hty` is an unclassed `GuaranteedNoNa` `Double` or `Int` scalar tensor.
+///
+/// # Arguments
+/// * `hty` - Candidate [`HlType`].
+///
+/// # Returns
+/// `Some(RDataType)` (`Double` or `Int`) when eligible for unboxed loop-accumulator promotion.
+fn promotable_scalar_accum_dt(hty: &HlType) -> Option<RDataType> {
+    hty.as_tensor().and_then(|lat| {
+        (matches!(lat.data_type, RDataType::Double | RDataType::Int)
+            && matches!(lat.shape, ShapeState::Scalar)
+            && lat.object == ObjectState::GuaranteedUnclassed
+            && lat.na == NaState::GuaranteedNoNa)
+            .then_some(lat.data_type)
+    })
+}
+
+/// Recursively promotes eligible `hlrir.scf.for` scalar `iter_args` and propagates `GuaranteedNoNa`
+/// across scalar `Add`/`Sub`/`Mul` operations within `reg_id`.
+///
+/// # Arguments
+/// * `module` - Mutable [`HlModule`].
+/// * `reg_id` - Target [`RegionId`].
+/// * `consts` - Known scalar constants.
+/// * `types` - Known SSA types.
+fn promote_accumulators_in_region(
+    module: &mut HlModule,
+    reg_id: RegionId,
+    consts: &mut BTreeMap<ValId, HlScalar>,
+    types: &mut BTreeMap<ValId, HlType>,
+) {
+    let bbs = module.region_blocks(reg_id).to_vec();
+    for bb_id in bbs {
+        for p in module.block_params(bb_id) {
+            types.insert(p.val, p.ty.clone());
+        }
+        for mut inst in module.collect_block_insts(bb_id) {
+            if let HlOp::ConstScalar(s) = inst.op {
+                consts.insert(first_result_val(&inst), s);
+            } else if let HlOp::Arith { op: aop, lhs, rhs } = inst.op {
+                refine_scalar_arith_no_na(&mut inst, aop, lhs, rhs, consts, types);
+                let iid = inst.id;
+                let res_copy = inst.results.clone();
+                module.update_inst(iid, |slot| slot.results = res_copy);
+            } else if let HlOp::ScfFor {
+                ref iter_args,
+                body,
+                ..
+            } = inst.op
+            {
+                let ia_copy = iter_args.clone();
+                promote_scf_for_accumulators(module, &mut inst, &ia_copy, body, consts, types);
+            } else {
+                for child in inst.op.child_regions() {
+                    promote_accumulators_in_region(module, child, consts, types);
+                }
+            }
+            for (rv, rty) in &inst.results {
+                types.insert(*rv, rty.clone());
+            }
+        }
+    }
+}
+
+/// Promotes loop-invariant scalar `(Double | Int, Scalar, GuaranteedUnclassed, GuaranteedNoNa)`
+/// `iter_args` across a single-block `hlrir.scf.for` region, rolling back any candidate whose
+/// yielded value fails to preserve the unboxed scalar invariant.
+///
+/// # Arguments
+/// * `module` - Mutable [`HlModule`].
+/// * `for_inst` - Mutable `ScfFor` [`HlInst`].
+/// * `iter_args` - Initial `iter_args` [`ValId`]s.
+/// * `body` - Loop body [`RegionId`].
+/// * `consts` - Known scalar constants.
+/// * `types` - Known SSA types.
+fn promote_scf_for_accumulators(
+    module: &mut HlModule,
+    for_inst: &mut HlInst,
+    iter_args: &[ValId],
+    body: RegionId,
+    consts: &mut BTreeMap<ValId, HlScalar>,
+    types: &mut BTreeMap<ValId, HlType>,
+) {
+    let &[entry_bb] = module.region_blocks(body) else {
+        promote_accumulators_in_region(module, body, consts, types);
+        return;
+    };
+
+    let orig_params = module.block_params(entry_bb).to_vec();
+    let mut candidates: Vec<(usize, RDataType)> = Vec::new();
+    for (idx, &init_v) in iter_args.iter().enumerate() {
+        if let Some(dt) = types.get(&init_v).and_then(promotable_scalar_accum_dt) {
+            candidates.push((idx, dt));
+        }
+    }
+
+    if candidates.is_empty() {
+        promote_accumulators_in_region(module, body, consts, types);
+        return;
+    }
+
+    loop {
+        module.update_block(entry_bb, |bb| {
+            bb.params.clone_from(&orig_params);
+            for &(idx, dt) in &candidates {
+                let _ = bb.params.get_mut(idx.saturating_add(1)).map(|p| {
+                    p.ty = HlType::scalar_tensor(dt, NaState::GuaranteedNoNa);
+                });
+            }
+        });
+
+        promote_accumulators_in_region(module, body, consts, types);
+
+        let yielded_vals = module
+            .collect_block_insts(entry_bb)
+            .last()
+            .map_or_default(|tinst| tinst.op.direct_operands());
+
+        let prev_len = candidates.len();
+        candidates.retain(|&(idx, dt)| {
+            yielded_vals
+                .get(idx)
+                .and_then(|yv| types.get(yv))
+                .and_then(promotable_scalar_accum_dt)
+                == Some(dt)
+        });
+        if candidates.len() == prev_len {
+            break;
+        }
+    }
+
+    for &(idx, dt) in &candidates {
+        let _ = for_inst.results.get_mut(idx).map(|(_, rty)| {
+            *rty = HlType::scalar_tensor(dt, NaState::GuaranteedNoNa);
+        });
+    }
+    let fid = for_inst.id;
+    let updated_res = for_inst.results.clone();
+    module.update_inst(fid, |slot| slot.results = updated_res);
 }
 
 /// Refines `hlrir.matmul` output shape (`[M, K] x [K, N] -> [M, N]`).

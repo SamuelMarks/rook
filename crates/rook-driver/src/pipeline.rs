@@ -13,7 +13,7 @@ use rook_codegen::{
 };
 use rook_core::{Unresolved, Verified};
 use rook_error::{RookError, RookResult, render_diagnostic};
-use rook_eval::RSession;
+use rook_eval::{OptLevelTag, PreloweredBundle, RSession};
 use rook_hlrir::{
     HlModule, lower_sema_module, optimize_hlrir, parse_hlrir, print_hlrir, verify_hlrir,
 };
@@ -317,7 +317,57 @@ fn jit_prepare_r_module(
     Ok(())
 }
 
-/// Executes a validated [`RookCommand`] (`build`, `run`, `check`, `fmt`, or `repl`).
+/// Converts a codegen [`OptLevel`] into its binary bundle [`OptLevelTag`] counterpart.
+///
+/// # Arguments
+/// * `opt_level` - Codegen optimization tier.
+///
+/// # Returns
+/// Corresponding [`OptLevelTag`].
+const fn opt_level_to_tag(opt_level: OptLevel) -> OptLevelTag {
+    match opt_level {
+        OptLevel::O0 => OptLevelTag::O0,
+        OptLevel::O1 => OptLevelTag::O1,
+        OptLevel::O2 => OptLevelTag::O2,
+        OptLevel::O3 => OptLevelTag::O3,
+    }
+}
+
+/// Parses an R source buffer once and produces both its serialized [`PreloweredBundle`] and optimized [`MlirModule`].
+///
+/// # Arguments
+/// * `file_id` - Registered [`rook_core::FileId`].
+/// * `src` - UTF-8 R source text.
+/// * `ctx` - Initialized [`CodegenContext`].
+///
+/// # Returns
+/// Tuple of `(encoded_bundle_bytes, optimized_mlir_module)`.
+///
+/// # Errors
+/// Propagates lexical, syntax, semantic, IR, or MLIR optimization errors.
+fn compile_aot_bundle_and_mlir(
+    file_id: rook_core::FileId,
+    src: &str,
+    ctx: &CodegenContext,
+) -> RookResult<(Vec<u8>, MlirModule)> {
+    let mut interner = SymbolInterner::new();
+    parse_source(file_id, src, &mut interner).and_then(|ast| {
+        rook_eval::lower_ast::lower_ast_module(&ast, &interner)
+            .map(|stmts| PreloweredBundle::new(opt_level_to_tag(ctx.opt_level), stmts))
+            .and_then(|bundle| {
+                analyze_module(Unresolved::new(ast), &mut interner)
+                    .and_then(|sema| lower_sema_module(&sema, &mut interner))
+                    .and_then(optimize_hlrir)
+                    .and_then(|opt_hl| bufferize_hlrir(&opt_hl, &mut interner))
+                    .and_then(optimize_rir)
+                    .and_then(|rir| lower_rir_to_mlir(ctx, &rir, &interner))
+                    .and_then(|raw_mlir| run_mlir_passes(ctx, &raw_mlir))
+                    .map(|mlir| (bundle.encode(), mlir))
+            })
+    })
+}
+
+/// Executes a validated [`RookCommand`] (`build`, `run`, `check`, `fmt`, `repl`, or `exec-bundle`).
 ///
 /// # Arguments
 /// * `cmd` - Parsed [`RookCommand`].
@@ -346,11 +396,11 @@ pub fn execute_rook_command(
         } => {
             let (file_id, src) = load_disk_source(input)?;
             let ctx = CodegenContext::host(*opt_level);
-            let opt_mlir = lower_to_optimized_mlir(InputFormat::RSource, file_id, &src, &ctx)?;
+            let (bundle_bytes, opt_mlir) = compile_aot_bundle_and_mlir(file_id, &src, &ctx)?;
             AotCompiler::new(&ctx, llvm_driver).emit_standalone_executable(
                 &opt_mlir,
                 output,
-                &src,
+                &bundle_bytes,
                 runtime_driver_bin,
             )
         }
@@ -408,6 +458,21 @@ pub fn execute_rook_command(
             }
         }
         RookCommand::Repl { opt_level } => run_repl(*opt_level, repl_in, out_writer),
+        RookCommand::ExecBundle {
+            opt_level: _,
+            trailing_args,
+        } => {
+            let mut bundle_bytes = Vec::new();
+            repl_in
+                .read_to_end(&mut bundle_bytes)
+                .map_err(RookError::from)?;
+            let mut session = RSession::new(trailing_args.clone());
+            let _ = session.eval_prelowered_bundle(&bundle_bytes)?;
+            let stdout = session.take_stdout();
+            out_writer
+                .write_all(stdout.as_bytes())
+                .map_err(RookError::from)
+        }
     }
 }
 

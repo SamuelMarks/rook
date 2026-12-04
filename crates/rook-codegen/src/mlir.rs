@@ -795,7 +795,15 @@ impl FuncLowerer<'_> {
                 upper,
                 iter_args,
                 body,
-            } => self.lower_scf_for(*lower, *upper, iter_args, *body, res_pair, out),
+            } => self.lower_scf_for(
+                *lower,
+                *upper,
+                iter_args,
+                *body,
+                res_pair,
+                &inst.results,
+                out,
+            ),
             RirOp::ScfWhile {
                 init_args,
                 cond_region,
@@ -853,8 +861,10 @@ impl FuncLowerer<'_> {
     /// * `upper` - Upper bound [`ValId`].
     /// * `iter_args` - Initial loop-carried [`ValId`]s.
     /// * `body` - Body [`rook_core::RegionId`].
-    /// * `res_pair` - Optional result `(MlirVal, MlirType)`.
+    /// * `res_pair` - Optional primary result `(MlirVal, MlirType)`.
+    /// * `all_results` - Full `(ValId, RirType)` result list of the `ScfFor` instruction.
     /// * `out` - Destination [`MlirBlock`].
+    #[allow(clippy::too_many_arguments)]
     fn lower_scf_for(
         &mut self,
         lower: ValId,
@@ -862,6 +872,7 @@ impl FuncLowerer<'_> {
         iter_args: &[ValId],
         body: rook_core::RegionId,
         res_pair: Option<(MlirVal, MlirType)>,
+        all_results: &[(ValId, RirType)],
         out: &mut MlirBlock,
     ) {
         let (lb, _) = self.lookup_val(lower);
@@ -874,6 +885,9 @@ impl FuncLowerer<'_> {
             let p_val = self.fresh_val();
             entry_params.push((p_val, m_ty));
             mlir_iters.push((p_val, m_init, m_ty));
+        }
+        for (&(rv, _), &(pv, _, mty)) in all_results.iter().zip(mlir_iters.iter()).skip(1) {
+            self.val_map.insert(rv, (pv, mty));
         }
         let body_block = self.lower_region(body, Some(&entry_params));
         if let Some((kernel, elem, inputs, init_buf)) =

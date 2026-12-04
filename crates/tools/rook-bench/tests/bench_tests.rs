@@ -80,6 +80,30 @@ impl LlvmToolDriver for MockAsmDriver {
         let _ = (obj_path, c_stub, opt, out_bin);
         Ok(())
     }
+
+    /// Unused stub for single-step IR + C stub linking.
+    ///
+    /// # Arguments
+    /// * `llvm_ir` - LLVM IR input text.
+    /// * `c_stub` - C launcher stub.
+    /// * `opt` - Optimization level.
+    /// * `out_bin` - Executable output path.
+    ///
+    /// # Returns
+    /// `Ok(())`.
+    ///
+    /// # Errors
+    /// Never fails in this mock.
+    fn compile_ir_and_link_executable(
+        &self,
+        llvm_ir: &str,
+        c_stub: &str,
+        opt: OptLevel,
+        out_bin: &Path,
+    ) -> RookResult<()> {
+        let _ = (llvm_ir, c_stub, opt, out_bin);
+        Ok(())
+    }
 }
 
 /// Runs the live workspace `benches/` suite and verifies `-O3` fusion, compact ranges, COW, and SIMD!

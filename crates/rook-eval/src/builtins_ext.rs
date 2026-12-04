@@ -12,10 +12,10 @@ use crate::coerce::{
     CoerceRank, combine_c, rank_of, to_chr_vec, to_dbl_vec, to_int_vec, to_lgl_vec, to_list_elems,
 };
 use crate::format::{deparse_val, format_rval_for_print};
-use crate::oop::{S4ClassDef, S4GenericDef, S4MethodDef};
+use crate::oop::{S4ClassDef, S4GenericDef, S4MethodDef, is_s3_dotted_binding};
 use crate::subset::{apply_subassign_single, eval_subset_single};
 use crate::value::{
-    AtomicStorage, EvalFlow, EvalOutput, FlowResult, ListBox, RAttrs, RVal, rt_err,
+    AtomicStorage, CompactSeqMode, EvalFlow, EvalOutput, FlowResult, ListBox, RAttrs, RVal, rt_err,
 };
 use crate::vm::Vm;
 use core::fmt::Write as _;
@@ -150,7 +150,7 @@ impl Vm {
                 let x = args.first().map_or(&RVal::Null, |(_, v)| v);
                 Ok(EvalOutput::vis(RVal::scalar_bool(matches!(
                     x,
-                    RVal::CompactSeq(_, _)
+                    RVal::CompactSeq(..)
                 ))))
             }
             _ => Err(rt_err(format!("could not find builtin '{name}'")).into()),
@@ -185,7 +185,13 @@ impl Vm {
                     return Ok(EvalOutput::vis(RVal::int_vec(Vec::new())));
                 }
                 CompactSeqDesc::colon(1, i64::try_from(n).unwrap_or(1))
-                    .map(|seq| EvalOutput::vis(RVal::CompactSeq(seq, Rc::new(RAttrs::default()))))
+                    .map(|seq| {
+                        EvalOutput::vis(RVal::CompactSeq(
+                            seq,
+                            CompactSeqMode::Integer,
+                            Rc::new(RAttrs::default()),
+                        ))
+                    })
                     .map_err(EvalFlow::from)
             }
             "seq_along" => {
@@ -195,7 +201,13 @@ impl Vm {
                     return Ok(EvalOutput::vis(RVal::int_vec(Vec::new())));
                 }
                 CompactSeqDesc::colon(1, i64::try_from(n).unwrap_or(1))
-                    .map(|seq| EvalOutput::vis(RVal::CompactSeq(seq, Rc::new(RAttrs::default()))))
+                    .map(|seq| {
+                        EvalOutput::vis(RVal::CompactSeq(
+                            seq,
+                            CompactSeqMode::Integer,
+                            Rc::new(RAttrs::default()),
+                        ))
+                    })
                     .map_err(EvalFlow::from)
             }
             "seq" | "seq.int" => {
@@ -273,7 +285,11 @@ impl Vm {
                     let s64_i = format!("{step:.0}").parse::<i64>().unwrap_or(1);
                     return CompactSeqDesc::seq_int(f64_i, t64_i, s64_i)
                         .map(|seq| {
-                            EvalOutput::vis(RVal::CompactSeq(seq, Rc::new(RAttrs::default())))
+                            EvalOutput::vis(RVal::CompactSeq(
+                                seq,
+                                CompactSeqMode::Integer,
+                                Rc::new(RAttrs::default()),
+                            ))
                         })
                         .map_err(EvalFlow::from);
                 }
@@ -1949,10 +1965,16 @@ impl Vm {
                     }
                 }
                 let idx = usize::try_from(target_eid).unwrap_or(usize::MAX);
+                let mut bump_s3 = false;
                 if let Some(env) = self.envs.get_mut(idx) {
                     for k in to_remove {
-                        env.bindings.remove(&k);
+                        if env.bindings.remove(&k).is_some() && is_s3_dotted_binding(&k) {
+                            bump_s3 = true;
+                        }
                     }
+                }
+                if bump_s3 {
+                    self.s3_dispatch_epoch.bump();
                 }
                 Ok(EvalOutput::invis(RVal::Null))
             }
@@ -2155,6 +2177,7 @@ impl Vm {
                     .ok_or_else(|| rt_err("missing 'method'"))?;
                 let fn_v = self.resolve_fun_arg(method, env_id)?;
                 self.s3_registry.insert((gen_name, cls), fn_v);
+                self.s3_dispatch_epoch.bump();
                 Ok(EvalOutput::invis(RVal::Null))
             }
             "setClass" => {
@@ -2339,22 +2362,30 @@ impl Vm {
             (RVal::Symbol(a), RVal::Symbol(b)) | (RVal::Builtin(a), RVal::Builtin(b)) => a == b,
             (RVal::Env(a), RVal::Env(b)) => a == b,
             (RVal::Closure(a), RVal::Closure(b)) => a.id == b.id,
-            (RVal::CompactSeq(sa, _), RVal::CompactSeq(sb, _)) => {
-                sa.start == sb.start && sa.step == sb.step && sa.len == sb.len
+            (RVal::CompactSeq(sa, ma, _), RVal::CompactSeq(sb, mb, _)) => {
+                ma == mb && sa.start == sb.start && sa.step == sb.step && sa.len == sb.len
             }
-            (RVal::CompactSeq(seq, _), RVal::Atomic(vb))
-            | (RVal::Atomic(vb), RVal::CompactSeq(seq, _)) => {
-                let AtomicStorage::Integer(iv) = &vb.storage else {
-                    return false;
-                };
-                if u64::try_from(iv.len()).unwrap_or(u64::MAX) != seq.len {
-                    return false;
+            (RVal::CompactSeq(seq, mode, _), RVal::Atomic(vb))
+            | (RVal::Atomic(vb), RVal::CompactSeq(seq, mode, _)) => match (mode, &vb.storage) {
+                (CompactSeqMode::Integer, AtomicStorage::Integer(iv)) => {
+                    u64::try_from(iv.len()).unwrap_or(u64::MAX) == seq.len
+                        && iv.iter().enumerate().all(|(i, ri)| {
+                            let exp = seq.get_zero_based(u64::try_from(i).unwrap_or(0));
+                            ri.to_finite_i32().map(i64::from) == exp
+                        })
                 }
-                iv.iter().enumerate().all(|(i, ri)| {
-                    let exp = seq.get_zero_based(u64::try_from(i).unwrap_or(0));
-                    ri.to_finite_i32().map(i64::from) == exp
-                })
-            }
+                (CompactSeqMode::Double, AtomicStorage::Double(dv)) => {
+                    u64::try_from(dv.len()).unwrap_or(u64::MAX) == seq.len
+                        && dv.iter().enumerate().all(|(i, rd)| {
+                            let exp = seq
+                                .get_zero_based(u64::try_from(i).unwrap_or(0))
+                                .unwrap_or(0);
+                            !rd.is_na_or_nan()
+                                && (rd.to_f64() - rook_rt::seq::i64_to_f64_approx(exp)).abs() == 0.0
+                        })
+                }
+                _ => false,
+            },
             (RVal::Atomic(va), RVal::Atomic(vb)) => match (&va.storage, &vb.storage) {
                 (AtomicStorage::Double(da), AtomicStorage::Double(db)) => {
                     da.len() == db.len()

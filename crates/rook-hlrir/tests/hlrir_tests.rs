@@ -11,7 +11,7 @@ use rook_hlrir::{
     HlArithOp, HlCallee, HlMathOp, HlModule, HlOp, HlReduceKind, HlScalar, HlSubsetKind, HlType,
     HlUnaryOp, elide_cow_copies, fold_constants_and_propagate_facts, fuse_elementals, hlrir_err,
     inline_and_elide_promises, lower_sema_module, optimize_hlrir, parse_hlrir, print_hlrir,
-    verify_hlrir,
+    promote_scalar_loop_accumulators, verify_hlrir,
 };
 use rook_lit::{parse_lit_directives, verify_filecheck};
 use rook_parser::parse_source;
@@ -1483,5 +1483,76 @@ fn verify_fold_and_subst_edges() -> RookResult<()> {
     let v = verify_hlrir(parse_hlrir(ir, &mut interner)?)?;
     let opt = optimize_hlrir(v)?;
     let _ = print_hlrir(opt.inner(), &interner)?;
-    Ok(())
+    verify_scalar_loop_accumulator_promotion_edges()
+}
+
+/// Exercises every branch of `promote_scalar_loop_accumulators` (Double/Int promotion, rollback when
+/// loop body yields `NA_real_`, `Inf` constant rejection, non-promotable `iter_args`, and multi-block `ScfFor`).
+///
+/// # Returns
+/// `RookResult<()>`.
+///
+/// # Errors
+/// Propagates parser, verifier, or pass errors.
+fn verify_scalar_loop_accumulator_promotion_edges() -> RookResult<()> {
+    let ir = r#"hlrir.module {
+  hlrir.func #fn1 "accum_edges" -> !hlrir.tensor<double, scalar, may_na, unclassed, unique> purity=closed_well_behaved {
+  ^bb1(%v1 : !hlrir.tensor<double, scalar, no_na, unclassed, unique>, %v2 : !hlrir.tensor<int, scalar, no_na, unclassed, unique>, %v3 : !hlrir.tensor<double, len(2), no_na, unclassed, unique>, %v4 : !hlrir.tensor<double, scalar, no_na, class("k"), unique>, %v5 : !hlrir.index):
+    %v6 : !hlrir.tensor<int, scalar, no_na, unclassed, unique> = hlrir.const_scalar int 1L
+    %v7 : !hlrir.tensor<int, scalar, no_na, unclassed, unique> = hlrir.const_scalar int 4L
+    %v8 : !hlrir.tensor<double, scalar, no_na, unclassed, unique> = hlrir.const_scalar double Inf
+    %v9 : !hlrir.tensor<double, scalar, always_na, unclassed, unique> = hlrir.const_scalar double NA_real_
+    %v10 : !hlrir.tensor<logical, scalar, no_na, unclassed, unique> = hlrir.const_scalar logical TRUE
+    %v35 : !hlrir.tensor<int, scalar, always_na, unclassed, unique> = hlrir.const_scalar int NA_integer_
+
+    %v11 : !hlrir.tensor<double, scalar, may_na, unclassed, unique> = hlrir.arith add %v1, %v8
+    %v36 : !hlrir.tensor<double, scalar, may_na, unclassed, unique> = hlrir.arith add %v1, %v35
+    %v12 : !hlrir.tensor<int, scalar, may_na, unclassed, unique> = hlrir.arith add %v6, %v7
+    %v13 : !hlrir.tensor<double, scalar, may_na, unclassed, unique> = hlrir.arith div %v1, %v1
+    %v14 : !hlrir.tensor<double, scalar, may_na, unclassed, unique> = hlrir.arith sub %v6, %v1
+    %v15 : !hlrir.tensor<double, scalar, may_na, unclassed, unique> = hlrir.arith add %v1, %v4
+    %v16 : !hlrir.tensor<double, scalar, may_na, unclassed, unique> = hlrir.arith add %v3, %v1
+    %v17 : !hlrir.tensor<double, scalar, may_na, unclassed, unique> = hlrir.arith add %v5, %v1
+    %v18 : !hlrir.tensor<int, scalar, may_na, unclassed, unique> = hlrir.arith add %v10, %v1
+    %v19 : !hlrir.tensor<int, scalar, may_na, unclassed, unique> = hlrir.arith add %v2, %v6
+
+    (%v20 : !hlrir.tensor<double, scalar, may_na, unclassed, shared>, %v21 : !hlrir.tensor<double, scalar, may_na, unclassed, shared>, %v22 : !hlrir.tensor<int, scalar, may_na, unclassed, shared>) = hlrir.scf.for %v6 to %v7 iter_args(%v1, %v1, %v2) {
+    ^bb2(%v23 : !hlrir.index, %v24 : !hlrir.tensor<double, scalar, may_na, unclassed, shared>, %v25 : !hlrir.tensor<double, scalar, may_na, unclassed, shared>, %v26 : !hlrir.tensor<int, scalar, may_na, unclassed, shared>):
+      %v27 : !hlrir.tensor<double, scalar, may_na, unclassed, unique> = hlrir.arith add %v24, %v6
+      hlrir.yield (%v27, %v9, %v26)
+    }
+
+    (%v28 : !hlrir.tensor<double, len(2), no_na, unclassed, shared>, %v37 : !hlrir.tensor<double, scalar, no_na, class("k"), shared>) = hlrir.scf.for %v6 to %v7 iter_args(%v3, %v4) {
+    ^bb3(%v29 : !hlrir.index, %v30 : !hlrir.tensor<double, len(2), no_na, unclassed, shared>, %v38 : !hlrir.tensor<double, scalar, no_na, class("k"), shared>):
+      hlrir.yield (%v30, %v38)
+    }
+
+    %v31 : !hlrir.tensor<double, scalar, may_na, unclassed, shared> = hlrir.scf.for %v6 to %v7 iter_args(%v1) {
+    ^bb4(%v32 : !hlrir.index, %v33 : !hlrir.tensor<double, scalar, may_na, unclassed, shared>):
+      hlrir.br ^bb5()
+    ^bb5():
+      hlrir.yield (%v33)
+    }
+
+    %v34 : !hlrir.tensor<double, scalar, may_na, unclassed, unique> = hlrir.scf.if %v10 then {
+    ^bb6():
+      hlrir.yield (%v20)
+    } else {
+    ^bb7():
+      hlrir.yield (%v21)
+    }
+    hlrir.return %v34
+  }
+}
+"#;
+    let mut interner = SymbolInterner::new();
+    let v = verify_hlrir(parse_hlrir(ir, &mut interner)?)?;
+    let prom = promote_scalar_loop_accumulators(v)?;
+    let txt = print_hlrir(prom.inner(), &interner)?;
+    ensure(
+        txt.contains("%v24 : !hlrir.tensor<double, scalar, no_na, unclassed, borrowed>")
+            && txt.contains("%v25 : !hlrir.tensor<double, scalar, may_na, unclassed, shared>")
+            && txt.contains("%v26 : !hlrir.tensor<int, scalar, no_na, unclassed, borrowed>"),
+        "promotes preserved scalar accumulators and rolls back NA-contaminated ones",
+    )
 }

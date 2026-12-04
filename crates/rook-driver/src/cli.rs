@@ -110,6 +110,13 @@ pub enum RookCommand {
         /// Optimization level (`-O0`..`-O3`).
         opt_level: OptLevel,
     },
+    /// `rook exec-bundle [-O0|-O1|-O2|-O3] [-- args...]`: Execute a pre-lowered `ROOKAOT\x01` bundle from `stdin`.
+    ExecBundle {
+        /// Optimization level (`-O0`..`-O3`).
+        opt_level: OptLevel,
+        /// Trailing script arguments following `--` (`commandArgs()`).
+        trailing_args: Vec<String>,
+    },
 }
 
 /// Constructs a structured driver CLI diagnostic error.
@@ -264,6 +271,7 @@ pub fn parse_rook_args(args: &[String]) -> RookResult<RookCommand> {
         "check" => parse_check_subcommand(rest),
         "fmt" => parse_fmt_subcommand(rest),
         "repl" => parse_repl_subcommand(rest),
+        "exec-bundle" => parse_exec_bundle_subcommand(rest),
         other => Err(driver_err(
             "rook",
             format!("unknown rook subcommand '{other}' (expected build, run, check, fmt, or repl)"),
@@ -486,4 +494,37 @@ fn parse_repl_subcommand(rest: &[String]) -> RookResult<RookCommand> {
         opt_level = ol;
     }
     Ok(RookCommand::Repl { opt_level })
+}
+
+/// Parses `rook exec-bundle [-O0|-O1|-O2|-O3] [-- args...]`.
+///
+/// # Arguments
+/// * `rest` - Arguments following `rook exec-bundle`.
+///
+/// # Returns
+/// [`RookCommand::ExecBundle`].
+///
+/// # Errors
+/// Returns [`RookError::ToolQualityGate`] on unknown flags or unexpected arguments before `--`.
+fn parse_exec_bundle_subcommand(rest: &[String]) -> RookResult<RookCommand> {
+    let mut opt_level = OptLevel::O2;
+    let mut trailing_args = Vec::new();
+    for (idx, tok) in rest.iter().enumerate() {
+        if tok == "--" {
+            let tail_start = idx.saturating_add(1);
+            trailing_args.extend(rest.get(tail_start..).unwrap_or_default().iter().cloned());
+            break;
+        }
+        let Some(ol) = match_opt_flag(tok) else {
+            return Err(driver_err(
+                "rook",
+                format!("unexpected 'rook exec-bundle' argument '{tok}'"),
+            ));
+        };
+        opt_level = ol;
+    }
+    Ok(RookCommand::ExecBundle {
+        opt_level,
+        trailing_args,
+    })
 }

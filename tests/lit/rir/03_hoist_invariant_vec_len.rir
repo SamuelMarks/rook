@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+# RUN: %rook_fc1 --opt-rir %s | FileCheck %s
+#
+# Domain 12.4c: Verifies `hoist_invariant_vec_len_and_bounds` hoists loop-invariant `rir.vec_len`
+# queries out of nested `rir.scf.for` bodies into the outer preheader block while keeping
+# loop-variant `rir.vec_len` queries inside the loop body.
+
+# CHECK-LABEL: rir.func #fn1 "hoist_vec_len_loop"
+# CHECK: %v6 : !rir.index = rir.vec_len %v1
+# CHECK: %v9 : !rir.f64 = rir.scf.for %v2 to %v3 iter_args(%v4) {
+# CHECK: ^bb2(%v5 : !rir.index, %v7 : !rir.f64):
+# CHECK-NOT: rir.vec_len %v1
+# CHECK: %v8 : !rir.f64 = rir.vec_load_unboxed %v1[%v6]
+# CHECK: %v10 : !rir.f64 = rir.unboxed_arith add %v7, %v8 checked_i32=false
+# CHECK: rir.yield (%v10)
+# CHECK: rir.return %v9
+
+rir.module {
+  rir.func #fn1 "hoist_vec_len_loop" -> !rir.f64 purity=closed_well_behaved {
+  ^bb1(%v1 : !rir.vec_box<f64, rank(1), borrowed, no_na=true, obj=false, attrs=false>):
+    %v2 : !rir.index = rir.const_index 1
+    %v3 : !rir.index = rir.const_index 8
+    %v4 : !rir.f64 = rir.const_f64 bits(0x0000000000000000)
+    %v9 : !rir.f64 = rir.scf.for %v2 to %v3 iter_args(%v4) {
+    ^bb2(%v5 : !rir.index, %v7 : !rir.f64):
+      %v6 : !rir.index = rir.vec_len %v1
+      %v8 : !rir.f64 = rir.vec_load_unboxed %v1[%v6]
+      %v10 : !rir.f64 = rir.unboxed_arith add %v7, %v8 checked_i32=false
+      rir.yield (%v10)
+    }
+    rir.return %v9
+  }
+}

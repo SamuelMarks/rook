@@ -9,7 +9,7 @@ use rook_lit::{parse_lit_directives, verify_filecheck};
 use rook_parser::parse_source;
 use rook_rir::{
     RirBoxMeta, RirElemTy, RirModule, RirOp, RirType, bufferize_hlrir, elide_redundant_rc,
-    optimize_rir, parse_rir, print_rir, rir_err, verify_rir,
+    hoist_invariant_vec_len_and_bounds, optimize_rir, parse_rir, print_rir, rir_err, verify_rir,
 };
 use rook_sema::{CowState, ScopePurity, analyze_module};
 use rook_source::SymbolInterner;
@@ -777,5 +777,145 @@ fn verify_malformed_rir_syntax_cases(sink: &str) -> RookResult<()> {
     ensure(
         parse_rir(sink, &mut zero_cap).is_err(),
         "interner capacity error in parse_rir",
+    )
+}
+
+/// Verifies `try_lower_unboxed_scf_for` (`!rir.f64` / `!rir.i32` scalar loop accumulators)
+/// across all acceptance and fallback branches.
+#[test]
+fn scalar_accum_bufferization_covers_all_branches() -> RookResult<()> {
+    let hl_src = r#"hlrir.module {
+  hlrir.func #fn1 "unboxed_accum_suite" -> !hlrir.tensor<double, scalar, no_na, unclassed, unique> purity=closed_well_behaved {
+  ^bb1(%v1 : !hlrir.tensor<double, scalar, no_na, unclassed, unique>, %v2 : !hlrir.tensor<int, scalar, no_na, unclassed, unique>, %v3 : !hlrir.tensor<double, len(4), no_na, unclassed, unique>, %v4 : !hlrir.tensor<any, scalar, no_na, unclassed, unique>, %v5 : !hlrir.tensor<logical, scalar, no_na, unclassed, unique>, %v6 : !hlrir.tensor<double, scalar, no_na, class("c"), unique>, %v7 : !hlrir.tensor<double, scalar, may_na, unclassed, unique>):
+    %v8 : !hlrir.tensor<int, scalar, no_na, unclassed, unique> = hlrir.const_scalar int 1L
+    %v9 : !hlrir.tensor<int, scalar, no_na, unclassed, unique> = hlrir.const_scalar int 4L
+
+    (%v10 : !hlrir.tensor<double, len(4), no_na, unclassed, unique>, %v11 : !hlrir.tensor<double, scalar, no_na, unclassed, unique>, %v12 : !hlrir.tensor<int, scalar, no_na, unclassed, unique>) = hlrir.scf.for %v8 to %v9 iter_args(%v3, %v1, %v2) {
+    ^bb2(%v13 : !hlrir.index, %v14 : !hlrir.tensor<double, len(4), no_na, unclassed, unique>, %v15 : !hlrir.tensor<double, scalar, no_na, unclassed, unique>, %v16 : !hlrir.tensor<int, scalar, no_na, unclassed, unique>):
+      %v17 : !hlrir.tensor<double, scalar, no_na, unclassed, unique> = hlrir.const_scalar double bits(0x4000000000000000)
+      %v18 : !hlrir.tensor<int, scalar, no_na, unclassed, unique> = hlrir.const_scalar int 2L
+      %v19 : !hlrir.tensor<int, scalar, no_na, unclassed, unique> = hlrir.const_scalar int 3L
+      %v20 : !hlrir.tensor<logical, scalar, no_na, unclassed, unique> = hlrir.const_scalar logical TRUE
+      %v21 : !hlrir.tensor<double, scalar, no_na, unclassed, unique> = hlrir.arith mul %v15, %v17
+      %v22 : !hlrir.tensor<double, scalar, no_na, unclassed, unique> = hlrir.arith add %v21, %v18
+      %v23 : !hlrir.tensor<double, scalar, no_na, unclassed, unique> = hlrir.arith sub %v22, %v1
+      %v24 : !hlrir.tensor<int, scalar, no_na, unclassed, unique> = hlrir.arith add %v16, %v19
+      %v25 : !hlrir.tensor<int, scalar, no_na, unclassed, unique> = hlrir.arith add %v24, %v2
+      %v71 : !hlrir.tensor<int, scalar, no_na, unclassed, unique> = hlrir.arith add %v18, %v19
+      %v26 : !hlrir.tensor<double, len(4), no_na, unclassed, unique> = hlrir.subassign single %v14[%v71] <- %v1 in_place=true
+      hlrir.yield (%v26, %v23, %v25)
+    }
+
+    %v27 : !hlrir.tensor<double, scalar, no_na, unclassed, unique> = hlrir.scf.for %v8 to %v9 iter_args(%v1) {
+    ^bb3(%v28 : !hlrir.index, %v29 : !hlrir.tensor<double, scalar, no_na, unclassed, unique>):
+      hlrir.br ^bb4()
+    ^bb4():
+      hlrir.yield (%v29)
+    }
+
+    (%v30 : !hlrir.tensor<logical, scalar, no_na, unclassed, unique>, %v31 : !hlrir.tensor<double, scalar, no_na, class("c"), unique>, %v32 : !hlrir.tensor<double, scalar, may_na, unclassed, unique>, %v33 : !hlrir.tensor<double, scalar, no_na, unclassed, unique>) = hlrir.scf.for %v8 to %v9 iter_args(%v5, %v6, %v7, %v4) {
+    ^bb5(%v34 : !hlrir.index, %v35 : !hlrir.tensor<logical, scalar, no_na, unclassed, unique>, %v36 : !hlrir.tensor<double, scalar, no_na, class("c"), unique>, %v37 : !hlrir.tensor<double, scalar, may_na, unclassed, unique>, %v38 : !hlrir.tensor<double, scalar, no_na, unclassed, unique>):
+      hlrir.yield (%v35, %v36, %v37, %v38)
+    }
+
+    %v39 : !hlrir.tensor<double, scalar, no_na, unclassed, unique> = hlrir.scf.for %v8 to %v9 iter_args(%v1) {
+    ^bb6(%v40 : !hlrir.index, %v41 : !hlrir.tensor<double, scalar, no_na, unclassed, unique>):
+      %v42 : !hlrir.tensor<double, scalar, no_na, unclassed, unique> = hlrir.arith pow %v41, %v1
+      hlrir.yield (%v42)
+    }
+
+    %v43 : !hlrir.tensor<double, scalar, no_na, unclassed, unique> = hlrir.scf.for %v8 to %v9 iter_args(%v1) {
+    ^bb7(%v44 : !hlrir.index, %v45 : !hlrir.tensor<double, scalar, no_na, unclassed, unique>):
+      %v46 : !hlrir.tensor<logical, scalar, no_na, unclassed, unique> = hlrir.arith add %v45, %v1
+      hlrir.yield (%v45)
+    }
+
+    %v47 : !hlrir.tensor<double, scalar, no_na, unclassed, unique> = hlrir.scf.for %v8 to %v9 iter_args(%v1) {
+    ^bb8(%v48 : !hlrir.index, %v49 : !hlrir.tensor<double, scalar, no_na, unclassed, unique>):
+      %v50 : !hlrir.tensor<double, scalar, no_na, unclassed, unique> = hlrir.arith add %v5, %v49
+      hlrir.yield (%v50)
+    }
+
+    %v51 : !hlrir.tensor<double, scalar, no_na, unclassed, unique> = hlrir.scf.for %v8 to %v9 iter_args(%v1) {
+    ^bb9(%v52 : !hlrir.index, %v53 : !hlrir.tensor<double, scalar, no_na, unclassed, unique>):
+      %v54 : !hlrir.tensor<double, scalar, no_na, unclassed, unique> = hlrir.arith add %v53, %v5
+      hlrir.yield (%v54)
+    }
+
+    %v55 : !hlrir.tensor<double, scalar, no_na, unclassed, unique> = hlrir.scf.for %v8 to %v9 iter_args(%v1) {
+    ^bb10(%v56 : !hlrir.index, %v57 : !hlrir.tensor<double, scalar, no_na, unclassed, unique>):
+      hlrir.yield (%v1)
+    }
+
+    (%v58 : !hlrir.tensor<double, len(4), no_na, unclassed, unique>, %v59 : !hlrir.tensor<double, scalar, no_na, unclassed, unique>) = hlrir.scf.for %v8 to %v9 iter_args(%v3, %v1) {
+    ^bb11(%v60 : !hlrir.index, %v61 : !hlrir.tensor<double, len(4), no_na, unclassed, unique>, %v62 : !hlrir.tensor<double, scalar, no_na, unclassed, unique>):
+      hlrir.yield (%v62, %v62)
+    }
+
+    %v63 : !hlrir.tensor<double, scalar, no_na, unclassed, unique> = hlrir.scf.for %v8 to %v9 iter_args(%v1) {
+    ^bb12(%v64 : !hlrir.index, %v65 : !hlrir.tensor<double, scalar, no_na, unclassed, unique>):
+      %v66 : !hlrir.tensor<double, scalar, no_na, unclassed, unique> = hlrir.unary neg %v65
+      hlrir.yield (%v65)
+    }
+
+    %v67 : !hlrir.tensor<int, scalar, no_na, unclassed, unique> = hlrir.scf.for %v8 to %v9 iter_args(%v2) {
+    ^bb13(%v68 : !hlrir.index, %v69 : !hlrir.tensor<int, scalar, no_na, unclassed, unique>):
+      %v70 : !hlrir.tensor<int, scalar, no_na, unclassed, unique> = hlrir.arith add %v69, %v1
+      hlrir.yield (%v70)
+    }
+
+    hlrir.return %v11
+  }
+}
+"#;
+    let mut interner = SymbolInterner::new();
+    let hl_v = verify_hlrir(parse_hlrir(hl_src, &mut interner)?)?;
+    let rir_v = bufferize_hlrir(&hl_v, &mut interner)?;
+    let rir_txt = print_rir(rir_v.inner(), &interner)?;
+    ensure(
+        rir_txt.contains("%v15 : !rir.f64, %v16 : !rir.i32")
+            && rir_txt.contains("rir.unboxed_arith mul"),
+        "bufferize_hlrir lowers scalar accumulators to unboxed !rir.f64 and !rir.i32 iter_args",
+    )
+}
+
+/// Verifies `hoist_invariant_vec_len_and_bounds` across nested `rir.scf.for` and `rir.scf.if`
+/// regions while retaining loop-variant `rir.vec_len` queries inside loop bodies.
+#[test]
+fn vec_len_hoisting_covers_all_branches() -> RookResult<()> {
+    let hoist_src = r#"rir.module {
+  rir.func #fn1 "nested_hoist" -> !rir.index purity=closed_well_behaved {
+  ^bb1(%v1 : !rir.vec_box<f64, rank(1), borrowed, no_na=true, obj=false, attrs=false>, %v2 : !rir.i1):
+    %v3 : !rir.index = rir.const_index 1
+    %v4 : !rir.index = rir.const_index 4
+    %v5 : !rir.index = rir.scf.if %v2 then {
+    ^bb2():
+      %v6 : !rir.index = rir.scf.for %v3 to %v4 iter_args(%v3) {
+      ^bb3(%v7 : !rir.index, %v8 : !rir.index):
+        %v9 : !rir.index = rir.scf.for %v3 to %v4 iter_args(%v8) {
+        ^bb4(%v10 : !rir.index, %v11 : !rir.index):
+          %v12 : !rir.index = rir.vec_len %v1
+          %v13 : !rir.vec_box<f64, rank(1), unique, no_na=true, obj=false, attrs=false> = rir.alloc_vec f64 len=%v10 no_na=true
+          %v14 : !rir.index = rir.vec_len %v13
+          rir.yield (%v12)
+        }
+        rir.yield (%v9)
+      }
+      rir.yield (%v6)
+    } else {
+    ^bb5():
+      rir.yield (%v3)
+    }
+    rir.return %v5
+  }
+}
+"#;
+    let mut r_int = SymbolInterner::new();
+    let parsed_h = verify_rir(parse_rir(hoist_src, &mut r_int)?)?;
+    let hoisted = hoist_invariant_vec_len_and_bounds(parsed_h)?;
+    let h_txt = print_rir(hoisted.inner(), &r_int)?;
+    ensure(
+        h_txt.contains("^bb2():\n      %v12 : !rir.index = rir.vec_len %v1\n      %v6"),
+        "nested invariant vec_len hoisted across both loops while variant vec_len stays inside",
     )
 }

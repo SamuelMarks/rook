@@ -5,8 +5,9 @@
 //! sequence, string, NSE, environment, OOP, and linear algebra builtins to `builtins_ext`.
 
 use crate::arith::{
-    eval_binary_arith, eval_cumulative, eval_math_unary, eval_min_max, eval_pmin_pmax,
-    eval_relational, eval_sum, eval_unary_op, eval_vec_logic, round_half_even, signif_half_even,
+    eval_binary_arith, eval_binary_arith_owned, eval_cumulative, eval_math_unary, eval_min_max,
+    eval_pmin_pmax, eval_relational, eval_sum, eval_unary_op, eval_vec_logic, round_half_even,
+    signif_half_even,
 };
 use crate::arrays::{eval_kronecker, eval_matmul_r, parse_dimnames_arg};
 use crate::coerce::{
@@ -17,7 +18,8 @@ use crate::subset::{
     apply_subassign_double, apply_subassign_single, eval_subset_double, eval_subset_single,
 };
 use crate::value::{
-    AtomicStorage, EvalFlow, EvalOutput, FlowResult, ListBox, RAttrs, RVal, VecBox, rt_err,
+    AtomicStorage, CompactSeqMode, EvalFlow, EvalOutput, FlowResult, ListBox, RAttrs, RVal, VecBox,
+    rt_err,
 };
 use crate::vm::{S3ActiveContext, Vm};
 use rook_core::{RComplex, RDouble, RInteger, RLogical};
@@ -570,10 +572,11 @@ impl Vm {
                 Ok(EvalOutput::vis(res))
             }
             "+" | "-" | "*" | "/" | "^" | "%%" | "%/%" => {
-                let lhs = args.first().map_or(&RVal::Null, |(_, v)| v);
-                let rhs = args.get(1).map_or(&RVal::Null, |(_, v)| v);
+                let mut iter = args.into_iter();
+                let lhs = iter.next().map_or(RVal::Null, |(_, v)| v);
+                let rhs = iter.next().map_or(RVal::Null, |(_, v)| v);
                 let mut warns = Vec::new();
-                let res = eval_binary_arith(name, lhs, rhs, &mut warns)?;
+                let res = eval_binary_arith_owned(name, lhs, rhs, &mut warns)?;
                 self.flush_warnings(warns, env_id)?;
                 Ok(EvalOutput::vis(res))
             }
@@ -858,9 +861,25 @@ impl Vm {
     ///
     /// # Errors
     /// Returns [`EvalFlow::Error`] on `NA`/`NaN`/`Inf` or empty endpoints!
-    fn eval_colon_op(&mut self, args: &[(Option<String>, RVal)], env_id: u32) -> FlowResult {
+    pub fn eval_colon_op(&mut self, args: &[(Option<String>, RVal)], env_id: u32) -> FlowResult {
         let a = args.first().map_or(&RVal::Null, |(_, v)| v);
         let b = args.get(1).map_or(&RVal::Null, |(_, v)| v);
+        if let (RVal::Atomic(avb), RVal::Atomic(bvb)) = (a, b)
+            && let (AtomicStorage::Integer(av), AtomicStorage::Integer(bv)) =
+                (&avb.storage, &bvb.storage)
+            && let ([ai], [bi]) = (av.as_slice(), bv.as_slice())
+            && let (Some(fa), Some(fb)) = (ai.to_finite_i32(), bi.to_finite_i32())
+        {
+            return CompactSeqDesc::colon(i64::from(fa), i64::from(fb))
+                .map(|seq| {
+                    EvalOutput::vis(RVal::CompactSeq(
+                        seq,
+                        CompactSeqMode::Integer,
+                        Rc::new(RAttrs::default()),
+                    ))
+                })
+                .map_err(EvalFlow::from);
+        }
         let mut warns = Vec::new();
         let da = to_dbl_vec(a, &mut warns)?;
         let db = to_dbl_vec(b, &mut warns)?;
@@ -888,7 +907,13 @@ impl Vm {
             let to64 = format!("{end_f:.0}").parse::<i64>().unwrap_or(0);
             if (-2_147_483_647.0..=2_147_483_647.0).contains(&end_f) {
                 return CompactSeqDesc::colon(from64, to64)
-                    .map(|seq| EvalOutput::vis(RVal::CompactSeq(seq, Rc::new(RAttrs::default()))))
+                    .map(|seq| {
+                        EvalOutput::vis(RVal::CompactSeq(
+                            seq,
+                            CompactSeqMode::Integer,
+                            Rc::new(RAttrs::default()),
+                        ))
+                    })
                     .map_err(EvalFlow::from);
             }
         }
@@ -963,11 +988,10 @@ impl Vm {
                 let Some(first) = vals.first() else {
                     return Err(rt_err("argument \"x\" is missing").into());
                 };
-                if let RVal::CompactSeq(seq, _) = first {
-                    let first_f = seq.start.to_string().parse::<f64>().unwrap_or(0.0);
-                    let step_f = seq.step.to_string().parse::<f64>().unwrap_or(0.0);
-                    let nf = seq.len.to_string().parse::<f64>().unwrap_or(0.0);
-                    let m = ((nf - 1.0) * step_f).mul_add(0.5, first_f);
+                if let RVal::CompactSeq(seq, ..) = first {
+                    let nf =
+                        rook_rt::seq::i64_to_f64_approx(i64::try_from(seq.len).unwrap_or(i64::MAX));
+                    let m = seq.sum_f64().to_f64() / nf;
                     return Ok(EvalOutput::vis(RVal::scalar_dbl(RDouble::from_f64(m))));
                 }
                 let mut sum = 0.0_f64;
@@ -1089,7 +1113,7 @@ impl Vm {
             )))),
             "is.atomic" => Ok(EvalOutput::vis(RVal::scalar_bool(matches!(
                 x,
-                RVal::Atomic(_) | RVal::CompactSeq(_, _)
+                RVal::Atomic(_) | RVal::CompactSeq(..)
             )))),
             "is.matrix" => Ok(EvalOutput::vis(RVal::scalar_bool(
                 x.attrs()
@@ -1148,7 +1172,7 @@ impl Vm {
                 };
                 let out: Vec<RLogical> = match x {
                     RVal::Null => Vec::new(),
-                    RVal::CompactSeq(seq, _) => {
+                    RVal::CompactSeq(seq, ..) => {
                         let n = usize::try_from(seq.len).unwrap_or(0);
                         vec![RLogical::False; n]
                     }
@@ -1212,7 +1236,7 @@ impl Vm {
                 };
                 let out: Vec<RLogical> = match x {
                     RVal::Null => Vec::new(),
-                    RVal::CompactSeq(seq, _) => {
+                    RVal::CompactSeq(seq, ..) => {
                         let n = usize::try_from(seq.len).unwrap_or(0);
                         vec![RLogical::from_bool(name == "is.finite"); n]
                     }
@@ -1307,10 +1331,14 @@ impl Vm {
                 args.first().map_or(&RVal::Null, |(_, v)| v),
                 &mut warns,
             )?),
-            "as.double" | "as.numeric" => RVal::dbl_vec(to_dbl_vec(
-                args.first().map_or(&RVal::Null, |(_, v)| v),
-                &mut warns,
-            )?),
+            "as.double" | "as.numeric" => {
+                let x = args.first().map_or(&RVal::Null, |(_, v)| v);
+                if let RVal::CompactSeq(seq, ..) = x {
+                    RVal::CompactSeq(*seq, CompactSeqMode::Double, Rc::new(RAttrs::default()))
+                } else {
+                    RVal::dbl_vec(to_dbl_vec(x, &mut warns)?)
+                }
+            }
             "as.complex" => RVal::cplx_vec(to_cplx_vec(
                 args.first().map_or(&RVal::Null, |(_, v)| v),
                 &mut warns,

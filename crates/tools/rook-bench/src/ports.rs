@@ -1,0 +1,340 @@
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//! Hexagonal filesystem, subprocess, and `PATH` discovery ports for `rook-bench` (`rook-bench::ports`).
+//!
+//! Decouples `rook-bench` from host I/O and external binaries (`Rscript`, `rook`, `hyperfine`)
+//! so 100% of success and fault branches are deterministically verified across all platforms.
+
+use crate::types::ProcessExitStatus;
+use rook_error::{RookError, RookResult};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Strongly typed subprocess invocation specification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BenchCommandSpec {
+    /// Executable path to invoke.
+    pub binary: PathBuf,
+    /// Ordered command-line arguments.
+    pub args: Vec<OsString>,
+    /// Working directory for the child process.
+    pub working_dir: PathBuf,
+    /// Explicit environment variable map applied after `env_clear()`.
+    pub env: BTreeMap<String, String>,
+}
+
+/// Captured standard streams and exit status from a completed subprocess.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BenchCommandOutput {
+    /// Exit status code (`0` denotes success).
+    pub status: ProcessExitStatus,
+    /// Captured UTF-8 (lossy-normalized) standard output.
+    pub stdout: String,
+    /// Captured UTF-8 (lossy-normalized) standard error.
+    pub stderr: String,
+}
+
+/// Filesystem boundary port enabling deterministic in-memory fault injection in tests.
+pub trait BenchFsPort {
+    /// Reads an entire UTF-8 file from `path`.
+    ///
+    /// # Arguments
+    /// * `path` - Target file path to read.
+    ///
+    /// # Returns
+    /// File contents as a `String`.
+    ///
+    /// # Errors
+    /// Returns [`RookError::Io`] if reading fails.
+    fn read_to_string(&self, path: &Path) -> RookResult<String>;
+
+    /// Reads raw bytes from `path`.
+    ///
+    /// # Arguments
+    /// * `path` - Target file path to read.
+    ///
+    /// # Returns
+    /// Owned byte vector.
+    ///
+    /// # Errors
+    /// Returns [`RookError::Io`] if reading fails.
+    fn read_bytes(&self, path: &Path) -> RookResult<Vec<u8>>;
+
+    /// Writes `bytes` to `path`, replacing any existing file contents.
+    ///
+    /// # Arguments
+    /// * `path` - Destination file path.
+    /// * `bytes` - Raw bytes to write.
+    ///
+    /// # Returns
+    /// `Ok(())` once `bytes` are written.
+    ///
+    /// # Errors
+    /// Returns [`RookError::Io`] if writing fails.
+    fn write_bytes(&self, path: &Path, bytes: &[u8]) -> RookResult<()>;
+
+    /// Recursively creates `dir` and any missing parent directories.
+    ///
+    /// # Arguments
+    /// * `dir` - Directory path to create.
+    ///
+    /// # Returns
+    /// `Ok(())` when `dir` exists.
+    ///
+    /// # Errors
+    /// Returns [`RookError::Io`] if directory creation fails.
+    fn create_dir_all(&self, dir: &Path) -> RookResult<()>;
+
+    /// Lists all `.R` files directly inside `dir` in deterministic sorted order.
+    ///
+    /// # Arguments
+    /// * `dir` - Suite directory to scan.
+    ///
+    /// # Returns
+    /// Sorted list of `.R` file paths (may be empty).
+    ///
+    /// # Errors
+    /// Returns [`RookError::Io`] if reading `dir` fails.
+    fn list_r_files(&self, dir: &Path) -> RookResult<Vec<PathBuf>>;
+
+    /// Checks whether `path` exists as a regular file.
+    ///
+    /// # Arguments
+    /// * `path` - Candidate file path.
+    ///
+    /// # Returns
+    /// `true` if `path` points to an existing regular file.
+    fn is_file(&self, path: &Path) -> bool;
+}
+
+/// Production [`BenchFsPort`] backed by portable `std::fs` calls.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StdBenchFs;
+
+impl BenchFsPort for StdBenchFs {
+    /// Reads UTF-8 text from `path` via `std::fs::read_to_string`.
+    ///
+    /// # Arguments
+    /// * `path` - File path to read.
+    ///
+    /// # Returns
+    /// Owned UTF-8 string.
+    ///
+    /// # Errors
+    /// Returns [`RookError::Io`] annotated with `path` on failure.
+    fn read_to_string(&self, path: &Path) -> RookResult<String> {
+        fs::read_to_string(path).map_err(|err| RookError::io_with_path(path, err))
+    }
+
+    /// Reads raw bytes from `path` via `std::fs::read`.
+    ///
+    /// # Arguments
+    /// * `path` - File path to read.
+    ///
+    /// # Returns
+    /// Owned byte vector.
+    ///
+    /// # Errors
+    /// Returns [`RookError::Io`] annotated with `path` on failure.
+    fn read_bytes(&self, path: &Path) -> RookResult<Vec<u8>> {
+        fs::read(path).map_err(|err| RookError::io_with_path(path, err))
+    }
+
+    /// Writes `bytes` to `path` via `std::fs::write`.
+    ///
+    /// # Arguments
+    /// * `path` - Destination file path.
+    /// * `bytes` - Byte slice to write.
+    ///
+    /// # Returns
+    /// `Ok(())` on write completion.
+    ///
+    /// # Errors
+    /// Returns [`RookError::Io`] annotated with `path` on failure.
+    fn write_bytes(&self, path: &Path, bytes: &[u8]) -> RookResult<()> {
+        fs::write(path, bytes).map_err(|err| RookError::io_with_path(path, err))
+    }
+
+    /// Creates `dir` and parents via `std::fs::create_dir_all`.
+    ///
+    /// # Arguments
+    /// * `dir` - Directory path to create.
+    ///
+    /// # Returns
+    /// `Ok(())` on success.
+    ///
+    /// # Errors
+    /// Returns [`RookError::Io`] annotated with `dir` on failure.
+    fn create_dir_all(&self, dir: &Path) -> RookResult<()> {
+        fs::create_dir_all(dir).map_err(|err| RookError::io_with_path(dir, err))
+    }
+
+    /// Lists sorted `.R` files inside `dir`.
+    ///
+    /// # Arguments
+    /// * `dir` - Suite directory path.
+    ///
+    /// # Returns
+    /// Sorted vector of `.R` file paths.
+    ///
+    /// # Errors
+    /// Returns [`RookError::Io`] annotated with `dir` if `read_dir` fails.
+    fn list_r_files(&self, dir: &Path) -> RookResult<Vec<PathBuf>> {
+        let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+            .map_err(|err| RookError::io_with_path(dir, err))?
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .collect();
+        entries.sort();
+
+        let mut r_files = Vec::new();
+        for path in entries {
+            if path.extension().and_then(|ext| ext.to_str()) == Some("R") {
+                r_files.push(path);
+            }
+        }
+        Ok(r_files)
+    }
+
+    /// Checks `path.is_file()` on the host filesystem.
+    ///
+    /// # Arguments
+    /// * `path` - Candidate file path.
+    ///
+    /// # Returns
+    /// `true` when `path` is an existing regular file.
+    fn is_file(&self, path: &Path) -> bool {
+        path.is_file()
+    }
+}
+
+/// Subprocess execution boundary port enabling deterministic scripted tests.
+pub trait BenchProcessPort {
+    /// Spawns `spec` and captures its exit status, `stdout`, and `stderr`.
+    ///
+    /// # Arguments
+    /// * `spec` - [`BenchCommandSpec`] describing the child command.
+    ///
+    /// # Returns
+    /// Captured [`BenchCommandOutput`].
+    ///
+    /// # Errors
+    /// Returns [`RookError::Io`] if process spawning fails.
+    fn run_command(&self, spec: &BenchCommandSpec) -> RookResult<BenchCommandOutput>;
+}
+
+/// Production [`BenchProcessPort`] invoking `std::process::Command` with a sanitized environment.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OsBenchProcessRunner;
+
+impl BenchProcessPort for OsBenchProcessRunner {
+    /// Executes `spec` as an OS child process with `env_clear()` + `spec.env`.
+    ///
+    /// # Arguments
+    /// * `spec` - [`BenchCommandSpec`] to run.
+    ///
+    /// # Returns
+    /// Completed [`BenchCommandOutput`].
+    ///
+    /// # Errors
+    /// Returns [`RookError::Io`] annotated with `spec.binary` if spawning fails.
+    fn run_command(&self, spec: &BenchCommandSpec) -> RookResult<BenchCommandOutput> {
+        let output = Command::new(&spec.binary)
+            .args(&spec.args)
+            .current_dir(&spec.working_dir)
+            .env_clear()
+            .envs(&spec.env)
+            .output()
+            .map_err(|err| RookError::io_with_path(&spec.binary, err))?;
+        let status = ProcessExitStatus::from_raw(output.status.code().unwrap_or(-1));
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        Ok(BenchCommandOutput {
+            status,
+            stdout,
+            stderr,
+        })
+    }
+}
+
+/// Ordered search-directory list used to locate external benchmark binaries (`Rscript`, `rook`, `hyperfine`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolDiscoveryEnv {
+    /// Candidate directories searched in order when no explicit `--*-bin` override is supplied.
+    pub search_dirs: Vec<PathBuf>,
+}
+
+impl ToolDiscoveryEnv {
+    /// Constructs a [`ToolDiscoveryEnv`] with explicit `search_dirs`.
+    ///
+    /// # Arguments
+    /// * `search_dirs` - Ordered directory list to probe.
+    ///
+    /// # Returns
+    /// Configured [`ToolDiscoveryEnv`].
+    #[must_use]
+    pub const fn new(search_dirs: Vec<PathBuf>) -> Self {
+        Self { search_dirs }
+    }
+
+    /// Builds a [`ToolDiscoveryEnv`] from the current process `PATH` environment variable.
+    ///
+    /// # Returns
+    /// [`ToolDiscoveryEnv`] populated from `PATH` (or empty if `PATH` is unset).
+    #[must_use]
+    pub fn from_host_path() -> Self {
+        let raw = std::env::var_os("PATH").unwrap_or_default();
+        let dirs = std::env::split_paths(&raw).collect();
+        Self { search_dirs: dirs }
+    }
+
+    /// Resolves `program_name` either from an `explicit` CLI path or by scanning `self.search_dirs`.
+    ///
+    /// Probes both `<dir>/<program_name>` and `<dir>/<program_name>.exe` portably across Unix and Windows.
+    ///
+    /// # Arguments
+    /// * `program_name` - Canonical executable name (e.g. `"Rscript"`, `"rook"`, `"hyperfine"`).
+    /// * `explicit` - Optional user-supplied path override (`--*-bin`).
+    /// * `fs` - [`BenchFsPort`] used to verify file existence.
+    ///
+    /// # Returns
+    /// Verified [`PathBuf`] to the resolved executable.
+    ///
+    /// # Errors
+    /// Returns [`RookError::BenchmarkCliUsage`] if `explicit` does not exist or `program_name`
+    /// is not found in any `self.search_dirs` entry.
+    pub fn resolve_binary(
+        &self,
+        program_name: &str,
+        explicit: Option<&Path>,
+        fs: &dyn BenchFsPort,
+    ) -> RookResult<PathBuf> {
+        if let Some(override_path) = explicit {
+            if fs.is_file(override_path) {
+                return Ok(override_path.to_path_buf());
+            }
+            return Err(RookError::BenchmarkCliUsage {
+                message: format!(
+                    "explicit '{program_name}' binary does not exist at '{}'",
+                    override_path.display()
+                ),
+            });
+        }
+
+        let exe_variant = format!("{program_name}.exe");
+        for dir in &self.search_dirs {
+            let candidates = [dir.join(program_name), dir.join(&exe_variant)];
+            if let Some(found) = candidates.into_iter().find(|cand| fs.is_file(cand)) {
+                return Ok(found);
+            }
+        }
+
+        Err(RookError::BenchmarkCliUsage {
+            message: format!(
+                "required executable '{program_name}' was not found on PATH (pass --{program_name}-bin or install '{program_name}')"
+            ),
+        })
+    }
+}

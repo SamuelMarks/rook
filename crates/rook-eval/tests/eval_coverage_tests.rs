@@ -17,7 +17,9 @@ use rook_eval::format::{
     is_syntactic_ident, quote_r_string,
 };
 use rook_eval::lower_ast::{lower_ast_module, lower_expr};
-use rook_eval::value::{AtomicStorage, EvalFlow, EvalOutput, ListBox, RAttrs, RVal, VecBox};
+use rook_eval::value::{
+    AtomicStorage, CompactSeqMode, EvalFlow, EvalOutput, ListBox, RAttrs, RVal, VecBox,
+};
 use rook_eval::vm::Vm;
 use rook_parser::parse_source;
 use rook_rt::CompactSeqDesc;
@@ -430,7 +432,11 @@ fn formatting_printing_and_deparsing_cover_all_branches() -> RookResult<()> {
 
     // Huge CompactSeq > i32::MAX formatting (`1:3000000000` via `CompactSeqDesc`)
     let huge_seq = CompactSeqDesc::colon(1, 3_000_000_000)?;
-    let huge_str = format_rval_for_print(&RVal::CompactSeq(huge_seq, Rc::new(RAttrs::default())));
+    let huge_str = format_rval_for_print(&RVal::CompactSeq(
+        huge_seq,
+        CompactSeqMode::Integer,
+        Rc::new(RAttrs::default()),
+    ));
     ensure(huge_str.contains("elements"), "huge CompactSeq summary")?;
     ensure(
         format_rval_for_print(&RVal::MissingArg).is_empty(),
@@ -1222,18 +1228,22 @@ fn lower_ast_dangling_handles_and_symbol_errors_cover_all_regions() -> RookResul
 fn astro_compact_seq_and_warning_unwinds_cover_all_error_regions() -> RookResult<()> {
     let astro = RVal::CompactSeq(
         CompactSeqDesc::colon(1, 3_000_000_000)?,
+        CompactSeqMode::Integer,
         Rc::new(RAttrs::default()),
     );
     let i64_small = RVal::CompactSeq(
         CompactSeqDesc::colon(3_000_000_000, 3_000_000_002)?,
+        CompactSeqMode::Integer,
         Rc::new(RAttrs::default()),
     );
     let i32_min_seq = RVal::CompactSeq(
         CompactSeqDesc::colon(i64::from(i32::MIN), i64::from(i32::MIN))?,
+        CompactSeqMode::Integer,
         Rc::new(RAttrs::default()),
     );
     let i64_mat22 = RVal::CompactSeq(
         CompactSeqDesc::colon(3_000_000_000, 3_000_000_003)?,
+        CompactSeqMode::Integer,
         Rc::new(RAttrs {
             dim: Some(vec![2, 2]),
             ..RAttrs::default()
@@ -1276,7 +1286,6 @@ fn astro_compact_seq_and_warning_unwinds_cover_all_error_regions() -> RookResult
         "sin(astro)",
         "min(sum)",
         "min('a', astro)",
-        "min(1.0, astro)",
         "cumsum(astro)",
         "cumprod(astro)",
         "pmin(sum)",
@@ -1564,7 +1573,11 @@ fn remaining_value_format_oop_subset_and_vm_branches() -> RookResult<()> {
     // nested list with expression & empty list, deparse of all infix tiers, unary-in-pow, malformed special calls, step -1 seq!
     ensure(is_syntactic_ident("."), "single dot syntactic")?;
     ensure(is_syntactic_ident("a_b"), "underscore syntactic")?;
-    let rev_seq = RVal::CompactSeq(CompactSeqDesc::colon(5, 1)?, Rc::new(RAttrs::default()));
+    let rev_seq = RVal::CompactSeq(
+        CompactSeqDesc::colon(5, 1)?,
+        CompactSeqMode::Integer,
+        Rc::new(RAttrs::default()),
+    );
     let _ = rook_eval::format::deparse_val(&rev_seq);
     let call_empty_tag = RVal::make_call(
         RVal::Symbol("f".to_owned()),
@@ -1813,11 +1826,16 @@ fn exhaust_all_remaining_eval_branches() -> RookResult<()> {
     )?;
 
     let mut cow: u64 = 0;
-    let mut u_seq = RVal::CompactSeq(CompactSeqDesc::colon(1, 3)?, Rc::new(RAttrs::default()));
+    let mut u_seq = RVal::CompactSeq(
+        CompactSeqDesc::colon(1, 3)?,
+        CompactSeqMode::Integer,
+        Rc::new(RAttrs::default()),
+    );
     let _ = u_seq.attrs_mut(&mut cow)?;
     let _ = u_seq.make_atomic_mut(&mut cow)?;
     let mut bad_seq = RVal::CompactSeq(
         CompactSeqDesc::colon(3_000_000_000, 3_000_000_002)?,
+        CompactSeqMode::Integer,
         Rc::new(RAttrs::default()),
     );
     ensure(
@@ -1928,6 +1946,7 @@ fn exhaust_all_remaining_eval_branches() -> RookResult<()> {
         "astro".to_owned(),
         RVal::CompactSeq(
             CompactSeqDesc::colon(1, 3_000_000_000)?,
+            CompactSeqMode::Integer,
             Rc::new(RAttrs::default()),
         ),
     );
@@ -1936,6 +1955,7 @@ fn exhaust_all_remaining_eval_branches() -> RookResult<()> {
         "i64_small".to_owned(),
         RVal::CompactSeq(
             CompactSeqDesc::colon(3_000_000_000, 3_000_000_002)?,
+            CompactSeqMode::Integer,
             Rc::new(RAttrs::default()),
         ),
     );
@@ -1944,6 +1964,7 @@ fn exhaust_all_remaining_eval_branches() -> RookResult<()> {
         "i64_mat22".to_owned(),
         RVal::CompactSeq(
             CompactSeqDesc::colon(3_000_000_000, 3_000_000_003)?,
+            CompactSeqMode::Integer,
             Rc::new(RAttrs {
                 dim: Some(vec![2, 2]),
                 ..RAttrs::default()
@@ -2737,6 +2758,7 @@ fn exhaust_all_remaining_eval_branches() -> RookResult<()> {
 
     let i64_for_seq = RVal::CompactSeq(
         CompactSeqDesc::seq_int(2_147_483_646, 2_147_483_650, 2)?,
+        CompactSeqMode::Integer,
         Rc::new(RAttrs::default()),
     );
     s.vm.set_var(Vm::GLOBAL_ENV, "i64_for_seq".to_owned(), i64_for_seq);
@@ -2744,6 +2766,7 @@ fn exhaust_all_remaining_eval_branches() -> RookResult<()> {
 
     let min_cross_seq = RVal::CompactSeq(
         CompactSeqDesc::seq_int(-2_147_483_647, -2_147_483_649, -1)?,
+        CompactSeqMode::Integer,
         Rc::new(RAttrs::default()),
     );
     s.vm.set_var(Vm::GLOBAL_ENV, "min_cross_seq".to_owned(), min_cross_seq);
@@ -2751,6 +2774,7 @@ fn exhaust_all_remaining_eval_branches() -> RookResult<()> {
 
     let min_i32_for_seq = RVal::CompactSeq(
         CompactSeqDesc::seq_int(-2_147_483_647, -2_147_483_649, -1)?,
+        CompactSeqMode::Integer,
         Rc::new(RAttrs::default()),
     );
     s.vm.set_var(
@@ -2762,6 +2786,7 @@ fn exhaust_all_remaining_eval_branches() -> RookResult<()> {
 
     let i32_min_for_seq = RVal::CompactSeq(
         CompactSeqDesc::seq_int(i64::from(i32::MIN), i64::from(i32::MIN) + 1, 1)?,
+        CompactSeqMode::Integer,
         Rc::new(RAttrs::default()),
     );
     s.vm.set_var(

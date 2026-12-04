@@ -1,15 +1,48 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-//! Clean-room R numerical & statistical benchmark runner and `-O3` optimization verifier (`rook-bench`).
+//! Clean-room R benchmark runner, `-O3` audit, and differential GNU R harness (`rook-bench`).
 //!
-//! Executes the clean-room `benches/*.R` suite (Mandelbrot, N-body, dense matrix operations,
-//! Monte Carlo simulation, bootstrap resampling, grouped vector reductions, and `S3` dispatch
-//! microbenchmarks) and mechanically verifies `rook -O3` AOT/JIT speedups and memory allocation
-//! reductions:
-//! 1. **Elemental loop fusion** (`hlrir.elemental` producer-consumer chains fused into 1 loop).
-//! 2. **Zero-allocation compact ranges** (`O(1)` `CompactSeqDesc` without vector allocation).
-//! 3. **Copy-On-Modify (`COW`) in-place updates** (`in_place=true` across loop `iter_args` + `0` copies).
-//! 4. **`no_na` SIMD loops & native `-O0` vs `-O3` AOT/JIT codegen** (`vector<4xf64>`, `<4 x double>`,
-//!    buffer allocation halving, and in-process `JitEngine` `Fma` fast-path execution).
+//! Provides two complementary benchmark modes:
+//! 1. **`rook-bench run-all`**: Offline evaluation of `benches/*.R` in `RSession` plus mechanical
+//!    verification of `rook -O3` loop fusion, `O(1)` `CompactSeqDesc` ranges, single-owner `COW`
+//!    in-place updates, and `<4 x double>` `no_na` `SIMD` vectorization.
+//! 2. **`rook-bench compare`**: Head-to-head differential parity and `hyperfine` telemetry comparing
+//!    `rook build -O2` and `rook build -O3` against the official GNU R `4.x` bytecode compiler
+//!    (`compiler::cmpfile(..., options = list(optimize = 3L))` + `compiler::loadcmp(...)`),
+//!    surgically updating the live Markdown table inside `BENCHMARKS.md`.
+
+/// Command-line argument parser for `rook-bench` (`run-all` and `compare`).
+pub mod cli;
+/// Differential GNU R `4.x` vs. `rook` (`-O2` / `-O3`) parity and `hyperfine` runner.
+pub mod compare;
+/// Lossless 128-bit fixed-point `hyperfine` v1/v2 `JSON` telemetry parser.
+pub mod json;
+/// `GitHub`-Flavored Markdown comparison table formatter and surgical `BENCHMARKS.md` splicer.
+pub mod markdown;
+/// Hexagonal filesystem, subprocess, and `PATH` discovery ports.
+pub mod ports;
+/// Strongly typed benchmark domain primitives and measurement records.
+pub mod types;
+
+pub use cli::parse_bench_cli;
+pub use compare::{
+    benchmark_subprocess_env, collect_filtered_workloads, probe_official_r_version,
+    run_comparative_benchmarks,
+};
+pub use json::{parse_hyperfine_json, parse_scaled_u64};
+pub use markdown::{
+    BENCHMARK_TABLE_END, BENCHMARK_TABLE_START, format_duration_ms, format_kib, format_mib,
+    format_speed_ratio, render_benchmark_table, splice_benchmark_table,
+    split_benchmark_table_markers, upsert_benchmark_table_in_markdown,
+};
+pub use ports::{
+    BenchCommandOutput, BenchCommandSpec, BenchFsPort, BenchProcessPort, OsBenchProcessRunner,
+    StdBenchFs, ToolDiscoveryEnv,
+};
+pub use types::{
+    BenchSubcommand, BenchmarkCliArgs, BenchmarkWorkloadRow, ByteCount, CompilerModeMetrics,
+    DurationMicros, MeasuredRuns, ProcessExitStatus, RCompilerVersion, SampleStats, WarmupRuns,
+    WorkloadStem,
+};
 
 use rook_codegen::{
     AotCompiler, CodegenContext, ElementalKernelOp, JitEngine, JitExecOutcome, LlvmToolDriver,
@@ -448,7 +481,51 @@ pub fn run_benchmark_suite(
     Ok(BenchSuiteSummary { cases, opt_audit })
 }
 
-/// Parses CLI arguments (`run-all [workspace_root]`) and executes the benchmark and `-O3` suite.
+/// Parses CLI arguments (`run-all` or `compare`) and executes against injected hexagonal ports.
+///
+/// # Arguments
+/// * `args` - Raw CLI arguments including `argv[0]`.
+/// * `default_root` - Default workspace root when omitted on the CLI.
+/// * `llvm_driver` - Toolchain backend used by `run-all` `-O3` assembly verification.
+/// * `env` - [`ToolDiscoveryEnv`] used by `compare` binary lookup.
+/// * `fs` - [`BenchFsPort`] filesystem implementation used by `compare`.
+/// * `runner` - [`BenchProcessPort`] subprocess implementation used by `compare`.
+///
+/// # Returns
+/// Formatted summary text for the completed subcommand.
+///
+/// # Errors
+/// Propagates CLI validation, suite execution, parity mismatch, I/O, or `hyperfine` errors.
+pub fn run_bench_cli_with_ports(
+    args: &[String],
+    default_root: &Path,
+    llvm_driver: &dyn LlvmToolDriver,
+    env: &ToolDiscoveryEnv,
+    fs: &dyn BenchFsPort,
+    runner: &dyn BenchProcessPort,
+) -> RookResult<String> {
+    match parse_bench_cli(args, default_root)? {
+        BenchSubcommand::RunAll { workspace_root } => {
+            let summary = run_benchmark_suite(&workspace_root, llvm_driver)?;
+            Ok(format!(
+                "rook-bench ok: {} R benchmarks passed; elemental fusion {}->{}, loops {}->{}, compact_o1={}, cow_inplace={}, o3_simd={}",
+                summary.cases.len(),
+                summary.opt_audit.unopt_elemental_kernels,
+                summary.opt_audit.fused_elemental_kernels,
+                summary.opt_audit.o0_kernel_loops,
+                summary.opt_audit.o3_kernel_loops,
+                summary.opt_audit.compact_range_zero_alloc,
+                summary.opt_audit.cow_in_place_verified,
+                summary.opt_audit.o3_simd_verified,
+            ))
+        }
+        BenchSubcommand::Compare(cmp_args) => {
+            run_comparative_benchmarks(&cmp_args, env, fs, runner)
+        }
+    }
+}
+
+/// Parses CLI arguments (`run-all` or `compare`) and executes against host OS ports.
 ///
 /// # Arguments
 /// * `args` - Raw CLI arguments including `argv[0]`.
@@ -456,36 +533,24 @@ pub fn run_benchmark_suite(
 /// * `llvm_driver` - Toolchain backend implementation.
 ///
 /// # Returns
-/// Formatted summary line describing passed benchmarks and `-O3` optimization metrics.
+/// Formatted summary line describing passed benchmarks or comparative table updates.
 ///
 /// # Errors
-/// Returns [`RookError::ToolQualityGate`] on invalid CLI usage or propagates suite failures.
+/// Returns [`RookError`] on invalid CLI usage or propagates suite failures.
 pub fn run_bench_cli(
     args: &[String],
     default_root: &Path,
     llvm_driver: &dyn LlvmToolDriver,
 ) -> RookResult<String> {
-    if args.get(1).map(String::as_str) != Some("run-all") {
-        return Err(RookError::ToolQualityGate {
-            tool: "rook-bench",
-            message: "usage: rook-bench run-all [workspace_root]".to_owned(),
-        });
-    }
-    let root = args
-        .get(2)
-        .map_or_else(|| default_root.to_path_buf(), PathBuf::from);
-    let summary = run_benchmark_suite(&root, llvm_driver)?;
-    Ok(format!(
-        "rook-bench ok: {} R benchmarks passed; elemental fusion {}->{}, loops {}->{}, compact_o1={}, cow_inplace={}, o3_simd={}",
-        summary.cases.len(),
-        summary.opt_audit.unopt_elemental_kernels,
-        summary.opt_audit.fused_elemental_kernels,
-        summary.opt_audit.o0_kernel_loops,
-        summary.opt_audit.o3_kernel_loops,
-        summary.opt_audit.compact_range_zero_alloc,
-        summary.opt_audit.cow_in_place_verified,
-        summary.opt_audit.o3_simd_verified,
-    ))
+    let env = ToolDiscoveryEnv::from_host_path();
+    run_bench_cli_with_ports(
+        args,
+        default_root,
+        llvm_driver,
+        &env,
+        &StdBenchFs,
+        &OsBenchProcessRunner,
+    )
 }
 
 /// Top-level CLI entrypoint converting [`run_bench_cli`] into [`ExitCode`].

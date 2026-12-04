@@ -4,6 +4,10 @@
 //! Uses `std::rc::Rc` reference counting so `Rc::strong_count == 1` enables zero-copy in-place
 //! updates (`0` COW copies) while `strong_count > 1` triggers exact Copy-On-Modify cloning.
 
+use crate::fast_plan::{
+    BaseGuardEpoch, ClosurePurityTier, CompiledClosurePlan, classify_closure_purity,
+    compile_closure_plan,
+};
 use rook_core::{RComplex, RDouble, RInteger, RLogical};
 use rook_error::{RookError, RookResult};
 use rook_rt::CompactSeqDesc;
@@ -191,6 +195,51 @@ pub struct ClosureVal {
     pub body: RVal,
     /// Enclosing lexical environment arena identifier.
     pub env_id: u32,
+    /// Static NSE/introspection purity classification enabling zero-promise eager actual binding.
+    pub purity_tier: ClosurePurityTier,
+    /// Optional ahead-of-time compiled flat register bytecode plan (`None` when NSE/dynamic).
+    pub fast_plan: Option<Rc<CompiledClosurePlan>>,
+}
+
+impl ClosureVal {
+    /// Constructs a [`ClosureVal`], classifies its [`ClosurePurityTier`], and compiles its
+    /// [`CompiledClosurePlan`] when defined in `.GlobalEnv` at [`BaseGuardEpoch::INITIAL`].
+    ///
+    /// # Arguments
+    /// * `id` - Monotonic closure identifier.
+    /// * `params` - Ordered formal parameter specifications.
+    /// * `body` - Unevaluated homoiconic body expression.
+    /// * `env_id` - Enclosing lexical environment id.
+    /// * `epoch` - Current [`BaseGuardEpoch`].
+    ///
+    /// # Returns
+    /// Initialized [`ClosureVal`].
+    #[must_use]
+    pub fn new(
+        id: u32,
+        params: Vec<FormalSpec>,
+        body: RVal,
+        env_id: u32,
+        epoch: BaseGuardEpoch,
+    ) -> Self {
+        let purity_tier = classify_closure_purity(&params, &body);
+        let fast_plan = if env_id == 2
+            && epoch == BaseGuardEpoch::INITIAL
+            && purity_tier == ClosurePurityTier::EligibleFastPlan
+        {
+            compile_closure_plan(&params, &body, epoch)
+        } else {
+            None
+        };
+        Self {
+            id,
+            params,
+            body,
+            env_id,
+            purity_tier,
+            fast_plan,
+        }
+    }
 }
 
 /// Reference-counted S4 formal instance (`isS4(x) == TRUE`).
@@ -200,6 +249,39 @@ pub struct S4Box {
     pub class_name: String,
     /// Named slot values (`slot(x, name)` / `x@name`).
     pub slots: BTreeMap<String, RVal>,
+}
+
+/// Element storage mode of a zero-allocation [`RVal::CompactSeq`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompactSeqMode {
+    /// 32-bit R `integer` mode (`typeof == "integer"`).
+    Integer,
+    /// Coerced IEEE-754 R `double` mode (`typeof == "double"`, e.g. `as.numeric(a:b)`).
+    Double,
+}
+
+/// Materializes a [`CompactSeqDesc`] into dense [`AtomicStorage`] matching `mode`.
+///
+/// # Arguments
+/// * `seq` - Compact arithmetic sequence descriptor.
+/// * `mode` - Target [`CompactSeqMode`] (`Integer` or `Double`).
+///
+/// # Returns
+/// Materialized [`AtomicStorage::Integer`] or [`AtomicStorage::Double`].
+///
+/// # Errors
+/// Returns [`RookError::Runtime`] if the sequence exceeds materialization bounds.
+pub fn materialize_compact_storage(
+    seq: &CompactSeqDesc,
+    mode: CompactSeqMode,
+) -> RookResult<AtomicStorage> {
+    match mode {
+        CompactSeqMode::Integer => seq
+            .materialize_i32()
+            .map(AtomicStorage::Integer)
+            .ok_or_else(|| rt_err("sequence too long to materialize")),
+        CompactSeqMode::Double => seq.materialize_f64().map(AtomicStorage::Double),
+    }
 }
 
 /// Unified R 4.x runtime value (`SEXP` equivalent with zero `unsafe` pointer casts).
@@ -219,10 +301,12 @@ pub enum RVal {
         /// Shared/unique atomic vector allocation.
         Rc<VecBox>,
     ),
-    /// `O(1)` compact integer arithmetic sequence (`1L:1000000000L`) with optional attributes.
+    /// `O(1)` compact arithmetic sequence (`1L:1000000000L` or `as.numeric(1L:100000000L)`).
     CompactSeq(
         /// Arithmetic progression descriptor.
         CompactSeqDesc,
+        /// Logical element storage mode (`Integer` vs `Double`).
+        CompactSeqMode,
         /// Optional attributes (`names`, `dim`, `class`, etc.).
         Rc<RAttrs>,
     ),
@@ -481,7 +565,8 @@ impl RVal {
             Self::Null => "NULL",
             Self::MissingArg | Self::Symbol(_) => "symbol",
             Self::Atomic(vb) => vb.storage.typeof_str(),
-            Self::CompactSeq(_, _) => "integer",
+            Self::CompactSeq(_, CompactSeqMode::Integer, _) => "integer",
+            Self::CompactSeq(_, CompactSeqMode::Double, _) => "double",
             Self::List(lb) => {
                 if lb.is_expr_vec {
                     "expression"
@@ -513,7 +598,7 @@ impl RVal {
             | Self::Env(_)
             | Self::S4(_) => 1,
             Self::Atomic(vb) => u64::try_from(vb.storage.len()).unwrap_or(u64::MAX),
-            Self::CompactSeq(seq, _) => seq.len(),
+            Self::CompactSeq(seq, ..) => seq.len(),
             Self::List(lb) => u64::try_from(lb.elems.len()).unwrap_or(u64::MAX),
             Self::Call(lc) => u64::try_from(lc.args.len()).unwrap_or(0).saturating_add(1),
         }
@@ -527,7 +612,7 @@ impl RVal {
     pub fn attrs(&self) -> Option<&RAttrs> {
         match self {
             Self::Atomic(vb) => Some(&vb.attrs),
-            Self::CompactSeq(_, a) => Some(a.as_ref()),
+            Self::CompactSeq(_, _, a) => Some(a.as_ref()),
             Self::List(lb) => Some(&lb.attrs),
             Self::Call(lc) => Some(&lc.attrs),
             Self::Null
@@ -572,7 +657,7 @@ impl RVal {
                 }
                 Ok(&mut Rc::make_mut(rc).attrs)
             }
-            Self::CompactSeq(_, rc) => {
+            Self::CompactSeq(_, _, rc) => {
                 if Rc::strong_count(rc) > 1 {
                     *cow_copies = cow_copies.saturating_add(1);
                 }
@@ -612,13 +697,11 @@ impl RVal {
     /// # Errors
     /// Returns [`RookError::Runtime`] if `self` is not an atomic vector or compact sequence.
     pub fn make_atomic_mut(&mut self, cow_copies: &mut u64) -> RookResult<&mut VecBox> {
-        if let Self::CompactSeq(seq, attrs) = self {
-            let ints = seq
-                .materialize_i32()
-                .ok_or_else(|| rt_err("sequence too long to materialize"))?;
+        if let Self::CompactSeq(seq, mode, attrs) = self {
+            let storage = materialize_compact_storage(seq, *mode)?;
             let cloned_attrs = (**attrs).clone();
             *self = Self::Atomic(Rc::new(VecBox {
-                storage: AtomicStorage::Integer(ints),
+                storage,
                 attrs: cloned_attrs,
             }));
         }
@@ -632,7 +715,7 @@ impl RVal {
             Self::Null
             | Self::MissingArg
             | Self::Symbol(_)
-            | Self::CompactSeq(_, _)
+            | Self::CompactSeq(..)
             | Self::List(_)
             | Self::Call(_)
             | Self::Closure(_)

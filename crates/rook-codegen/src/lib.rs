@@ -23,7 +23,11 @@ pub mod llvm_ir;
 /// Upstream MLIR dialect IR, `RIR` lowering, optimization passes, and printer.
 pub mod mlir;
 
-pub use aot::{AotCompiler, ClangToolDriver, LlvmToolDriver};
+pub use aot::{
+    AotCompiler, ClangToolDriver, LinkerStripPolicy, LlvmToolDriver,
+    build_self_contained_driver_ll, extract_link_dir_from_ir, extract_triple_from_ir,
+    locate_driver_shared_lib_dir, resolve_clang_toolchain,
+};
 pub use context::{CodegenContext, MlirDialect, OptLevel, TargetConfig, codegen_err};
 pub use jit::{JitCompiledModule, JitEngine, JitExecOutcome, RuntimeSymbol};
 pub use llvm_ir::translate_mlir_to_llvm_ir;

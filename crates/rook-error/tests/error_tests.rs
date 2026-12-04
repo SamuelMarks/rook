@@ -347,6 +347,13 @@ fn backend_runtime_and_tool_error_variants_cover_all_arms() -> RookResult<()> {
             false,
         ),
         (
+            RookError::AotBundleCorrupt {
+                reason: "bad checksum".into(),
+            },
+            "E0501",
+            false,
+        ),
+        (
             RookError::Runtime {
                 message: "unbound".into(),
                 span: Some(span),
@@ -406,4 +413,49 @@ fn backend_runtime_and_tool_error_variants_cover_all_arms() -> RookResult<()> {
 
     let empty_lbl = render_span_label(&SpanLabel::primary(span, ""), &mock);
     ensure(empty_lbl.contains("^^^"), "empty message primary carets")
+}
+
+/// Verifies differential benchmarking variants (`E0703`..`E0706`) of [`RookError`].
+#[test]
+fn benchmark_error_variants_cover_all_arms() -> RookResult<()> {
+    let mock = MockSource {
+        file: FileId::MIN,
+        name: "bench.R",
+        text: "print(1L)",
+    };
+    let batch = vec![
+        (
+            RookError::BenchmarkCliUsage {
+                message: "missing flag".into(),
+            },
+            "E0703",
+            false,
+        ),
+        (
+            RookError::BenchmarkJsonParse {
+                context: "run.json".into(),
+                message: "bad median".into(),
+            },
+            "E0704",
+            false,
+        ),
+        (
+            RookError::BenchmarkProcessFailed {
+                binary: PathBuf::from("Rscript"),
+                exit_code: 1,
+                stderr: "boom".into(),
+            },
+            "E0705",
+            false,
+        ),
+        (
+            RookError::BenchmarkParityMismatch {
+                workload_path: PathBuf::from("01_mandelbrot.R"),
+                details: "stdout differed".into(),
+            },
+            "E0706",
+            false,
+        ),
+    ];
+    verify_error_batch(&batch, &mock)
 }

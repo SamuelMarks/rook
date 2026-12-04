@@ -109,7 +109,8 @@ fn eval_complex_op(op: &str, a: RComplex, b: RComplex) -> RookResult<RComplex> {
 fn numeric_rank(val: &RVal) -> Option<CoerceRank> {
     match val {
         RVal::Null => Some(CoerceRank::Null),
-        RVal::CompactSeq(_, _) => Some(CoerceRank::Integer),
+        RVal::CompactSeq(_, crate::value::CompactSeqMode::Integer, _) => Some(CoerceRank::Integer),
+        RVal::CompactSeq(_, crate::value::CompactSeqMode::Double, _) => Some(CoerceRank::Double),
         RVal::Atomic(vb) => match &vb.storage {
             AtomicStorage::Logical(_) => Some(CoerceRank::Logical),
             AtomicStorage::Integer(_) => Some(CoerceRank::Integer),
@@ -126,6 +127,455 @@ fn numeric_rank(val: &RVal) -> Option<CoerceRank> {
         | RVal::Env(_)
         | RVal::S4(_) => None,
     }
+}
+
+/// Returns `Some(&[RDouble])` when `val` is a non-empty, attribute-free `Double` atomic vector.
+///
+/// # Arguments
+/// * `val` - Candidate [`RVal`].
+///
+/// # Returns
+/// Borrowed non-empty [`RDouble`] slice when eligible.
+fn unattributed_dbl_slice(val: &RVal) -> Option<&[RDouble]> {
+    let RVal::Atomic(vb) = val else {
+        return None;
+    };
+    if !vb.attrs.is_completely_empty() {
+        return None;
+    }
+    let AtomicStorage::Double(s) = &vb.storage else {
+        return None;
+    };
+    (!s.is_empty()).then_some(s.as_slice())
+}
+
+/// Returns `Some(&mut Vec<RDouble>)` when `val` is a uniquely owned (`Rc::strong_count == 1`),
+/// non-empty, attribute-free `Double` atomic vector.
+///
+/// # Arguments
+/// * `val` - Mutable [`RVal`].
+///
+/// # Returns
+/// Mutable `Vec<RDouble>` reference when in-place reuse is safe.
+#[must_use]
+pub fn unique_unattributed_dbl_mut(val: &mut RVal) -> Option<&mut Vec<RDouble>> {
+    let RVal::Atomic(rc) = val else {
+        return None;
+    };
+    let vb = Rc::get_mut(rc)?;
+    if !vb.attrs.is_completely_empty() {
+        return None;
+    }
+    let AtomicStorage::Double(v) = &mut vb.storage else {
+        return None;
+    };
+    (!v.is_empty()).then_some(v)
+}
+
+/// Returns `Some(&[RInteger])` when `val` is a non-empty, attribute-free `Integer` atomic vector.
+///
+/// # Arguments
+/// * `val` - Candidate [`RVal`].
+///
+/// # Returns
+/// Borrowed non-empty [`RInteger`] slice when eligible.
+fn unattributed_int_slice(val: &RVal) -> Option<&[RInteger]> {
+    let RVal::Atomic(vb) = val else {
+        return None;
+    };
+    if !vb.attrs.is_completely_empty() {
+        return None;
+    }
+    let AtomicStorage::Integer(s) = &vb.storage else {
+        return None;
+    };
+    (!s.is_empty()).then_some(s.as_slice())
+}
+
+/// Returns `Some(&mut Vec<RInteger>)` when `val` is a uniquely owned (`Rc::strong_count == 1`),
+/// non-empty, attribute-free `Integer` atomic vector.
+///
+/// # Arguments
+/// * `val` - Mutable [`RVal`].
+///
+/// # Returns
+/// Mutable `Vec<RInteger>` reference when in-place reuse is safe.
+#[must_use]
+pub fn unique_unattributed_int_mut(val: &mut RVal) -> Option<&mut Vec<RInteger>> {
+    let RVal::Atomic(rc) = val else {
+        return None;
+    };
+    let vb = Rc::get_mut(rc)?;
+    if !vb.attrs.is_completely_empty() {
+        return None;
+    }
+    let AtomicStorage::Integer(v) = &mut vb.storage else {
+        return None;
+    };
+    (!v.is_empty()).then_some(v)
+}
+
+/// Evaluates a single-lane `RDouble` `+`, `-`, `*`, or `/` operation preserving `NA_real_` (`1954`) > `NaN`.
+///
+/// # Arguments
+/// * `op` - One of `"+"`, `"-"`, `"*"`, or `"/"`.
+/// * `a` - Left [`RDouble`].
+/// * `b` - Right [`RDouble`].
+///
+/// # Returns
+/// Resulting [`RDouble`].
+#[inline]
+fn apply_fast_f64_op(op: &str, a: RDouble, b: RDouble) -> RDouble {
+    match op {
+        "+" => a.r_add(b),
+        "-" => a.r_sub(b),
+        "*" => a.r_mul(b),
+        _ => a.r_div(b),
+    }
+}
+
+/// Evaluates a single-lane checked `RInteger` `+`, `-`, or `*` operation.
+///
+/// # Arguments
+/// * `op` - One of `"+"`, `"-"`, or `"*"`.
+/// * `a` - Left [`RInteger`].
+/// * `b` - Right [`RInteger`].
+///
+/// # Returns
+/// Pair of resulting [`RInteger`] and [`IntegerOverflow`] flag.
+#[inline]
+fn apply_fast_i32_op(op: &str, a: RInteger, b: RInteger) -> (RInteger, IntegerOverflow) {
+    match op {
+        "+" => a.checked_r_add(b),
+        "-" => a.checked_r_sub(b),
+        _ => a.checked_r_mul(b),
+    }
+}
+
+/// Attempts zero-allocation in-place or single-pass unattributed `Double` arithmetic for `+`, `-`, `*`, `/`, and scalar `%%`.
+///
+/// # Arguments
+/// * `op` - Operator (`"+"`, `"-"`, `"*"`, `"/"`, or `"%%"`).
+/// * `lhs` - Owned left [`RVal`].
+/// * `rhs` - Owned right [`RVal`].
+/// * `warns` - Warning accumulator.
+///
+/// # Returns
+/// `Ok(RVal)` on fast-path completion, or `Err((lhs, rhs))` to delegate to general fallback.
+///
+/// # Errors
+/// Returns `Err((lhs, rhs))` unchanged when the inputs require general coercion or recycling.
+fn try_eval_double_owned(
+    op: &str,
+    mut lhs: RVal,
+    mut rhs: RVal,
+    warns: &mut Vec<&'static str>,
+) -> Result<RVal, (RVal, RVal)> {
+    let (Some(lv_peek), Some(rv_peek)) =
+        (unattributed_dbl_slice(&lhs), unattributed_dbl_slice(&rhs))
+    else {
+        return Err((lhs, rhs));
+    };
+    let (n1, n2) = (lv_peek.len(), rv_peek.len());
+
+    if op == "%%" {
+        if n1 != 1 || n2 != 1 {
+            return Err((lhs, rhs));
+        }
+        let a = lv_peek.first().copied().unwrap_or(RDouble::NA);
+        let b = rv_peek.first().copied().unwrap_or(RDouble::NA);
+        let res = RDouble::from_raw_bits(rook_rt_f64_mod(a.to_bits(), b.to_bits()));
+        if !a.is_na_or_nan() && !b.is_na_or_nan() && res.is_nan_not_na() {
+            warns.push(NAN_PRODUCED_WARNING);
+        }
+        if let Some(lv_mut) = unique_unattributed_dbl_mut(&mut lhs) {
+            let _ = lv_mut.first_mut().map(|slot| *slot = res);
+            return Ok(lhs);
+        }
+        return Ok(RVal::scalar_dbl(res));
+    }
+
+    if !matches!(op, "+" | "-" | "*" | "/") || (n1 != n2 && n1 != 1 && n2 != 1) {
+        return Err((lhs, rhs));
+    }
+
+    if (n1 == n2 || n2 == 1)
+        && let Some(lv_mut) = unique_unattributed_dbl_mut(&mut lhs)
+    {
+        let rv = unattributed_dbl_slice(&rhs).unwrap_or_default();
+        if n2 == 1 {
+            let b0 = rv.first().copied().unwrap_or(RDouble::NA);
+            for slot in lv_mut.iter_mut() {
+                *slot = apply_fast_f64_op(op, *slot, b0);
+            }
+        } else {
+            for (slot, &b) in lv_mut.iter_mut().zip(rv.iter()) {
+                *slot = apply_fast_f64_op(op, *slot, b);
+            }
+        }
+        return Ok(lhs);
+    }
+
+    if (n1 == n2 || n1 == 1)
+        && let Some(rv_mut) = unique_unattributed_dbl_mut(&mut rhs)
+    {
+        let lv = unattributed_dbl_slice(&lhs).unwrap_or_default();
+        if n1 == 1 {
+            let a0 = lv.first().copied().unwrap_or(RDouble::NA);
+            for slot in rv_mut.iter_mut() {
+                *slot = apply_fast_f64_op(op, a0, *slot);
+            }
+        } else {
+            for (&a, slot) in lv.iter().zip(rv_mut.iter_mut()) {
+                *slot = apply_fast_f64_op(op, a, *slot);
+            }
+        }
+        return Ok(rhs);
+    }
+
+    let lv = unattributed_dbl_slice(&lhs).unwrap_or_default();
+    let rv = unattributed_dbl_slice(&rhs).unwrap_or_default();
+    let out_len = n1.max(n2);
+    let mut out = Vec::with_capacity(out_len);
+    for idx in 0..out_len {
+        let a = lv
+            .get(if n1 == 1 { 0 } else { idx })
+            .copied()
+            .unwrap_or(RDouble::NA);
+        let b = rv
+            .get(if n2 == 1 { 0 } else { idx })
+            .copied()
+            .unwrap_or(RDouble::NA);
+        out.push(apply_fast_f64_op(op, a, b));
+    }
+    Ok(RVal::dbl_vec(out))
+}
+
+/// Attempts zero-allocation in-place unattributed `Integer` arithmetic for `+`, `-`, `*`.
+///
+/// # Arguments
+/// * `op` - Operator (`"+"`, `"-"`, or `"*"`).
+/// * `lhs` - Owned left [`RVal`].
+/// * `rhs` - Owned right [`RVal`].
+/// * `warns` - Warning accumulator.
+///
+/// # Returns
+/// `Ok(RVal)` on fast-path completion, or `Err((lhs, rhs))` to delegate to general fallback.
+///
+/// # Errors
+/// Returns `Err((lhs, rhs))` unchanged when the inputs require general coercion or recycling.
+fn try_eval_integer_owned(
+    op: &str,
+    mut lhs: RVal,
+    mut rhs: RVal,
+    warns: &mut Vec<&'static str>,
+) -> Result<RVal, (RVal, RVal)> {
+    if !matches!(op, "+" | "-" | "*") {
+        return Err((lhs, rhs));
+    }
+    let (Some(lv_peek), Some(rv_peek)) =
+        (unattributed_int_slice(&lhs), unattributed_int_slice(&rhs))
+    else {
+        return Err((lhs, rhs));
+    };
+    let (n1, n2) = (lv_peek.len(), rv_peek.len());
+    if n1 != n2 && n1 != 1 && n2 != 1 {
+        return Err((lhs, rhs));
+    }
+
+    if (n1 == n2 || n2 == 1)
+        && let Some(lv_mut) = unique_unattributed_int_mut(&mut lhs)
+    {
+        let rv = unattributed_int_slice(&rhs).unwrap_or_default();
+        let mut overflowed = false;
+        for (idx, slot) in lv_mut.iter_mut().enumerate() {
+            let b = rv
+                .get(if n2 == 1 { 0 } else { idx })
+                .copied()
+                .unwrap_or(RInteger::NA);
+            let (res, ov) = apply_fast_i32_op(op, *slot, b);
+            if ov == IntegerOverflow::OverflowToNa {
+                overflowed = true;
+            }
+            *slot = res;
+        }
+        if overflowed {
+            warns.push(INT_OVERFLOW_WARNING);
+        }
+        return Ok(lhs);
+    }
+
+    if (n1 == n2 || n1 == 1)
+        && let Some(rv_mut) = unique_unattributed_int_mut(&mut rhs)
+    {
+        let lv = unattributed_int_slice(&lhs).unwrap_or_default();
+        let mut overflowed = false;
+        for (idx, slot) in rv_mut.iter_mut().enumerate() {
+            let a = lv
+                .get(if n1 == 1 { 0 } else { idx })
+                .copied()
+                .unwrap_or(RInteger::NA);
+            let (res, ov) = apply_fast_i32_op(op, a, *slot);
+            if ov == IntegerOverflow::OverflowToNa {
+                overflowed = true;
+            }
+            *slot = res;
+        }
+        if overflowed {
+            warns.push(INT_OVERFLOW_WARNING);
+        }
+        return Ok(rhs);
+    }
+
+    Err((lhs, rhs))
+}
+
+/// Evaluates vectorized binary arithmetic consuming owned `lhs` and `rhs` so uniquely owned
+/// (`Rc::strong_count == 1`) unattributed `Double` / `Integer` buffers are reused **in place**.
+///
+/// # Arguments
+/// * `op` - Arithmetic operator symbol (`"+"`, `"-"`, `"*"`, `"/"`, `"^"`, `"%%"`, `"%/%"`).
+/// * `lhs` - Owned left [`RVal`].
+/// * `rhs` - Owned right [`RVal`].
+/// * `warns` - Warning accumulator.
+///
+/// # Returns
+/// Resulting [`RVal`] with propagated attributes.
+///
+/// # Errors
+/// Propagates non-numeric or non-conformable array errors from [`eval_binary_arith`].
+pub fn eval_binary_arith_owned(
+    op: &str,
+    lhs: RVal,
+    rhs: RVal,
+    warns: &mut Vec<&'static str>,
+) -> RookResult<RVal> {
+    let (lhs, rhs) = match try_eval_double_owned(op, lhs, rhs, warns) {
+        Ok(res) => return Ok(res),
+        Err(pair) => pair,
+    };
+    let (lhs, rhs) = match try_eval_integer_owned(op, lhs, rhs, warns) {
+        Ok(res) => return Ok(res),
+        Err(pair) => pair,
+    };
+    eval_binary_arith(op, &lhs, &rhs, warns)
+}
+
+/// Evaluates fused multiply-add (`a * b + c`) in a single pass using `f64::mul_add` and in-place
+/// `Rc::get_mut` buffer reuse whenever `a`, `b`, and `c` are unattributed `no_na` `Double` vectors/scalars.
+///
+/// Falls back transparently to `(a * b) + c` via [`eval_binary_arith_owned`] when any operand has
+/// attributes, non-`Double` storage, unequal recycling lengths, or `NA`/`NaN` values.
+///
+/// # Arguments
+/// * `a` - First multiplicative [`RVal`].
+/// * `b` - Second multiplicative [`RVal`].
+/// * `c` - Additive [`RVal`].
+/// * `warns` - Warning accumulator.
+///
+/// # Returns
+/// Resulting [`RVal`].
+///
+/// # Errors
+/// Propagates non-numeric or non-conformable errors from [`eval_binary_arith_owned`].
+pub fn eval_fma_owned(
+    mut a: RVal,
+    mut b: RVal,
+    mut c: RVal,
+    warns: &mut Vec<&'static str>,
+) -> RookResult<RVal> {
+    let eligible_dims = match (
+        unattributed_dbl_slice(&a),
+        unattributed_dbl_slice(&b),
+        unattributed_dbl_slice(&c),
+    ) {
+        (Some(sa), Some(sb), Some(sc))
+            if !sa.iter().any(|d| d.is_na_or_nan())
+                && !sb.iter().any(|d| d.is_na_or_nan())
+                && !sc.iter().any(|d| d.is_na_or_nan()) =>
+        {
+            let out_len = sa.len().max(sb.len()).max(sc.len());
+            let compat = (sa.len() == out_len || sa.len() == 1)
+                && (sb.len() == out_len || sb.len() == 1)
+                && (sc.len() == out_len || sc.len() == 1);
+            compat.then_some((sa.len(), sb.len(), sc.len(), out_len))
+        }
+        _ => None,
+    };
+
+    if let Some((la, lb, lc, out_len)) = eligible_dims {
+        if la == out_len
+            && let Some(sa_mut) = unique_unattributed_dbl_mut(&mut a)
+        {
+            let sb = unattributed_dbl_slice(&b).unwrap_or_default();
+            let sc = unattributed_dbl_slice(&c).unwrap_or_default();
+            for (idx, slot) in sa_mut.iter_mut().enumerate() {
+                let vb = sb
+                    .get(if lb == 1 { 0 } else { idx })
+                    .map_or(0.0, |d| d.to_f64());
+                let vc = sc
+                    .get(if lc == 1 { 0 } else { idx })
+                    .map_or(0.0, |d| d.to_f64());
+                *slot = RDouble::from_f64(slot.to_f64().mul_add(vb, vc));
+            }
+            return Ok(a);
+        }
+
+        if lb == out_len
+            && let Some(sb_mut) = unique_unattributed_dbl_mut(&mut b)
+        {
+            let sa = unattributed_dbl_slice(&a).unwrap_or_default();
+            let sc = unattributed_dbl_slice(&c).unwrap_or_default();
+            for (idx, slot) in sb_mut.iter_mut().enumerate() {
+                let va = sa
+                    .get(if la == 1 { 0 } else { idx })
+                    .map_or(0.0, |d| d.to_f64());
+                let vc = sc
+                    .get(if lc == 1 { 0 } else { idx })
+                    .map_or(0.0, |d| d.to_f64());
+                *slot = RDouble::from_f64(va.mul_add(slot.to_f64(), vc));
+            }
+            return Ok(b);
+        }
+
+        if lc == out_len
+            && let Some(sc_mut) = unique_unattributed_dbl_mut(&mut c)
+        {
+            let sa = unattributed_dbl_slice(&a).unwrap_or_default();
+            let sb = unattributed_dbl_slice(&b).unwrap_or_default();
+            for (idx, slot) in sc_mut.iter_mut().enumerate() {
+                let va = sa
+                    .get(if la == 1 { 0 } else { idx })
+                    .map_or(0.0, |d| d.to_f64());
+                let vb = sb
+                    .get(if lb == 1 { 0 } else { idx })
+                    .map_or(0.0, |d| d.to_f64());
+                *slot = RDouble::from_f64(va.mul_add(vb, slot.to_f64()));
+            }
+            return Ok(c);
+        }
+
+        let sa = unattributed_dbl_slice(&a).unwrap_or_default();
+        let sb = unattributed_dbl_slice(&b).unwrap_or_default();
+        let sc = unattributed_dbl_slice(&c).unwrap_or_default();
+        let mut out = Vec::with_capacity(out_len);
+        for idx in 0..out_len {
+            let va = sa
+                .get(if la == 1 { 0 } else { idx })
+                .map_or(0.0, |d| d.to_f64());
+            let vb = sb
+                .get(if lb == 1 { 0 } else { idx })
+                .map_or(0.0, |d| d.to_f64());
+            let vc = sc
+                .get(if lc == 1 { 0 } else { idx })
+                .map_or(0.0, |d| d.to_f64());
+            out.push(RDouble::from_f64(va.mul_add(vb, vc)));
+        }
+        return Ok(RVal::dbl_vec(out));
+    }
+
+    let prod = eval_binary_arith_owned("*", a, b, warns)?;
+    eval_binary_arith_owned("+", prod, c, warns)
 }
 
 /// Evaluates vectorized binary arithmetic (`+`, `-`, `*`, `/`, `^`, `%%`, `%/%`).
@@ -841,7 +1291,7 @@ pub fn eval_sum(args: &[RVal], na_rm: bool, warns: &mut Vec<&'static str>) -> Ro
     if !any_double {
         let mut total: i128 = 0;
         for a in args {
-            if let RVal::CompactSeq(seq, _) = a {
+            if let RVal::CompactSeq(seq, ..) = a {
                 let first = i128::from(seq.start);
                 let last = first.saturating_add(
                     i128::from(seq.step).saturating_mul(i128::from(seq.len.saturating_sub(1))),
@@ -872,15 +1322,9 @@ pub fn eval_sum(args: &[RVal], na_rm: bool, warns: &mut Vec<&'static str>) -> Ro
 
     let mut acc = RDouble::ZERO;
     for a in args {
-        if let RVal::CompactSeq(seq, _) = a {
-            let first = seq.start.to_string().parse::<f64>().unwrap_or(0.0);
-            let step = seq.step.to_string().parse::<f64>().unwrap_or(0.0);
-            let n_f = seq.len.to_string().parse::<f64>().unwrap_or(0.0);
-            let s = (2.0_f64.mul_add(first, (n_f - 1.0) * step)) * n_f * 0.5;
-            acc = RDouble::from_raw_bits(rook_rt_f64_add(
-                acc.to_bits(),
-                RDouble::from_f64(s).to_bits(),
-            ));
+        if let RVal::CompactSeq(seq, ..) = a {
+            let s = seq.sum_f64();
+            acc = RDouble::from_raw_bits(rook_rt_f64_add(acc.to_bits(), s.to_bits()));
         } else {
             for d in to_dbl_vec(a, warns).unwrap_or_default() {
                 if d.is_na_or_nan() {
@@ -894,6 +1338,26 @@ pub fn eval_sum(args: &[RVal], na_rm: bool, warns: &mut Vec<&'static str>) -> Ro
         }
     }
     Ok(RVal::scalar_dbl(acc))
+}
+
+/// Computes the `O(1)` minimum or maximum endpoint of a non-empty [`rook_rt::CompactSeqDesc`].
+///
+/// # Arguments
+/// * `seq` - Non-empty compact arithmetic sequence descriptor.
+/// * `is_max` - `true` for maximum, `false` for minimum.
+///
+/// # Returns
+/// Signed 64-bit extremum value.
+fn compact_seq_extremum_i64(seq: &rook_rt::CompactSeqDesc, is_max: bool) -> i64 {
+    let first = seq.start;
+    let last = i128::from(seq.start)
+        .saturating_add(i128::from(seq.step).saturating_mul(i128::from(seq.len.saturating_sub(1))));
+    let last_i64 = i64::try_from(last).unwrap_or(first);
+    if is_max {
+        first.max(last_i64)
+    } else {
+        first.min(last_i64)
+    }
 }
 
 /// Evaluates `min(...)` or `max(...)` (`is_max = true`), supporting `O(1)` `CompactSeqDesc`.
@@ -951,17 +1415,8 @@ pub fn eval_min_max(
     if matches!(top, CoerceRank::Logical | CoerceRank::Integer) {
         let mut best: Option<i64> = None;
         for a in args {
-            if let RVal::CompactSeq(seq, _) = a {
-                let first = seq.start;
-                let last = i128::from(seq.start).saturating_add(
-                    i128::from(seq.step).saturating_mul(i128::from(seq.len.saturating_sub(1))),
-                );
-                let last_i64 = i64::try_from(last).unwrap_or(first);
-                let cand = if is_max {
-                    first.max(last_i64)
-                } else {
-                    first.min(last_i64)
-                };
+            if let RVal::CompactSeq(seq, ..) = a {
+                let cand = compact_seq_extremum_i64(seq, is_max);
                 best = Some(best.map_or(
                     cand,
                     |cur| if is_max { cur.max(cand) } else { cur.min(cand) },
@@ -992,21 +1447,35 @@ pub fn eval_min_max(
     } else {
         let mut best: Option<RDouble> = None;
         for a in args {
-            for d in to_dbl_vec(a, warns)? {
-                if d.is_na_or_nan() {
-                    if !na_rm {
-                        return Ok(RVal::scalar_dbl(d));
+            if let RVal::CompactSeq(seq, ..) = a {
+                let bound = compact_seq_extremum_i64(seq, is_max);
+                let d = RDouble::from_f64(rook_rt::seq::i64_to_f64_approx(bound));
+                best = Some(best.map_or(d, |cur| {
+                    if (is_max && d.to_f64() > cur.to_f64())
+                        || (!is_max && d.to_f64() < cur.to_f64())
+                    {
+                        d
+                    } else {
+                        cur
                     }
-                } else {
-                    best = Some(best.map_or(d, |cur| {
-                        if (is_max && d.to_f64() > cur.to_f64())
-                            || (!is_max && d.to_f64() < cur.to_f64())
-                        {
-                            d
-                        } else {
-                            cur
+                }));
+            } else {
+                for d in to_dbl_vec(a, warns).unwrap_or_default() {
+                    if d.is_na_or_nan() {
+                        if !na_rm {
+                            return Ok(RVal::scalar_dbl(d));
                         }
-                    }));
+                    } else {
+                        best = Some(best.map_or(d, |cur| {
+                            if (is_max && d.to_f64() > cur.to_f64())
+                                || (!is_max && d.to_f64() < cur.to_f64())
+                            {
+                                d
+                            } else {
+                                cur
+                            }
+                        }));
+                    }
                 }
             }
         }

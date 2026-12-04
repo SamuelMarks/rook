@@ -4,14 +4,341 @@
 //! Implements single-evaluation `UseMethod`, `registerS3method`, `NextMethod` `.Class`/argument
 //! forwarding, `Ops` double-dispatch conflict warnings, and S4 multiple-inheritance dispatch.
 
+use crate::fast_plan::BaseGuardEpoch;
 use crate::format::format_rval_for_print;
 use crate::value::{
-    AtomicStorage, EvalOutput, FlowResult, ListBox, RAttrs, RVal, S4Box, VecBox, rt_err,
+    AtomicStorage, ClosureVal, CompactSeqMode, EvalOutput, FlowResult, ListBox, RAttrs, RVal,
+    S4Box, VecBox, rt_err,
 };
-use crate::vm::{S3ActiveContext, Vm};
+use crate::vm::{S3ActiveContext, VarSlot, Vm};
 use rook_core::RInteger;
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
+
+/// Monotonic epoch incremented whenever `registerS3method` is called or a dotted binding
+/// (`<generic>.<class>`) is defined, mutated, or removed in `.GlobalEnv` or an active frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub struct S3DispatchEpoch(
+    /// Raw monotonic 64-bit S3 dispatch cache epoch counter.
+    u64,
+);
+
+impl S3DispatchEpoch {
+    /// Initial unmutated S3 dispatch epoch (`0`).
+    pub const INITIAL: Self = Self(0);
+
+    /// Wraps a raw `u64` epoch value.
+    ///
+    /// # Arguments
+    /// * `raw` - Raw epoch counter.
+    ///
+    /// # Returns
+    /// Typed [`S3DispatchEpoch`].
+    #[must_use]
+    pub const fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    /// Returns the raw `u64` epoch value.
+    ///
+    /// # Returns
+    /// Raw epoch counter.
+    #[must_use]
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+
+    /// Increments this epoch saturatingly by `1` to invalidate cached S3 method resolutions.
+    pub const fn bump(&mut self) {
+        self.0 = self.0.saturating_add(1);
+    }
+}
+
+/// Maximum number of inline cache entries retained per S3 lookup table before FIFO ring eviction.
+pub const MAX_S3_CACHE_SLOTS: usize = 32;
+
+/// Cached S3 `UseMethod` resolution for an unclassed or single-class receiver.
+#[derive(Debug, Clone)]
+struct S3UseMethodSlot {
+    /// `S3DispatchEpoch` when this entry was populated.
+    epoch: S3DispatchEpoch,
+    /// Normalized lexical search environment id.
+    search_env: u32,
+    /// Generic function name.
+    generic: String,
+    /// Receiver implicit or single explicit class name.
+    class_name: String,
+    /// Resolved `<generic>.<cls>` or `<generic>.default` method name.
+    method_name: String,
+    /// Resolved callable (`Closure` or `Builtin`).
+    method_fn: RVal,
+    /// `.Class` tail (`[class_name]` for direct class match, empty for `.default` fallback).
+    remaining_classes: Vec<String>,
+}
+
+/// Cached S3 operator or group-generic (`Ops`, `Math`, `Summary`, `Complex`) resolution for a single-class object.
+#[derive(Debug, Clone)]
+struct S3OpCacheSlot {
+    /// `S3DispatchEpoch` when this entry was populated.
+    epoch: S3DispatchEpoch,
+    /// Normalized lexical search environment id.
+    search_env: u32,
+    /// Primitive operator or generic name.
+    op: String,
+    /// Optional S3 group generic name (`"Ops"`, `"Math"`, `"Summary"`, `"Complex"`).
+    group: Option<&'static str>,
+    /// Single explicit S3 class name.
+    class_name: String,
+    /// Resolved `(method_name, method_fn, remaining_classes)` or `None` when unimplemented.
+    resolved: Option<(String, RVal, Vec<String>)>,
+}
+
+/// Epoch-guarded inline S3 polymorphic dispatch cache stored on [`Vm`].
+#[derive(Debug, Clone, Default)]
+pub struct S3MethodCache {
+    /// Bounded `UseMethod` cache slots.
+    use_method_slots: Vec<S3UseMethodSlot>,
+    /// Next FIFO overwrite index for `use_method_slots`.
+    use_method_cursor: usize,
+    /// Bounded operator / group-generic cache slots.
+    op_slots: Vec<S3OpCacheSlot>,
+    /// Next FIFO overwrite index for `op_slots`.
+    op_cursor: usize,
+}
+
+/// Outcome of probing [`S3MethodCache`] for an operator or group-generic entry.
+#[derive(Debug, Clone)]
+enum S3OpCacheProbe {
+    /// No valid cache entry matched the current [`S3DispatchEpoch`] and lookup key.
+    Miss,
+    /// Valid cache hit (`Some` for resolved method, `None` for cached negative lookup).
+    Hit(
+        /// Cached resolution result.
+        Option<(String, RVal, Vec<String>)>,
+    ),
+}
+
+impl S3MethodCache {
+    /// Probes cached `UseMethod(generic)` resolution without allocating `String` or `Vec<String>` keys.
+    ///
+    /// # Arguments
+    /// * `epoch` - Active [`S3DispatchEpoch`].
+    /// * `generic` - Generic function name.
+    /// * `cls` - Implicit or single explicit class name.
+    /// * `search_env` - Normalized search environment id.
+    ///
+    /// # Returns
+    /// `Some((method_name, method_fn, remaining_classes))` on valid epoch hit, else `None`.
+    #[must_use]
+    fn probe_use_method(
+        &self,
+        epoch: S3DispatchEpoch,
+        generic: &str,
+        cls: &str,
+        search_env: u32,
+    ) -> Option<(String, RVal, Vec<String>)> {
+        self.use_method_slots
+            .iter()
+            .rev()
+            .find(|s| {
+                s.epoch == epoch
+                    && s.search_env == search_env
+                    && s.generic == generic
+                    && s.class_name == cls
+            })
+            .map(|s| {
+                (
+                    s.method_name.clone(),
+                    s.method_fn.clone(),
+                    s.remaining_classes.clone(),
+                )
+            })
+    }
+
+    /// Inserts a resolved `UseMethod` cache slot with bounded FIFO ring eviction.
+    ///
+    /// # Arguments
+    /// * `slot` - Newly resolved [`S3UseMethodSlot`].
+    fn insert_use_method(&mut self, slot: S3UseMethodSlot) {
+        if self.use_method_slots.len() < MAX_S3_CACHE_SLOTS {
+            self.use_method_slots.push(slot);
+        } else {
+            let idx = self.use_method_cursor;
+            let _ = self.use_method_slots.get_mut(idx).map(|dst| *dst = slot);
+            self.use_method_cursor = idx
+                .saturating_add(1)
+                .checked_rem(MAX_S3_CACHE_SLOTS)
+                .unwrap_or(0);
+        }
+    }
+
+    /// Probes cached operator / group-generic resolution without allocating lookup keys.
+    ///
+    /// # Arguments
+    /// * `epoch` - Active [`S3DispatchEpoch`].
+    /// * `op` - Primitive operator name.
+    /// * `group` - Optional group generic name.
+    /// * `cls` - Single explicit class name.
+    /// * `search_env` - Normalized search environment id.
+    ///
+    /// # Returns
+    /// [`S3OpCacheProbe::Hit`] on valid epoch hit, [`S3OpCacheProbe::Miss`] on cache miss.
+    #[must_use]
+    fn probe_op(
+        &self,
+        epoch: S3DispatchEpoch,
+        op: &str,
+        group: Option<&'static str>,
+        cls: &str,
+        search_env: u32,
+    ) -> S3OpCacheProbe {
+        self.op_slots
+            .iter()
+            .rev()
+            .find(|s| {
+                s.epoch == epoch
+                    && s.search_env == search_env
+                    && s.group == group
+                    && s.op == op
+                    && s.class_name == cls
+            })
+            .map_or(S3OpCacheProbe::Miss, |s| {
+                S3OpCacheProbe::Hit(s.resolved.clone())
+            })
+    }
+
+    /// Inserts an operator / group-generic cache slot with bounded FIFO ring eviction.
+    ///
+    /// # Arguments
+    /// * `slot` - Newly resolved [`S3OpCacheSlot`].
+    fn insert_op(&mut self, slot: S3OpCacheSlot) {
+        if self.op_slots.len() < MAX_S3_CACHE_SLOTS {
+            self.op_slots.push(slot);
+        } else {
+            let idx = self.op_cursor;
+            let _ = self.op_slots.get_mut(idx).map(|dst| *dst = slot);
+            self.op_cursor = idx
+                .saturating_add(1)
+                .checked_rem(MAX_S3_CACHE_SLOTS)
+                .unwrap_or(0);
+        }
+    }
+}
+
+/// Returns `true` when `name` is a dotted identifier (`<generic>.<class>`) whose mutation can
+/// alter S3 method resolution, excluding R's internal `.Generic`, `.Method`, `.Class`, and `...` slots.
+///
+/// # Arguments
+/// * `name` - Binding symbol name.
+///
+/// # Returns
+/// `true` when `name` may name an S3 method.
+#[must_use]
+pub fn is_s3_dotted_binding(name: &str) -> bool {
+    name.contains('.')
+        && !matches!(
+            name,
+            ".Generic" | ".Method" | ".Class" | ".Environment" | "..."
+        )
+}
+
+/// Returns the static implicit S3 class name for an unclassed, non-`matrix`/`array`, non-`S4` [`RVal`]
+/// with **zero heap allocations**.
+///
+/// # Arguments
+/// * `val` - Candidate dispatch receiver [`RVal`].
+///
+/// # Returns
+/// `Some(implicit_class)` when `val` has no explicit `class`, no `dim`, and is not [`RVal::S4`].
+#[must_use]
+pub fn implicit_unclassed_s3_class(val: &RVal) -> Option<&'static str> {
+    if let Some(attrs) = val.attrs()
+        && (attrs.class.as_ref().is_some_and(|c| !c.is_empty()) || attrs.dim.is_some())
+    {
+        return None;
+    }
+    match val {
+        RVal::Null => Some("NULL"),
+        RVal::Atomic(vb) => match &vb.storage {
+            AtomicStorage::Double(_) => Some("numeric"),
+            AtomicStorage::Raw(_)
+            | AtomicStorage::Logical(_)
+            | AtomicStorage::Integer(_)
+            | AtomicStorage::Complex(_)
+            | AtomicStorage::Character(_) => Some(vb.storage.typeof_str()),
+        },
+        RVal::CompactSeq(_, CompactSeqMode::Integer, _) => Some("integer"),
+        RVal::CompactSeq(_, CompactSeqMode::Double, _) => Some("numeric"),
+        RVal::List(lb) => {
+            if lb.is_expr_vec {
+                Some("expression")
+            } else if lb.is_pairlist {
+                Some("pairlist")
+            } else {
+                Some("list")
+            }
+        }
+        RVal::Call(_) => Some("call"),
+        RVal::Symbol(_) | RVal::MissingArg => Some("name"),
+        RVal::Closure(_) | RVal::Builtin(_) => Some("function"),
+        RVal::Env(_) => Some("environment"),
+        RVal::S4(_) => None,
+    }
+}
+
+/// Returns `&str` when `val` is a non-`S4` S3 object carrying **exactly one** explicit class (`class = "foo"`).
+///
+/// # Arguments
+/// * `val` - Candidate [`RVal`].
+///
+/// # Returns
+/// `Some(class_name)` for single-class S3 objects, else `None`.
+#[must_use]
+pub fn single_explicit_s3_class(val: &RVal) -> Option<&str> {
+    if matches!(val, RVal::S4(_)) {
+        return None;
+    }
+    let [only] = val.attrs()?.class.as_deref()? else {
+        return None;
+    };
+    Some(only.as_str())
+}
+
+/// Extracts the generic name when `cl` is a 1-parameter `.GlobalEnv` S3 generic `function(x) UseMethod("<generic>")`.
+///
+/// # Arguments
+/// * `cl` - Candidate [`ClosureVal`].
+///
+/// # Returns
+/// `Some(generic_name)` when `cl` is a standard 1-parameter `UseMethod` generic, else `None`.
+#[must_use]
+pub fn extract_simple_s3_generic_name(cl: &ClosureVal) -> Option<&str> {
+    if cl.env_id != Vm::GLOBAL_ENV {
+        return None;
+    }
+    let [p0] = cl.params.as_slice() else {
+        return None;
+    };
+    if p0.is_dots || p0.default_expr.is_some() {
+        return None;
+    }
+    let RVal::Call(lc) = &cl.body else {
+        return None;
+    };
+    if !matches!(&lc.head, RVal::Symbol(s) if s == "UseMethod") {
+        return None;
+    }
+    let [(None, RVal::Atomic(vb))] = lc.args.as_slice() else {
+        return None;
+    };
+    let AtomicStorage::Character(chrs) = &vb.storage else {
+        return None;
+    };
+    let [Some(gen_name)] = chrs.as_slice() else {
+        return None;
+    };
+    Some(gen_name.as_str())
+}
 
 /// Registered S4 formal class schema (`setClass`).
 #[derive(Debug, Clone)]
@@ -73,7 +400,8 @@ impl Vm {
                 | AtomicStorage::Complex(_)
                 | AtomicStorage::Character(_) => vec![vb.storage.typeof_str().to_owned()],
             },
-            RVal::CompactSeq(_, _) => vec!["integer".to_owned()],
+            RVal::CompactSeq(_, CompactSeqMode::Integer, _) => vec!["integer".to_owned()],
+            RVal::CompactSeq(_, CompactSeqMode::Double, _) => vec!["numeric".to_owned()],
             RVal::List(lb) => {
                 if lb.is_expr_vec {
                     vec!["expression".to_owned()]
@@ -315,6 +643,121 @@ impl Vm {
         self.invoke_evaluated_callable(method_fn, arg_vals, call_env)
     }
 
+    /// Normalizes `start_env` along its lexical parent chain by skipping transient activation frames
+    /// that contain zero dotted S3 method bindings (`<generic>.<class>`).
+    ///
+    /// Ensures calls through `norm_l2 <- function(x) UseMethod("norm_l2")` hit `.GlobalEnv` cache
+    /// entries while preserving lexical method shadowing when an enclosing frame defines a local S3 method.
+    ///
+    /// # Arguments
+    /// * `start_env` - Originating search environment id.
+    ///
+    /// # Returns
+    /// Normalized lexical search environment id.
+    #[must_use]
+    pub fn effective_s3_search_env(&self, start_env: u32) -> u32 {
+        let mut cur = start_env;
+        while cur > Self::GLOBAL_ENV {
+            let Some(env) = usize::try_from(cur).ok().and_then(|i| self.envs.get(i)) else {
+                break;
+            };
+            let has_local_dotted_callable = env.bindings.iter().any(|(k, vs)| {
+                is_s3_dotted_binding(k)
+                    && matches!(
+                        vs,
+                        VarSlot::Eager(RVal::Closure(_) | RVal::Builtin(_))
+                            | VarSlot::Promise { .. }
+                    )
+            });
+            if has_local_dotted_callable {
+                return cur;
+            }
+            let Some(parent_id) = env.parent else {
+                break;
+            };
+            cur = parent_id;
+        }
+        cur
+    }
+
+    /// Resolves and caches `<generic>.<cls>` (or `<generic>.default`) for an unclassed or single-class receiver.
+    ///
+    /// # Arguments
+    /// * `generic` - Generic function name.
+    /// * `cls` - Receiver implicit or single explicit class name.
+    /// * `search_env` - Caller/generic search environment id.
+    ///
+    /// # Returns
+    /// `Some((method_name, method_fn, remaining_classes))` when resolved, `None` when neither exists.
+    #[must_use]
+    pub fn resolve_single_class_use_method(
+        &mut self,
+        generic: &str,
+        cls: &str,
+        search_env: u32,
+    ) -> Option<(String, RVal, Vec<String>)> {
+        let eff_env = self.effective_s3_search_env(search_env);
+        let cur_epoch = self.s3_dispatch_epoch;
+        if let Some(hit) = self
+            .s3_cache
+            .probe_use_method(cur_epoch, generic, cls, eff_env)
+        {
+            return Some(hit);
+        }
+        let resolved = if let Some((mname, mfn)) = self.find_s3_method(generic, cls, eff_env) {
+            Some((mname, mfn, vec![cls.to_owned()]))
+        } else {
+            self.find_s3_method(generic, "default", eff_env)
+                .map(|(mname, dfn)| (mname, dfn, Vec::new()))
+        };
+        if let Some((ref mname, ref mfn, ref rem)) = resolved {
+            self.s3_cache.insert_use_method(S3UseMethodSlot {
+                epoch: cur_epoch,
+                search_env: eff_env,
+                generic: generic.to_owned(),
+                class_name: cls.to_owned(),
+                method_name: mname.clone(),
+                method_fn: mfn.clone(),
+                remaining_classes: rem.clone(),
+            });
+        }
+        resolved
+    }
+
+    /// Fast-dispatches a 1-argument standard S3 generic (`function(x) UseMethod("<generic>")`) directly
+    /// into the resolved method's [`crate::fast_plan::CompiledClosurePlan`] when eligible, avoiding
+    /// transient `generic_env` `BTreeMap` and `CallFrame` allocations.
+    ///
+    /// # Arguments
+    /// * `cl` - Candidate generic [`ClosureVal`].
+    /// * `recv` - Already-evaluated receiver [`RVal`].
+    /// * `caller_env` - Dynamic caller environment id.
+    ///
+    /// # Returns
+    /// `Some(FlowResult)` if dispatched via fast plan, `None` when full `UseMethod` frame setup is required.
+    pub fn try_fast_s3_generic_call(
+        &mut self,
+        cl: &Rc<ClosureVal>,
+        recv: &RVal,
+        caller_env: u32,
+    ) -> Option<FlowResult> {
+        if self.base_guard_epoch != BaseGuardEpoch::INITIAL {
+            return None;
+        }
+        let generic = extract_simple_s3_generic_name(cl)?;
+        let cls = implicit_unclassed_s3_class(recv).or_else(|| single_explicit_s3_class(recv))?;
+        let (_, method_fn, _) =
+            self.resolve_single_class_use_method(generic, cls, Self::GLOBAL_ENV)?;
+        let RVal::Closure(mcl) = method_fn else {
+            return None;
+        };
+        let mplan = mcl.fast_plan.as_ref()?;
+        if !self.can_enter_fast_plan(mplan, mcl.env_id) || mcl.params.len() != 1 {
+            return None;
+        }
+        Some(self.exec_fast_plan(&mcl, mplan, vec![recv.clone()], caller_env, None))
+    }
+
     /// Searches S3 `registerS3method` table and lexical scopes for `<generic>.<cls>`.
     ///
     /// # Arguments
@@ -376,14 +819,6 @@ impl Vm {
             RVal::Null
         };
 
-        let classes = if let Some(explicit_cls) = receiver.attrs().and_then(|a| a.class.clone())
-            && !explicit_cls.is_empty()
-        {
-            explicit_cls
-        } else {
-            self.class_of(&receiver)
-        };
-
         // Collect evaluated/forwarded call arguments from the generic frame ONCE
         let mut forwarded_args: Vec<(Option<String>, RVal)> = Vec::new();
         if let RVal::Closure(cl) = &top_frame.func {
@@ -400,6 +835,48 @@ impl Vm {
             }
         }
 
+        // Fast path 1: Unclassed non-matrix/array/S4 receiver — zero `Vec<String>` allocation!
+        if let Some(imp_cls) = implicit_unclassed_s3_class(&receiver) {
+            if let Some((method_name, method_fn, remaining_classes)) =
+                self.resolve_single_class_use_method(generic, imp_cls, generic_env)
+            {
+                let ctx = S3ActiveContext {
+                    generic: generic.to_owned(),
+                    method_name,
+                    remaining_classes,
+                    forwarded_args,
+                    search_env: generic_env,
+                };
+                return self.invoke_s3_method_with_ctx(method_fn, ctx);
+            }
+            return Err(rt_err(format!(
+                "no applicable method for '{generic}' applied to an object of class \"{imp_cls}\""
+            ))
+            .into());
+        }
+
+        // Fast path 2: Single-class S3 receiver (`class = "scaled_vec"`) — cached lookup!
+        if let Some(single_cls) = single_explicit_s3_class(&receiver) {
+            if let Some((method_name, method_fn, remaining_classes)) =
+                self.resolve_single_class_use_method(generic, single_cls, generic_env)
+            {
+                let ctx = S3ActiveContext {
+                    generic: generic.to_owned(),
+                    method_name,
+                    remaining_classes,
+                    forwarded_args,
+                    search_env: generic_env,
+                };
+                return self.invoke_s3_method_with_ctx(method_fn, ctx);
+            }
+            return Err(rt_err(format!(
+                "no applicable method for '{generic}' applied to an object of class \"{single_cls}\""
+            ))
+            .into());
+        }
+
+        // General multi-class / matrix / array / S4 hierarchy traversal
+        let classes = self.class_of(&receiver);
         for (i, cls) in classes.iter().enumerate() {
             if let Some((method_name, method_fn)) = self.find_s3_method(generic, cls, generic_env) {
                 let rem_classes = classes.get(i..).unwrap_or_default().to_vec();
@@ -520,11 +997,12 @@ impl Vm {
         self.invoke_callable_with_s3(method_fn, args, caller_env, Some(ctx))
     }
 
-    /// Resolves a specific `<op>.<cls>` or group `<group>.<cls>` S3 method for `obj`.
+    /// Resolves a specific `<op>.<cls>` or group `<group>.<cls>` S3 method for `obj`,
+    /// probing the epoch-guarded inline [`S3MethodCache`] for single-class S3 objects.
     ///
     /// # Arguments
     /// * `op` - Specific primitive name (e.g. `"sqrt"`, `"+"`, `"sum"`, `"Re"`).
-    /// * `group` - Optional S3 group name (`"Math"`, `"Ops"`, `"Summary"`, `"Complex"`).
+    /// * `group` - Optional static S3 group name (`"Math"`, `"Ops"`, `"Summary"`, `"Complex"`).
     /// * `obj` - Candidate S3 object (`obj.is_object() == true`).
     /// * `env` - Caller environment id.
     ///
@@ -532,15 +1010,45 @@ impl Vm {
     /// `Some((method_name, method_fn, remaining_classes))` when found.
     #[must_use]
     pub fn find_s3_op_or_group(
-        &self,
+        &mut self,
         op: &str,
-        group: Option<&str>,
+        group: Option<&'static str>,
         obj: &RVal,
         env: u32,
     ) -> Option<(String, RVal, Vec<String>)> {
         if !obj.is_object() || matches!(obj, RVal::S4(_)) {
             return None;
         }
+        if let Some(single_cls) = single_explicit_s3_class(obj) {
+            let eff_env = self.effective_s3_search_env(env);
+            let cur_epoch = self.s3_dispatch_epoch;
+            if let S3OpCacheProbe::Hit(cached) = self
+                .s3_cache
+                .probe_op(cur_epoch, op, group, single_cls, eff_env)
+            {
+                return cached;
+            }
+            let resolved = if let Some((mname, mfn)) = self.find_s3_method(op, single_cls, eff_env)
+            {
+                Some((mname, mfn, vec![single_cls.to_owned()]))
+            } else if let Some(grp) = group
+                && let Some((mname, mfn)) = self.find_s3_method(grp, single_cls, eff_env)
+            {
+                Some((mname, mfn, vec![single_cls.to_owned()]))
+            } else {
+                None
+            };
+            self.s3_cache.insert_op(S3OpCacheSlot {
+                epoch: cur_epoch,
+                search_env: eff_env,
+                op: op.to_owned(),
+                group,
+                class_name: single_cls.to_owned(),
+                resolved: resolved.clone(),
+            });
+            return resolved;
+        }
+
         let classes = obj
             .attrs()
             .and_then(|a| a.class.clone())

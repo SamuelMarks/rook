@@ -6,7 +6,11 @@
 //! queues, `tryCatch`/`withCallingHandlers`/`withRestarts`, and call-stack introspection.
 
 use crate::coerce::{to_chr_vec, to_int_vec, to_lgl_vec, to_list_elems};
-use crate::oop::{S4ClassDef, S4GenericDef};
+use crate::fast_plan::{
+    BaseGuardEpoch, ClosurePurityTier, is_eager_safe_raw_arg, is_guarded_base_primitive,
+    match_strict_args, try_eval_pure_call_arg,
+};
+use crate::oop::{S3DispatchEpoch, S3MethodCache, S4ClassDef, S4GenericDef, is_s3_dotted_binding};
 use crate::subset::{apply_subassign_double, apply_subassign_single, match_name_index};
 use crate::value::{
     AtomicStorage, ClosureVal, EvalFlow, EvalOutput, FlowResult, FormalSpec, LangCall, RVal, S4Box,
@@ -47,6 +51,23 @@ pub struct EnvSlot {
     pub parent: Option<u32>,
     /// Symbol-to-[`VarSlot`] map.
     pub bindings: BTreeMap<String, VarSlot>,
+}
+
+/// Call-site actual argument representation passed into [`Vm::bind_and_exec_closure`].
+#[derive(Debug, Clone)]
+enum SuppliedActual {
+    /// Explicitly empty argument slot (`f(, 2L)`).
+    ExplicitMissing,
+    /// Pre-evaluated pure actual bound directly to [`VarSlot::Eager`] with zero [`PromiseEntry`] allocation.
+    Eager(
+        /// Already-evaluated [`RVal`].
+        RVal,
+    ),
+    /// Lazy promise thunk index in `Vm::promises`.
+    Promise(
+        /// Promise table index.
+        u32,
+    ),
 }
 
 /// Evaluation lifecycle of a lazy [`PromiseEntry`].
@@ -158,6 +179,12 @@ pub struct Vm {
     pub s4_generics: BTreeMap<String, S4GenericDef>,
     /// Count of Copy-On-Modify vector/list/call clones performed (`.rook_cow_copies()`).
     pub cow_copies: u64,
+    /// Monotonic guard epoch incremented whenever a guarded `base` operator/primitive is shadowed.
+    pub base_guard_epoch: BaseGuardEpoch,
+    /// Monotonic S3 dispatch epoch incremented whenever `registerS3method` or a dotted binding changes.
+    pub s3_dispatch_epoch: S3DispatchEpoch,
+    /// Epoch-guarded inline S3 `UseMethod` and `Ops`/`Math`/`Summary` dispatch cache.
+    pub s3_cache: S3MethodCache,
     /// Trailing CLI arguments returned by `commandArgs(trailingOnly = TRUE)`.
     pub trailing_args: Vec<String>,
     /// Captured standard output buffer (`print`, `cat`).
@@ -215,11 +242,32 @@ impl Vm {
             s4_classes: BTreeMap::new(),
             s4_generics: BTreeMap::new(),
             cow_copies: 0,
+            base_guard_epoch: BaseGuardEpoch::INITIAL,
+            s3_dispatch_epoch: S3DispatchEpoch::INITIAL,
+            s3_cache: S3MethodCache::default(),
             trailing_args,
             stdout: String::new(),
         };
         vm.populate_base_env();
         vm
+    }
+
+    /// Returns the current speculative [`BaseGuardEpoch`] counter.
+    ///
+    /// # Returns
+    /// Current [`BaseGuardEpoch`].
+    #[must_use]
+    pub const fn base_guard_epoch(&self) -> BaseGuardEpoch {
+        self.base_guard_epoch
+    }
+
+    /// Returns the current [`S3DispatchEpoch`] counter.
+    ///
+    /// # Returns
+    /// Current [`S3DispatchEpoch`].
+    #[must_use]
+    pub const fn s3_dispatch_epoch(&self) -> S3DispatchEpoch {
+        self.s3_dispatch_epoch
     }
 
     /// Allocates a fresh monotonic identifier.
@@ -321,9 +369,32 @@ impl Vm {
     /// * `name` - Variable symbol name.
     /// * `val` - Value to bind.
     pub fn set_var(&mut self, env_id: u32, name: String, val: RVal) {
+        if env_id != Self::BASE_ENV
+            && is_guarded_base_primitive(&name)
+            && matches!(val, RVal::Closure(_) | RVal::Builtin(_))
+        {
+            self.base_guard_epoch.bump();
+        }
         let idx = usize::try_from(env_id).unwrap_or(usize::MAX);
-        if let Some(env) = self.envs.get_mut(idx) {
-            env.bindings.insert(name, VarSlot::Eager(val));
+        let s3_dotted = env_id != Self::BASE_ENV && is_s3_dotted_binding(&name);
+        let new_is_callable = matches!(val, RVal::Closure(_) | RVal::Builtin(_));
+        let mut bump_s3 = s3_dotted && new_is_callable;
+        let prev_opt = self
+            .envs
+            .get_mut(idx)
+            .and_then(|env| env.bindings.insert(name, VarSlot::Eager(val)));
+        if s3_dotted
+            && prev_opt.is_some_and(|prev| {
+                matches!(
+                    prev,
+                    VarSlot::Eager(RVal::Closure(_) | RVal::Builtin(_)) | VarSlot::Promise { .. }
+                )
+            })
+        {
+            bump_s3 = true;
+        }
+        if bump_s3 {
+            self.s3_dispatch_epoch.bump();
         }
     }
 
@@ -334,6 +405,9 @@ impl Vm {
     /// * `name` - Variable name.
     /// * `val` - Assigned [`RVal`].
     pub fn super_set_var(&mut self, start_env: u32, name: String, val: RVal) {
+        let new_is_callable = matches!(val, RVal::Closure(_) | RVal::Builtin(_));
+        let shadows_base = is_guarded_base_primitive(&name) && new_is_callable;
+        let s3_dotted = is_s3_dotted_binding(&name);
         let mut cur = usize::try_from(start_env)
             .ok()
             .and_then(|i| self.envs.get(i))
@@ -347,7 +421,20 @@ impl Vm {
                 if let std::collections::btree_map::Entry::Occupied(mut e) =
                     env.bindings.entry(name.clone())
                 {
-                    e.insert(VarSlot::Eager(val));
+                    if shadows_base {
+                        self.base_guard_epoch.bump();
+                    }
+                    let prev = e.insert(VarSlot::Eager(val));
+                    if s3_dotted
+                        && (new_is_callable
+                            || matches!(
+                                prev,
+                                VarSlot::Eager(RVal::Closure(_) | RVal::Builtin(_))
+                                    | VarSlot::Promise { .. }
+                            ))
+                    {
+                        self.s3_dispatch_epoch.bump();
+                    }
                     return;
                 }
                 cur = env.parent;
@@ -797,7 +884,7 @@ impl Vm {
             RVal::Call(lc) => self.eval_call(expr, lc, env_id),
             RVal::Null
             | RVal::Atomic(_)
-            | RVal::CompactSeq(_, _)
+            | RVal::CompactSeq(..)
             | RVal::List(_)
             | RVal::Closure(_)
             | RVal::Builtin(_)
@@ -989,17 +1076,24 @@ impl Vm {
         }
 
         // O(1) CompactSeq iteration without allocating a heap vector!
-        if let RVal::CompactSeq(seq, _) = snap {
+        if let RVal::CompactSeq(seq, mode, _) = snap {
             for k in 0..seq.len {
                 let raw_v = seq.get_zero_based(k).unwrap_or(0);
-                let elem = if let Ok(v32) = i32::try_from(raw_v)
-                    && let Some(ri) = RInteger::from_finite_i32(v32)
-                {
-                    RVal::scalar_int(ri)
-                } else {
-                    RVal::scalar_dbl(rook_core::RDouble::from_f64(
-                        raw_v.to_string().parse::<f64>().unwrap_or(0.0),
-                    ))
+                let elem = match mode {
+                    crate::value::CompactSeqMode::Integer => {
+                        if let Ok(v32) = i32::try_from(raw_v)
+                            && let Some(ri) = RInteger::from_finite_i32(v32)
+                        {
+                            RVal::scalar_int(ri)
+                        } else {
+                            RVal::scalar_dbl(rook_core::RDouble::from_f64(
+                                rook_rt::seq::i64_to_f64_approx(raw_v),
+                            ))
+                        }
+                    }
+                    crate::value::CompactSeqMode::Double => RVal::scalar_dbl(
+                        rook_core::RDouble::from_f64(rook_rt::seq::i64_to_f64_approx(raw_v)),
+                    ),
                 };
                 self.set_var(env_id, vname.clone(), elem);
                 match self.eval_expr(body_expr, env_id) {
@@ -1058,12 +1152,13 @@ impl Vm {
         }
         let body = args.get(1).map_or(RVal::Null, |(_, b)| b.clone());
         let id = self.fresh_id();
-        EvalOutput::vis(RVal::Closure(Rc::new(ClosureVal {
+        EvalOutput::vis(RVal::Closure(Rc::new(ClosureVal::new(
             id,
             params,
             body,
             env_id,
-        })))
+            self.base_guard_epoch,
+        ))))
     }
 
     /// Evaluates scalar short-circuit `&&` and `||` (Kleene short-circuit: RHS skipped when determined!).
@@ -2227,6 +2322,12 @@ impl Vm {
                 }
             }
         }
+        if is_guarded_base_primitive(&name) {
+            self.base_guard_epoch.bump();
+        }
+        if is_s3_dotted_binding(&name) {
+            self.s3_dispatch_epoch.bump();
+        }
         let pid = self.alloc_promise(val_expr, eval_env);
         let idx = usize::try_from(assign_env).unwrap_or(usize::MAX);
         if let Some(env) = self.envs.get_mut(idx) {
@@ -2431,8 +2532,7 @@ impl Vm {
         match callee {
             RVal::Builtin(bname) => self.call_builtin(&bname, eval_args, caller_env),
             RVal::Closure(cl) => {
-                let synth_call = RVal::make_call(RVal::Closure(cl.clone()), eval_args.clone());
-                self.invoke_closure_pre_evaluated(&cl, eval_args, &synth_call, caller_env, s3_ctx)
+                self.invoke_closure_pre_evaluated(&cl, eval_args, caller_env, s3_ctx)
             }
             RVal::Null
             | RVal::MissingArg
@@ -2470,30 +2570,59 @@ impl Vm {
         caller_env: u32,
         s3_ctx: Option<S3ActiveContext>,
     ) -> FlowResult {
-        // Flatten `...` at call site INTO existing promise IDs (without forcing them!)
-        let mut supplied: Vec<(Option<String>, Option<u32>, bool)> =
+        if let Some(ref plan) = cl.fast_plan
+            && self.can_enter_fast_plan(plan, cl.env_id)
+            && raw_args.len() == cl.params.len()
+            && raw_args
+                .iter()
+                .all(|(_, e)| is_eager_safe_raw_arg(e, self, caller_env))
+        {
+            let eval_args: Vec<(Option<String>, RVal)> = raw_args
+                .iter()
+                .map(|(tag, expr)| (tag.clone(), self.eval_verified_eager_arg(expr, caller_env)))
+                .collect();
+            if let Some(matched) = match_strict_args(&cl.params, eval_args) {
+                return self.exec_fast_plan(cl, plan, matched, caller_env, s3_ctx.as_ref());
+            }
+        }
+
+        if let [(None, recv_expr)] = raw_args
+            && let Some(recv) = try_eval_pure_call_arg(recv_expr, self, caller_env)
+            && let Some(s3_res) = self.try_fast_s3_generic_call(cl, &recv, caller_env)
+        {
+            return s3_res;
+        }
+
+        // Flatten `...` at call site INTO existing promise IDs, and bind pure actuals eagerly
+        // (`VarSlot::Eager`) without allocating `PromiseEntry` thunks when `cl` is `EligibleFastPlan`!
+        let can_bind_eager = cl.purity_tier == ClosurePurityTier::EligibleFastPlan;
+        let mut supplied: Vec<(Option<String>, SuppliedActual)> =
             Vec::with_capacity(raw_args.len());
         for (tag, expr) in raw_args {
             if tag.is_none() && matches!(expr, RVal::Symbol(s) if s == "...") {
                 for (dtag, dpid) in self.find_dots(caller_env)? {
-                    supplied.push((dtag, Some(dpid), false));
+                    supplied.push((dtag, SuppliedActual::Promise(dpid)));
                 }
             } else if matches!(expr, RVal::MissingArg) {
-                supplied.push((tag.clone(), None, true));
+                supplied.push((tag.clone(), SuppliedActual::ExplicitMissing));
+            } else if can_bind_eager
+                && let Some(val) = try_eval_pure_call_arg(expr, self, caller_env)
+            {
+                supplied.push((tag.clone(), SuppliedActual::Eager(val)));
             } else {
                 let pid = self.alloc_promise(expr.clone(), caller_env);
-                supplied.push((tag.clone(), Some(pid), false));
+                supplied.push((tag.clone(), SuppliedActual::Promise(pid)));
             }
         }
         self.bind_and_exec_closure(cl, supplied, full_call, caller_env, s3_ctx)
     }
 
-    /// Invokes a closure when arguments are already evaluated values (wrapping each in a memoized promise).
+    /// Invokes a closure when arguments are already evaluated values (binding directly to
+    /// [`VarSlot::Eager`] when `cl` is [`ClosurePurityTier::EligibleFastPlan`], else memoized promises).
     ///
     /// # Arguments
     /// * `cl` - Target [`ClosureVal`].
     /// * `eval_args` - Evaluated `(tag, RVal)` arguments.
-    /// * `full_call` - Call expression.
     /// * `caller_env` - Caller environment id.
     /// * `s3_ctx` - Optional S3 context.
     ///
@@ -2506,14 +2635,26 @@ impl Vm {
         &mut self,
         cl: &Rc<ClosureVal>,
         eval_args: Vec<(Option<String>, RVal)>,
-        full_call: &RVal,
         caller_env: u32,
         s3_ctx: Option<S3ActiveContext>,
     ) -> FlowResult {
+        if let Some(ref plan) = cl.fast_plan
+            && self.can_enter_fast_plan(plan, cl.env_id)
+            && eval_args.len() == cl.params.len()
+            && !eval_args.iter().any(|(_, v)| matches!(v, RVal::MissingArg))
+            && let Some(matched) = match_strict_args(&cl.params, eval_args.clone())
+        {
+            return self.exec_fast_plan(cl, plan, matched, caller_env, s3_ctx.as_ref());
+        }
+
+        let synth_call = RVal::make_call(RVal::Closure(cl.clone()), eval_args.clone());
+        let can_bind_eager = cl.purity_tier == ClosurePurityTier::EligibleFastPlan;
         let mut supplied = Vec::with_capacity(eval_args.len());
         for (tag, val) in eval_args {
             if matches!(val, RVal::MissingArg) {
-                supplied.push((tag, None, true));
+                supplied.push((tag, SuppliedActual::ExplicitMissing));
+            } else if can_bind_eager {
+                supplied.push((tag, SuppliedActual::Eager(val)));
             } else {
                 let pid = u32::try_from(self.promises.len()).unwrap_or(0);
                 self.promises.push(PromiseEntry {
@@ -2521,18 +2662,18 @@ impl Vm {
                     env_id: caller_env,
                     state: PromiseStatus::Evaluated(val),
                 });
-                supplied.push((tag, Some(pid), false));
+                supplied.push((tag, SuppliedActual::Promise(pid)));
             }
         }
-        self.bind_and_exec_closure(cl, supplied, full_call, caller_env, s3_ctx)
+        self.bind_and_exec_closure(cl, supplied, &synth_call, caller_env, s3_ctx)
     }
 
-    /// Matches `supplied` promises against `cl.params` (3-pass R rules), pushes [`CallFrame`],
+    /// Matches `supplied` actuals against `cl.params` (3-pass R rules), pushes [`CallFrame`],
     /// executes `cl.body`, and runs `on.exit` handlers AFTER computing the return value!
     ///
     /// # Arguments
     /// * `cl` - [`ClosureVal`].
-    /// * `supplied` - `(optional_tag, optional_pid, is_explicit_missing)` tuples.
+    /// * `supplied` - `(optional_tag, SuppliedActual)` pairs.
     /// * `full_call` - Call expression for `sys.call()`.
     /// * `caller_env` - Caller environment id.
     /// * `s3_ctx` - Optional S3 metadata.
@@ -2546,18 +2687,18 @@ impl Vm {
     fn bind_and_exec_closure(
         &mut self,
         cl: &Rc<ClosureVal>,
-        supplied: Vec<(Option<String>, Option<u32>, bool)>,
+        supplied: Vec<(Option<String>, SuppliedActual)>,
         full_call: &RVal,
         caller_env: u32,
         s3_ctx: Option<S3ActiveContext>,
     ) -> FlowResult {
         let dots_pos = cl.params.iter().position(|p| p.is_dots);
         let n_params = cl.params.len();
-        let mut matched_param: Vec<Option<(Option<u32>, bool)>> = vec![None; n_params];
+        let mut matched_param: Vec<Option<SuppliedActual>> = vec![None; n_params];
         let mut used_supplied = vec![false; supplied.len()];
 
         // Pass 1: Exact name match across ALL non-dots formals
-        for (si, (stag, spid, smiss)) in supplied.iter().enumerate() {
+        for (si, (stag, sactual)) in supplied.iter().enumerate() {
             if let Some(t) = stag
                 && !t.is_empty()
                 && let Some(pi) = cl.params.iter().position(|p| !p.is_dots && p.name == *t)
@@ -2570,14 +2711,14 @@ impl Vm {
                 }
                 let _ = matched_param
                     .get_mut(pi)
-                    .map(|slot| *slot = Some((*spid, *smiss)));
+                    .map(|slot| *slot = Some(sactual.clone()));
                 let _ = used_supplied.get_mut(si).map(|u| *u = true);
             }
         }
 
         // Pass 2: Partial prefix match ONLY for formals BEFORE `...`!
         let partial_limit = dots_pos.unwrap_or(n_params);
-        for (si, (stag, spid, smiss)) in supplied.iter().enumerate() {
+        for (si, (stag, sactual)) in supplied.iter().enumerate() {
             if used_supplied.get(si).copied().unwrap_or(false) {
                 continue;
             }
@@ -2601,7 +2742,7 @@ impl Vm {
                 if let [pi] = candidates.as_slice() {
                     let _ = matched_param
                         .get_mut(*pi)
-                        .map(|slot| *slot = Some((*spid, *smiss)));
+                        .map(|slot| *slot = Some(sactual.clone()));
                     let _ = used_supplied.get_mut(si).map(|u| *u = true);
                 }
             }
@@ -2610,7 +2751,7 @@ impl Vm {
         // Pass 3: Positional match for unnamed arguments to remaining formals BEFORE `...`
         let mut next_formal: usize = 0;
         let mut dots_collected: Vec<(Option<String>, u32)> = Vec::new();
-        for (si, (stag, spid, smiss)) in supplied.into_iter().enumerate() {
+        for (si, (stag, sactual)) in supplied.into_iter().enumerate() {
             if used_supplied.get(si).copied().unwrap_or(false) {
                 continue;
             }
@@ -2626,13 +2767,13 @@ impl Vm {
                 if next_formal < partial_limit {
                     let _ = matched_param
                         .get_mut(next_formal)
-                        .map(|slot| *slot = Some((spid, smiss)));
+                        .map(|slot| *slot = Some(sactual));
                     next_formal = next_formal.saturating_add(1);
                     continue;
                 }
             }
             if dots_pos.is_some() {
-                if let Some(pid) = spid {
+                if let SuppliedActual::Promise(pid) = sactual {
                     dots_collected.push((stag, pid));
                 }
             } else {
@@ -2650,12 +2791,13 @@ impl Vm {
                 });
                 continue;
             }
-            let bound = match matched_param.get(pi).copied().flatten() {
-                Some((Some(pid), false)) => VarSlot::Promise {
+            let bound = match matched_param.get_mut(pi).and_then(Option::take) {
+                Some(SuppliedActual::Eager(val)) => VarSlot::Eager(val),
+                Some(SuppliedActual::Promise(pid)) => VarSlot::Promise {
                     pid,
                     is_default: false,
                 },
-                Some((None, _) | (Some(_), true)) | None => {
+                Some(SuppliedActual::ExplicitMissing) | None => {
                     p.default_expr.as_ref().map_or(VarSlot::Missing, |def_e| {
                         let dpid = self.alloc_promise(def_e.clone(), frame_env);
                         VarSlot::Promise {

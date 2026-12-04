@@ -238,6 +238,13 @@ pub enum RookError {
         message: String,
     },
 
+    /// Pre-lowered AOT binary program bundle failed magic, version, tag, or checksum validation.
+    #[display("corrupt AOT bundle: {reason}")]
+    AotBundleCorrupt {
+        /// Detailed explanation of why bundle deserialization failed.
+        reason: String,
+    },
+
     /// Runtime evaluation condition / error (`rook-rt`).
     #[display("runtime error: {message}")]
     Runtime {
@@ -274,6 +281,45 @@ pub enum RookError {
         path: PathBuf,
         /// Detailed diff or failure explanation.
         message: String,
+    },
+
+    /// Invalid command-line flag, missing binary, or missing Markdown marker in `rook-bench`.
+    #[display("benchmark CLI error: {message}")]
+    BenchmarkCliUsage {
+        /// Detailed usage or configuration error explanation.
+        message: String,
+    },
+
+    /// Malformed `hyperfine` JSON export or out-of-range timing/RSS token.
+    #[display("benchmark JSON parse error in '{context}': {message}")]
+    BenchmarkJsonParse {
+        /// JSON file path or logical field context.
+        context: String,
+        /// Reason parsing failed.
+        message: String,
+    },
+
+    /// External subprocess invoked during benchmarking exited with a non-zero status.
+    #[display(
+        "benchmark subprocess '{}' exited with status {exit_code}: {stderr}",
+        binary.display()
+    )]
+    BenchmarkProcessFailed {
+        /// Executable path that failed.
+        binary: PathBuf,
+        /// Observed non-zero exit code (`-1` if terminated by signal).
+        exit_code: i32,
+        /// Captured UTF-8 standard error summary.
+        stderr: String,
+    },
+
+    /// Official GNU R compiler calibration or differential `stdout` parity check failed.
+    #[display("benchmark parity mismatch for '{}': {details}", workload_path.display())]
+    BenchmarkParityMismatch {
+        /// Workload or compiler path where divergence was detected.
+        workload_path: PathBuf,
+        /// Detailed mismatch report comparing official R, `rook -O2`, and `rook -O3`.
+        details: String,
     },
 }
 
@@ -336,10 +382,15 @@ impl RookError {
             Self::Sema { .. } => DiagnosticCode::SemaResolutionError,
             Self::Ir { .. } => DiagnosticCode::IrVerificationFailed,
             Self::Codegen { .. } => DiagnosticCode::CodegenError,
+            Self::AotBundleCorrupt { .. } => DiagnosticCode::AotBundleCorrupt,
             Self::Runtime { .. } => DiagnosticCode::RuntimeError,
             Self::ToolQualityGate { .. } => DiagnosticCode::ToolQualityGateFailed,
             Self::LitDirective { .. } => DiagnosticCode::LitDirectiveError,
             Self::LitCheckFailure { .. } => DiagnosticCode::LitCheckFailed,
+            Self::BenchmarkCliUsage { .. } => DiagnosticCode::BenchmarkCliUsage,
+            Self::BenchmarkJsonParse { .. } => DiagnosticCode::BenchmarkJsonParse,
+            Self::BenchmarkProcessFailed { .. } => DiagnosticCode::BenchmarkProcessFailed,
+            Self::BenchmarkParityMismatch { .. } => DiagnosticCode::BenchmarkParityMismatch,
         }
     }
 
@@ -389,10 +440,15 @@ impl RookError {
             | Self::Io(_)
             | Self::Ir { span: None, .. }
             | Self::Codegen { .. }
+            | Self::AotBundleCorrupt { .. }
             | Self::Runtime { span: None, .. }
             | Self::ToolQualityGate { .. }
             | Self::LitDirective { .. }
-            | Self::LitCheckFailure { .. } => Vec::new(),
+            | Self::LitCheckFailure { .. }
+            | Self::BenchmarkCliUsage { .. }
+            | Self::BenchmarkJsonParse { .. }
+            | Self::BenchmarkProcessFailed { .. }
+            | Self::BenchmarkParityMismatch { .. } => Vec::new(),
         }
     }
 
@@ -429,10 +485,15 @@ impl RookError {
             | Self::Sema { .. }
             | Self::Ir { .. }
             | Self::Codegen { .. }
+            | Self::AotBundleCorrupt { .. }
             | Self::Runtime { .. }
             | Self::ToolQualityGate { .. }
             | Self::LitDirective { .. }
-            | Self::LitCheckFailure { .. } => None,
+            | Self::LitCheckFailure { .. }
+            | Self::BenchmarkCliUsage { .. }
+            | Self::BenchmarkJsonParse { .. }
+            | Self::BenchmarkProcessFailed { .. }
+            | Self::BenchmarkParityMismatch { .. } => None,
         }
     }
 

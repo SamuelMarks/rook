@@ -21,6 +21,7 @@ rook-lit.workspace = true
 rook-rir.workspace = true
 rook-rt.workspace = true
 rook-source.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

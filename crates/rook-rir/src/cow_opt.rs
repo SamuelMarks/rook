@@ -1,23 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-//! Copy-On-Modify (`COW`) reference-count optimization pass (`rook-rir::cow_opt`).
+//! Copy-On-Modify (`COW`) reference-count and loop-invariant bounds optimization passes (`rook-rir::cow_opt`).
 //!
-//! Performs two sound, semantics-preserving reference-count transformations on [`rook_core::Verified<RirModule>`]:
-//! 1. **Single-Owner `EnsureUnique` Elision**: Eliminates `rir.ensure_unique %v` when `%v` is
+//! Performs three sound, semantics-preserving transformations on [`rook_core::Verified<RirModule>`]:
+//! 1. **Loop-Invariant `VecLen` Hoisting ([`hoist_invariant_vec_len_and_bounds`])**: Hoists
+//!    loop-invariant `rir.vec_len` queries out of `rir.scf.for` bodies into enclosing preheader
+//!    blocks so LLVM's `LoopVectorize` and `IndVarSimplify` see invariant trip counts cleanly.
+//! 2. **Single-Owner `EnsureUnique` Elision**: Eliminates `rir.ensure_unique %v` when `%v` is
 //!    statically proven `CowState::UniqueOwned` (`refcount == 1`) and has only that single SSA use.
-//! 2. **Loop-Invariant & Balanced Borrow `Retain`/`Release` Elision**: Eliminates matched
+//! 3. **Loop-Invariant & Balanced Borrow `Retain`/`Release` Elision**: Eliminates matched
 //!    `rir.retain %v` / `rir.release %v` pairs within a basic block (including inside
 //!    `rir.scf.for` / `rir.scf.while` bodies for loop-invariant borrows) whenever no intervening
 //!    instruction mutates `%v` in place or passes `%v` to an escaping call.
 
 use crate::ir::{RirInst, RirModule, RirOp, RirType, ValId};
 use crate::verify::verify_rir;
-use rook_core::{InstId, RegionId, Unverified, Verified};
+use rook_core::{BlockId, InstId, RegionId, Unverified, Verified};
 use rook_error::RookResult;
 use rook_hlrir::HlCallee;
 use rook_sema::CowState;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Runs the full `RIR` optimization pipeline (`elide_redundant_rc`) on `verified`.
+/// Runs the full `RIR` optimization pipeline (`hoist_invariant_vec_len_and_bounds` -> `elide_redundant_rc`) on `verified`.
 ///
 /// # Arguments
 /// * `verified` - Input [`Verified<RirModule>`].
@@ -28,7 +31,93 @@ use std::collections::{BTreeMap, BTreeSet};
 /// # Errors
 /// Propagates post-pass [`verify_rir`] errors.
 pub fn optimize_rir(verified: Verified<RirModule>) -> RookResult<Verified<RirModule>> {
-    elide_redundant_rc(verified)
+    hoist_invariant_vec_len_and_bounds(verified).and_then(elide_redundant_rc)
+}
+
+/// Hoists loop-invariant `rir.vec_len` queries out of `rir.scf.for` bodies into preheader blocks.
+///
+/// # Arguments
+/// * `verified` - Input [`Verified<RirModule>`].
+///
+/// # Returns
+/// Hoisted and re-verified [`Verified<RirModule>`].
+///
+/// # Errors
+/// Propagates post-pass [`verify_rir`] errors.
+pub fn hoist_invariant_vec_len_and_bounds(
+    verified: Verified<RirModule>,
+) -> RookResult<Verified<RirModule>> {
+    let mut module = verified.into_inner();
+    let func_bodies: Vec<RegionId> = module.funcs.iter().map(|f| f.body).collect();
+    let empty_defs = BTreeSet::new();
+    for root_reg in func_bodies {
+        hoist_vec_len_in_region(&mut module, root_reg, &empty_defs);
+    }
+    verify_rir(Unverified::new(module))
+}
+
+/// Recursively hoists loop-invariant `RirOp::VecLen` instructions from `RirOp::ScfFor` entry blocks
+/// into enclosing preheaders whenever the queried vector dominates the loop.
+///
+/// # Arguments
+/// * `module` - Mutable [`RirModule`].
+/// * `reg_id` - Target [`RegionId`].
+/// * `outer_defs` - [`ValId`]s dominating `reg_id`.
+fn hoist_vec_len_in_region(module: &mut RirModule, reg_id: RegionId, outer_defs: &BTreeSet<ValId>) {
+    let bbs = module.region_blocks(reg_id).to_vec();
+    for bb_id in bbs {
+        let mut dom_defs = outer_defs.clone();
+        for p in module.block_params(bb_id) {
+            dom_defs.insert(p.val);
+        }
+        let orig = module.collect_block_insts(bb_id);
+        let mut rewritten = Vec::with_capacity(orig.len());
+        for inst in orig {
+            for child in inst.op.child_regions() {
+                let mut child_outer = dom_defs.clone();
+                let child_entry = module
+                    .region_blocks(child)
+                    .first()
+                    .copied()
+                    .unwrap_or(BlockId::MIN);
+                for cp in module.block_params(child_entry) {
+                    child_outer.insert(cp.val);
+                }
+                hoist_vec_len_in_region(module, child, &child_outer);
+            }
+            if let RirOp::ScfFor { body, .. } = inst.op {
+                let entry_bb = module
+                    .region_blocks(body)
+                    .first()
+                    .copied()
+                    .unwrap_or(BlockId::MIN);
+                let body_insts = module.collect_block_insts(entry_bb);
+                let mut hoisted = Vec::new();
+                let mut kept = Vec::with_capacity(body_insts.len());
+                for binst in body_insts {
+                    if let RirOp::VecLen { input } = binst.op
+                        && dom_defs.contains(&input)
+                    {
+                        for (rv, _) in &binst.results {
+                            dom_defs.insert(*rv);
+                        }
+                        hoisted.push(binst.id);
+                    } else {
+                        kept.push(binst.id);
+                    }
+                }
+                if !hoisted.is_empty() {
+                    module.set_block_insts(entry_bb, kept);
+                    rewritten.extend(hoisted);
+                }
+            }
+            for (rv, _) in &inst.results {
+                dom_defs.insert(*rv);
+            }
+            rewritten.push(inst.id);
+        }
+        module.set_block_insts(bb_id, rewritten);
+    }
 }
 
 /// Elides redundant `rir.ensure_unique` checks on unique single-use descriptors and eliminates

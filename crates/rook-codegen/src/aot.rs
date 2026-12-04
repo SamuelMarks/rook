@@ -4,7 +4,7 @@
 //! Translates [`MlirModule`] to LLVM IR (`.ll`) and drives host `clang` / LLVM target code generation
 //! across `-O0`..`-O3` behind an injectable [`LlvmToolDriver`] trait for deterministic testing.
 
-use crate::context::{CodegenContext, OptLevel, codegen_err};
+use crate::context::{CodegenContext, OptLevel, TargetConfig, codegen_err};
 use crate::llvm_ir::translate_mlir_to_llvm_ir;
 use crate::mlir::MlirModule;
 use core::fmt::Write as _;
@@ -16,6 +16,153 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Monotonic counter guaranteeing collision-free temporary source paths across threads.
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Platform dead-code stripping and math-library linker policy derived from an LLVM target triple.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkerStripPolicy {
+    /// Apple Mach-O targets (`*-apple-macosx*` / `*-apple-darwin*`): `-Wl,-dead_strip` and `-lm`.
+    MachODeadStrip,
+    /// Linux and BSD ELF targets (`*-linux-*` / `*-freebsd*` / `*-elf*`): `-Wl,--gc-sections` and `-lm`.
+    ElfGcSections,
+    /// Windows PE/COFF or freestanding targets (`*-windows-*`): no `-Wl` dead-strip or `-lm` flag.
+    PeOrDefault,
+}
+
+impl LinkerStripPolicy {
+    /// Selects the [`LinkerStripPolicy`] matching an LLVM target `triple` with zero `#[cfg]` branches.
+    ///
+    /// # Arguments
+    /// * `triple` - LLVM target triple string (e.g., `"arm64-apple-macosx14.0.0"`, `"x86_64-unknown-linux-gnu"`, `"x86_64-pc-windows-msvc"`).
+    ///
+    /// # Returns
+    /// Matching [`LinkerStripPolicy`].
+    #[must_use]
+    pub fn for_target_triple(triple: &str) -> Self {
+        let lower = triple.to_ascii_lowercase();
+        if lower.contains("apple") || lower.contains("darwin") {
+            Self::MachODeadStrip
+        } else if lower.contains("linux") || lower.contains("bsd") {
+            Self::ElfGcSections
+        } else {
+            Self::PeOrDefault
+        }
+    }
+
+    /// Returns platform dead-symbol stripping linker flags enabled when `opt >= OptLevel::O2`.
+    ///
+    /// # Arguments
+    /// * `opt` - Optimization level (`-O0`..`-O3`).
+    ///
+    /// # Returns
+    /// `&["-Wl,-dead_strip"]` on Mach-O (`-O2`/`-O3`), `&["-Wl,--gc-sections"]` on ELF (`-O2`/`-O3`), or `&[]`.
+    #[must_use]
+    pub const fn dead_strip_flags(self, opt: OptLevel) -> &'static [&'static str] {
+        match (self, opt) {
+            (Self::MachODeadStrip, OptLevel::O2 | OptLevel::O3) => &["-Wl,-dead_strip"],
+            (Self::ElfGcSections, OptLevel::O2 | OptLevel::O3) => &["-Wl,--gc-sections"],
+            (Self::PeOrDefault, _) | (_, OptLevel::O0 | OptLevel::O1) => &[],
+        }
+    }
+
+    /// Returns platform math library linker flags (`&["-lm"]` on Unix Mach-O/ELF, `&[]` on Windows/PE).
+    ///
+    /// # Returns
+    /// Static slice of math library flags.
+    #[must_use]
+    pub const fn libm_flags(self) -> &'static [&'static str] {
+        match self {
+            Self::MachODeadStrip | Self::ElfGcSections => &["-lm"],
+            Self::PeOrDefault => &[],
+        }
+    }
+}
+
+/// Extracts the `target triple = "..."` directive value from textual LLVM IR when present.
+///
+/// # Arguments
+/// * `llvm_ir` - Textual `.ll` module buffer.
+///
+/// # Returns
+/// `Some(triple)` when a `target triple = "..."` line is found, otherwise `None`.
+#[must_use]
+pub fn extract_triple_from_ir(llvm_ir: &str) -> Option<&str> {
+    llvm_ir.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix("target triple = \"")
+            .and_then(|rest| rest.strip_suffix('"'))
+    })
+}
+
+/// Extracts an optional `; rook-link-dir: <dir>` directive from standalone LLVM IR.
+///
+/// # Arguments
+/// * `llvm_ir` - Textual `.ll` module buffer.
+///
+/// # Returns
+/// `Some(link_dir)` when present, otherwise `None`.
+#[must_use]
+pub fn extract_link_dir_from_ir(llvm_ir: &str) -> Option<&str> {
+    llvm_ir
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("; rook-link-dir: "))
+}
+
+/// Resolves a direct `clang` binary and `-isysroot` flag pair when present on disk.
+///
+/// Bypasses macOS `/usr/bin/xcrun` trampoline overhead with zero `#[cfg]` branches.
+///
+/// # Arguments
+/// * `fallback_bin` - Fallback compiler executable name or path (`"clang"`).
+/// * `candidates` - Ordered `(clang_binary_path, sdk_root_dir)` candidate pairs.
+///
+/// # Returns
+/// Tuple `(resolved_clang_bin, extra_driver_args)`.
+#[must_use]
+pub fn resolve_clang_toolchain(
+    fallback_bin: &Path,
+    candidates: &[(&Path, &Path)],
+) -> (PathBuf, Vec<String>) {
+    for &(clang_path, sdk_path) in candidates {
+        if clang_path.is_file() && sdk_path.is_dir() {
+            return (
+                clang_path.to_path_buf(),
+                vec![
+                    "-isysroot".to_owned(),
+                    sdk_path.to_string_lossy().into_owned(),
+                ],
+            );
+        }
+    }
+    (fallback_bin.to_path_buf(), Vec::new())
+}
+
+/// Locates `librook_driver` (`dylib` or `so`) beside `driver_bin` when present.
+///
+/// Enables single-process AOT bundle execution without `pipe` or `execv`.
+///
+/// # Arguments
+/// * `driver_bin` - Optional path to the `rook` driver executable.
+/// * `policy` - Target [`LinkerStripPolicy`].
+///
+/// # Returns
+/// `Some(shared_lib_dir)` when a matching `librook_driver` shared library exists next to `driver_bin`.
+#[must_use]
+pub fn locate_driver_shared_lib_dir(
+    driver_bin: Option<&Path>,
+    policy: LinkerStripPolicy,
+) -> Option<PathBuf> {
+    let drv = driver_bin?;
+    let parent = drv.parent().filter(|p| !p.as_os_str().is_empty())?;
+    let filename = match policy {
+        LinkerStripPolicy::MachODeadStrip => "librook_driver.dylib",
+        LinkerStripPolicy::ElfGcSections => "librook_driver.so",
+        LinkerStripPolicy::PeOrDefault => return None,
+    };
+    parent
+        .join(filename)
+        .is_file()
+        .then(|| parent.to_path_buf())
+}
 
 /// Pluggable external LLVM/Clang toolchain runner used by [`AotCompiler`].
 pub trait LlvmToolDriver {
@@ -66,26 +213,76 @@ pub trait LlvmToolDriver {
         opt: OptLevel,
         out_bin: &Path,
     ) -> RookResult<()>;
+
+    /// Compiles textual LLVM IR (`llvm_ir`) and C runtime launcher stub (`c_stub`) directly into a
+    /// standalone native executable at `out_bin` in a single toolchain invocation.
+    ///
+    /// # Arguments
+    /// * `llvm_ir` - Valid `.ll` LLVM IR module text.
+    /// * `c_stub` - C `main` + ABI shim source text (or `""` when `@main` is embedded directly in `llvm_ir`).
+    /// * `opt` - Optimization level (`-O0`..`-O3`).
+    /// * `out_bin` - Destination executable path.
+    ///
+    /// # Returns
+    /// `Ok(())` when `out_bin` is compiled and linked.
+    ///
+    /// # Errors
+    /// Returns [`rook_error::RookError::Io`] or [`rook_error::RookError::Codegen`] if compilation or linking fails.
+    fn compile_ir_and_link_executable(
+        &self,
+        llvm_ir: &str,
+        c_stub: &str,
+        opt: OptLevel,
+        out_bin: &Path,
+    ) -> RookResult<()>;
+}
+
+/// Removes temporary translation unit files on best-effort cleanup.
+///
+/// # Arguments
+/// * `paths` - Slice of temporary file paths to remove.
+fn cleanup_temp_files(paths: &[PathBuf]) {
+    for path in paths {
+        let _ = fs::remove_file(path);
+    }
 }
 
 /// Production [`LlvmToolDriver`] backed by host `clang`.
 #[derive(Debug, Clone)]
 pub struct ClangToolDriver {
-    /// Executable name or path of `clang` (defaults to `"clang"`).
+    /// Executable name or path of `clang`.
     pub clang_bin: PathBuf,
     /// Scratch directory for temporary `.ll` / `.c` translation units.
     pub temp_dir: PathBuf,
+    /// Additional driver arguments (e.g., `["-isysroot", "<sdk>"]` when bypassing `xcrun`).
+    pub extra_args: Vec<String>,
 }
 
 impl Default for ClangToolDriver {
-    /// Constructs a [`ClangToolDriver`] invoking `"clang"` from `PATH`.
+    /// Constructs a [`ClangToolDriver`] resolving direct Xcode/CLT `clang` when present or `"clang"` on `PATH`.
     ///
     /// # Returns
     /// Default [`ClangToolDriver`].
     fn default() -> Self {
+        let candidates = [
+            (
+                Path::new(
+                    "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang",
+                ),
+                Path::new(
+                    "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
+                ),
+            ),
+            (
+                Path::new("/Library/Developer/CommandLineTools/usr/bin/clang"),
+                Path::new("/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"),
+            ),
+        ];
+        let (clang_bin, extra_args) = resolve_clang_toolchain(Path::new("clang"), &candidates);
         Self {
-            clang_bin: PathBuf::from("clang"),
+            clang_bin,
             temp_dir: std::env::temp_dir(),
+            extra_args,
         }
     }
 }
@@ -104,40 +301,47 @@ impl ClangToolDriver {
         Self {
             clang_bin,
             temp_dir,
+            extra_args: Vec::new(),
         }
     }
 
-    /// Writes `src_text` to a temporary file with `ext` and invokes `self.clang_bin`.
+    /// Writes each `(ext, src_text)` translation unit to a unique temporary file and invokes `self.clang_bin`.
     ///
     /// # Arguments
-    /// * `ext` - File extension (`"ll"` or `"c"`).
-    /// * `prefix_args` - Arguments preceding the temporary source file path.
-    /// * `suffix_args` - Arguments following the temporary source file path.
-    /// * `src_text` - LLVM IR or C source text.
+    /// * `sources` - Ordered `(extension, source_text)` pairs (`"ll"` and/or `"c"`).
+    /// * `prefix_args` - Arguments preceding the temporary source file paths.
+    /// * `suffix_args` - Arguments following the temporary source file paths.
     ///
     /// # Returns
     /// Captured stdout bytes on exit status `0`.
     ///
     /// # Errors
     /// Returns [`rook_error::RookError::Io`] or [`rook_error::RookError::Codegen`] if writing, spawning, or compilation fails.
-    fn run_clang_with_temp(
+    fn run_clang_with_temps(
         &self,
-        ext: &str,
+        sources: &[(&str, &str)],
         prefix_args: &[&str],
         suffix_args: &[&str],
-        src_text: &str,
     ) -> RookResult<Vec<u8>> {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_src = self
-            .temp_dir
-            .join(format!("rook_clang_{}_{seq}.{ext}", std::process::id()));
-        fs::write(&tmp_src, src_text).map_err(rook_error::RookError::from)?;
+        let pid = std::process::id();
+        let mut tmp_paths = Vec::with_capacity(sources.len());
+        for &(ext, src_text) in sources {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_src = self.temp_dir.join(format!("rook_clang_{pid}_{seq}.{ext}"));
+            let write_res = fs::write(&tmp_src, src_text);
+            tmp_paths.push(tmp_src);
+            if let Err(err) = write_res {
+                cleanup_temp_files(&tmp_paths);
+                return Err(rook_error::RookError::from(err));
+            }
+        }
         let output_res = Command::new(&self.clang_bin)
+            .args(&self.extra_args)
             .args(prefix_args)
-            .arg(&tmp_src)
+            .args(&tmp_paths)
             .args(suffix_args)
             .output();
-        let _ = fs::remove_file(&tmp_src);
+        cleanup_temp_files(&tmp_paths);
         let output = output_res.map_err(|e| {
             codegen_err(&format!(
                 "failed to spawn '{}': {e}",
@@ -165,11 +369,10 @@ impl LlvmToolDriver for ClangToolDriver {
     /// # Errors
     /// Propagates [`rook_error::RookError::Codegen`] or [`rook_error::RookError::Io`] on `clang` failure.
     fn ir_to_assembly(&self, llvm_ir: &str, opt: OptLevel) -> RookResult<String> {
-        let stdout = self.run_clang_with_temp(
-            "ll",
+        let stdout = self.run_clang_with_temps(
+            &[("ll", llvm_ir)],
             &[opt.as_clang_flag(), "-Wno-override-module", "-S"],
             &["-o", "-"],
-            llvm_ir,
         )?;
         Ok(String::from_utf8_lossy(&stdout).into_owned())
     }
@@ -188,11 +391,10 @@ impl LlvmToolDriver for ClangToolDriver {
     /// Propagates [`rook_error::RookError::Codegen`] or [`rook_error::RookError::Io`] on `clang` failure.
     fn ir_to_object(&self, llvm_ir: &str, opt: OptLevel, out_obj: &Path) -> RookResult<()> {
         let out_str = out_obj.to_string_lossy();
-        let _ = self.run_clang_with_temp(
-            "ll",
+        let _ = self.run_clang_with_temps(
+            &[("ll", llvm_ir)],
             &[opt.as_clang_flag(), "-Wno-override-module", "-c"],
             &["-o", &out_str],
-            llvm_ir,
         )?;
         Ok(())
     }
@@ -219,12 +421,64 @@ impl LlvmToolDriver for ClangToolDriver {
     ) -> RookResult<()> {
         let obj_str = obj_path.to_string_lossy();
         let bin_str = out_bin.to_string_lossy();
-        #[cfg(windows)]
-        let suffix_args: [&str; 2] = ["-o", &bin_str];
-        #[cfg(not(windows))]
-        let suffix_args: [&str; 3] = ["-lm", "-o", &bin_str];
-        let _ =
-            self.run_clang_with_temp("c", &[opt.as_clang_flag(), &obj_str], &suffix_args, c_stub)?;
+        let policy = LinkerStripPolicy::for_target_triple(&TargetConfig::host().triple);
+        let mut prefix_args = vec![opt.as_clang_flag(), &obj_str];
+        prefix_args.extend_from_slice(policy.dead_strip_flags(opt));
+        let mut suffix_args = Vec::with_capacity(3);
+        suffix_args.extend_from_slice(policy.libm_flags());
+        suffix_args.extend_from_slice(&["-o", &bin_str]);
+        let _ = self.run_clang_with_temps(&[("c", c_stub)], &prefix_args, &suffix_args)?;
+        Ok(())
+    }
+
+    /// Compiles `llvm_ir` and `c_stub` directly into `out_bin` in **one single `clang` invocation**
+    /// with target-matched dead-symbol stripping (`-Wl,-dead_strip` / `-Wl,--gc-sections`).
+    ///
+    /// # Arguments
+    /// * `llvm_ir` - Valid `.ll` LLVM IR module text.
+    /// * `c_stub` - C `main` + ABI shim source text (when empty, only `llvm_ir` is compiled).
+    /// * `opt` - Optimization level (`-O0`..`-O3`).
+    /// * `out_bin` - Destination executable path.
+    ///
+    /// # Returns
+    /// `Ok(())` when `out_bin` is compiled and linked.
+    ///
+    /// # Errors
+    /// Propagates [`rook_error::RookError::Codegen`] or [`rook_error::RookError::Io`] on `clang` failure.
+    fn compile_ir_and_link_executable(
+        &self,
+        llvm_ir: &str,
+        c_stub: &str,
+        opt: OptLevel,
+        out_bin: &Path,
+    ) -> RookResult<()> {
+        let host_triple = TargetConfig::host().triple;
+        let triple = extract_triple_from_ir(llvm_ir).unwrap_or(&host_triple);
+        let policy = LinkerStripPolicy::for_target_triple(triple);
+        let mut prefix_args = vec![opt.as_clang_flag(), "-Wno-override-module"];
+        prefix_args.extend_from_slice(policy.dead_strip_flags(opt));
+
+        let mut owned_link_flags: Vec<String> = Vec::new();
+        if let Some(link_dir) = extract_link_dir_from_ir(llvm_ir) {
+            owned_link_flags.push(format!("-L{link_dir}"));
+            owned_link_flags.push(format!("-Wl,-rpath,{link_dir}"));
+            owned_link_flags.push("-lrook_driver".to_owned());
+        }
+
+        let bin_str = out_bin.to_string_lossy();
+        let mut suffix_args: Vec<&str> = Vec::with_capacity(6);
+        for flag in &owned_link_flags {
+            suffix_args.push(flag.as_str());
+        }
+        suffix_args.extend_from_slice(policy.libm_flags());
+        suffix_args.extend_from_slice(&["-o", &bin_str]);
+
+        let sources: &[(&str, &str)] = if c_stub.is_empty() {
+            &[("ll", llvm_ir)]
+        } else {
+            &[("ll", llvm_ir), ("c", c_stub)]
+        };
+        let _ = self.run_clang_with_temps(sources, &prefix_args, &suffix_args)?;
         Ok(())
     }
 }
@@ -296,72 +550,178 @@ impl<'a> AotCompiler<'a> {
         self.driver.ir_to_object(&ll, self.ctx.opt_level, out_obj)
     }
 
-    /// Compiles `module` into a native object file and links a standalone executable at `out_bin`.
+    /// Compiles `module` and links a standalone native executable at `out_bin` in a single driver invocation.
     ///
-    /// When `runtime_driver_bin` and `r_source` are supplied (`rook build`), the linked executable
-    /// embeds the R module source and dispatches full `rook-rt` execution while linking the compiled
-    /// `.o` object code into the binary image.
+    /// When `librook_driver` is available beside `runtime_driver_bin`, emits a single-unit `.ll`
+    /// module calling `@rook_driver_exec_bundle_c` directly in-process (zero `pipe` / `execv` hop
+    /// and a single `clang -cc1` frontend invocation); otherwise links the portable C pipe launcher.
     ///
     /// # Arguments
     /// * `module` - Lowered/optimized [`MlirModule`].
     /// * `out_bin` - Destination executable path.
-    /// * `r_source` - Original R source text to embed in the standalone binary.
+    /// * `bundle_bytes` - Pre-lowered binary program bundle bytes to embed in the standalone binary.
     /// * `runtime_driver_bin` - Optional path to the `rook` runtime driver binary.
     ///
     /// # Returns
     /// `Ok(())` when `out_bin` is compiled and linked.
     ///
     /// # Errors
-    /// Propagates `.ll`/`.o` compilation or linker errors.
+    /// Propagates `.ll` translation or single-step `compile_ir_and_link_executable` errors.
     pub fn emit_standalone_executable(
         &self,
         module: &MlirModule,
         out_bin: &Path,
-        r_source: &str,
+        bundle_bytes: &[u8],
         runtime_driver_bin: Option<&Path>,
     ) -> RookResult<()> {
         let ll = self.emit_llvm_ir(module)?;
-        let obj_path = out_bin.with_extension("rook_tmp.o");
-        self.driver
-            .ir_to_object(&ll, self.ctx.opt_level, &obj_path)?;
-        let c_stub = generate_c_runtime_stub(&ll, r_source, runtime_driver_bin);
-        let link_res = self
-            .driver
-            .link_executable(&obj_path, &c_stub, self.ctx.opt_level, out_bin);
-        let _ = fs::remove_file(&obj_path);
-        link_res
+        let policy = LinkerStripPolicy::for_target_triple(&self.ctx.target.triple);
+        if let Some(link_dir) = locate_driver_shared_lib_dir(runtime_driver_bin, policy) {
+            let fused_ll = build_self_contained_driver_ll(&ll, bundle_bytes, &link_dir);
+            return self.driver.compile_ir_and_link_executable(
+                &fused_ll,
+                "",
+                self.ctx.opt_level,
+                out_bin,
+            );
+        }
+        let c_stub =
+            generate_c_runtime_stub(&ll, bundle_bytes, runtime_driver_bin, self.ctx.opt_level);
+        let standalone_ll = internalize_standalone_ir(&ll);
+        self.driver.compile_ir_and_link_executable(
+            &standalone_ll,
+            &c_stub,
+            self.ctx.opt_level,
+            out_bin,
+        )
     }
 }
 
-/// Generates the C ABI shim and `main(int argc, char **argv)` launcher linked against `module.o`.
+/// Builds a single-unit LLVM IR module embedding `@ROOK_BUNDLE` and in-process `@main`.
+///
+/// # Arguments
+/// * `llvm_ir` - Emitted `.ll` module text.
+/// * `bundle_bytes` - Serialized `ROOKAOT\x01` bundle bytes.
+/// * `link_dir` - Directory containing `librook_driver`.
+///
+/// # Returns
+/// Self-contained `.ll` module text with `@main`.
+#[must_use]
+pub fn build_self_contained_driver_ll(
+    llvm_ir: &str,
+    bundle_bytes: &[u8],
+    link_dir: &Path,
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "; rook-link-dir: {}", link_dir.display());
+    for line in llvm_ir.lines() {
+        if let Some(rest) = line.strip_prefix("declare ") {
+            let (ret_part, after_at) = rest.split_once('@').unwrap_or(("void", ""));
+            let ret_tok = ret_part.trim();
+            if after_at.starts_with("llvm.") {
+                let _ = writeln!(out, "{line}");
+                continue;
+            }
+            let ret_body = match ret_tok {
+                "void" => "ret void",
+                "i1" => "ret i1 false",
+                "i32" => "ret i32 0",
+                "i64" => "ret i64 0",
+                "double" => "ret double 0.0",
+                _ => "ret ptr null",
+            };
+            let _ = writeln!(out, "define internal {rest} {{ entry: {ret_body} }}");
+        } else if let Some(rest) = line.strip_prefix("define ") {
+            let _ = writeln!(out, "define internal {rest}");
+        } else {
+            let _ = writeln!(out, "{line}");
+        }
+    }
+    let arr_len = bundle_bytes.len().saturating_add(1);
+    let elems: Vec<String> = bundle_bytes
+        .iter()
+        .copied()
+        .chain(core::iter::once(0_u8))
+        .map(|b| format!("i8 {b}"))
+        .collect();
+    let _ = writeln!(
+        out,
+        "@ROOK_BUNDLE = private unnamed_addr constant [{arr_len} x i8] [{}], align 1",
+        elems.join(", ")
+    );
+    let _ = writeln!(
+        out,
+        "declare i32 @rook_driver_exec_bundle_c(ptr, i64, i32, ptr)"
+    );
+    let _ = writeln!(out, "define i32 @main(i32 %argc, ptr %argv) {{");
+    let _ = writeln!(out, "entry:");
+    let _ = writeln!(
+        out,
+        "  %rc = call i32 @rook_driver_exec_bundle_c(ptr @ROOK_BUNDLE, i64 {}, i32 %argc, ptr %argv)",
+        bundle_bytes.len()
+    );
+    let _ = writeln!(out, "  ret i32 %rc");
+    let _ = writeln!(out, "}}");
+    out
+}
+
+/// Marks module-level `@rook_fn_*` definitions `internal` for standalone executable builds so
+/// LLVM's `GlobalDCE` and linker dead-stripping discard unreferenced IR helpers cleanly.
+///
+/// # Arguments
+/// * `llvm_ir` - Emitted `.ll` module text.
+///
+/// # Returns
+/// `.ll` text with `define internal ` linkage on module functions.
+#[must_use]
+fn internalize_standalone_ir(llvm_ir: &str) -> String {
+    llvm_ir.replace("\ndefine ", "\ndefine internal ")
+}
+
+/// Generates the C ABI shim and `main(int argc, char **argv)` launcher linked with the `.ll` module.
 ///
 /// # Arguments
 /// * `llvm_ir` - Generated `.ll` text (scanned for `declare` runtime helper symbols to stub cleanly).
-/// * `r_source` - Embedded R program source text.
-/// * `runtime_driver_bin` - Optional `rook` runtime executable path for full R execution.
+/// * `bundle_bytes` - Embedded `ROOKAOT\x01` pre-lowered program bundle bytes.
+/// * `runtime_driver_bin` - Optional `rook` runtime executable path for zero-parse bundle execution.
+/// * `opt` - Optimization level (`-O0`..`-O3`) forwarded to `rook exec-bundle`.
 ///
 /// # Returns
-/// Valid C99 source text.
+/// Valid C99/C11 source text.
 #[allow(clippy::too_many_lines)]
 fn generate_c_runtime_stub(
     llvm_ir: &str,
-    r_source: &str,
+    bundle_bytes: &[u8],
     runtime_driver_bin: Option<&Path>,
+    opt: OptLevel,
 ) -> String {
     let mut c = String::new();
     c.push_str("#ifdef _WIN32\n");
     c.push_str("#define _CRT_SECURE_NO_WARNINGS 1\n");
-    c.push_str("#endif\n");
     c.push_str("#include <stdint.h>\n");
-    c.push_str("#include <stdio.h>\n");
     c.push_str("#include <stdlib.h>\n");
-    c.push_str("#ifdef _WIN32\n");
+    c.push_str("#include <fcntl.h>\n");
+    c.push_str("#include <io.h>\n");
     c.push_str("#include <process.h>\n");
     c.push_str("#else\n");
-    c.push_str("#include <unistd.h>\n");
+    c.push_str("typedef __INT32_TYPE__ int32_t;\n");
+    c.push_str("typedef __INT64_TYPE__ int64_t;\n");
+    c.push_str("typedef __SIZE_TYPE__ size_t;\n");
+    c.push_str("typedef long ssize_t;\n");
+    c.push_str("typedef int pid_t;\n");
+    c.push_str("#define NULL ((void *)0)\n");
+    c.push_str("extern void *calloc(size_t, size_t);\n");
+    c.push_str("extern void free(void *);\n");
+    c.push_str("extern int pipe(int[2]);\n");
+    c.push_str("extern ssize_t write(int, const void *, size_t);\n");
+    c.push_str("extern int close(int);\n");
+    c.push_str("extern int dup2(int, int);\n");
+    c.push_str("extern pid_t fork(void);\n");
+    c.push_str("extern int execv(const char *, char *const[]);\n");
+    c.push_str("extern _Noreturn void _exit(int);\n");
     c.push_str("#endif\n");
 
-    // Provide C ABI link symbols for core runtime declarations referenced by module.o
+    // Provide C ABI link symbols for core runtime declarations referenced by module IR
     let _ = writeln!(c, "void rook_rt_retain(void *p) {{ (void)p; }}");
     let _ = writeln!(c, "void rook_rt_release(void *p) {{ (void)p; }}");
     let _ = writeln!(c, "void *rook_rt_ensure_unique(void *p) {{ return p; }}");
@@ -416,47 +776,47 @@ fn generate_c_runtime_stub(
         }
     }
 
-    let bytes_csv = r_source
-        .as_bytes()
+    let bytes_csv = bundle_bytes
         .iter()
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join(",");
     let _ = writeln!(
         c,
-        "static const unsigned char ROOK_SRC[] = {{ {bytes_csv}{comma}0 }};",
+        "static const unsigned char ROOK_BUNDLE[] = {{ {bytes_csv}{comma}0 }};",
         comma = if bytes_csv.is_empty() { "" } else { "," }
     );
-    let _ = writeln!(c, "static const size_t ROOK_SRC_LEN = {};", r_source.len());
+    let _ = writeln!(
+        c,
+        "static const size_t ROOK_BUNDLE_LEN = {};",
+        bundle_bytes.len()
+    );
 
     if let Some(drv) = runtime_driver_bin {
         let escaped_drv = drv
             .to_string_lossy()
             .replace('\\', "\\\\")
             .replace('"', "\\\"");
+        let opt_flag = opt.as_clang_flag();
         c.push_str("int main(int argc, char **argv) {\n");
         c.push_str("#ifdef _WIN32\n");
-        c.push_str("  const char *tdir = getenv(\"TEMP\");\n");
-        c.push_str("  if (!tdir || !tdir[0]) tdir = \".\";\n");
-        c.push_str("  char tmp_tpl[1024];\n");
+        c.push_str("  int pfd[2];\n");
         c.push_str(
-            "  snprintf(tmp_tpl, sizeof(tmp_tpl), \"%s\\\\rook_aot_%d.R\", tdir, _getpid());\n",
+            "  if (_pipe(pfd, (unsigned int)(ROOK_BUNDLE_LEN + 256), _O_BINARY) != 0) return 1;\n",
         );
-        c.push_str("  FILE *fp = fopen(tmp_tpl, \"wb\");\n");
-        c.push_str("  if (!fp) return 1;\n");
         c.push_str(
-            "  if (ROOK_SRC_LEN > 0 && fwrite(ROOK_SRC, 1, ROOK_SRC_LEN, fp) != ROOK_SRC_LEN) { fclose(fp); remove(tmp_tpl); return 1; }\n",
+            "  if (ROOK_BUNDLE_LEN > 0 && _write(pfd[1], ROOK_BUNDLE, (unsigned int)ROOK_BUNDLE_LEN) < 0) { _close(pfd[0]); _close(pfd[1]); return 1; }\n",
         );
-        c.push_str("  fclose(fp);\n");
+        c.push_str("  _close(pfd[1]);\n");
+        c.push_str("  if (_dup2(pfd[0], 0) < 0) { _close(pfd[0]); return 1; }\n");
+        c.push_str("  _close(pfd[0]);\n");
         let _ = writeln!(c, "  char qdrv[] = \"\\\"{escaped_drv}\\\"\";");
-        c.push_str("  char qtmp[1040];\n");
-        c.push_str("  snprintf(qtmp, sizeof(qtmp), \"\\\"%s\\\"\", tmp_tpl);\n");
         c.push_str(
             "  const char **nargv = (const char **)calloc((size_t)argc + 4, sizeof(const char *));\n",
         );
         c.push_str("  nargv[0] = qdrv;\n");
-        c.push_str("  nargv[1] = \"run\";\n");
-        c.push_str("  nargv[2] = qtmp;\n");
+        c.push_str("  nargv[1] = \"exec-bundle\";\n");
+        let _ = writeln!(c, "  nargv[2] = \"{opt_flag}\";");
         c.push_str(
             "  if (argc > 1) { nargv[3] = \"--\"; for (int i = 1; i < argc; ++i) nargv[i + 3] = argv[i]; }\n",
         );
@@ -464,28 +824,52 @@ fn generate_c_runtime_stub(
             c,
             "  intptr_t rc = _spawnv(_P_WAIT, \"{escaped_drv}\", (const char *const *)nargv);"
         );
-        c.push_str("  remove(tmp_tpl); free((void *)nargv); return rc < 0 ? 127 : (int)rc;\n");
+        c.push_str("  free((void *)nargv); return rc < 0 ? 127 : (int)rc;\n");
         c.push_str("#else\n");
-        c.push_str("  char tmp_tpl[] = \"/tmp/rook_aot_XXXXXX\";\n");
-        c.push_str("  int fd = mkstemp(tmp_tpl);\n");
-        c.push_str("  if (fd < 0) return 1;\n");
+        c.push_str("  int pfd[2];\n");
+        c.push_str("  if (pipe(pfd) != 0) return 1;\n");
+        c.push_str("  if (ROOK_BUNDLE_LEN <= 16384) {\n");
+        c.push_str("    size_t off = 0;\n");
+        c.push_str("    while (off < ROOK_BUNDLE_LEN) {\n");
+        c.push_str("      ssize_t nw = write(pfd[1], ROOK_BUNDLE + off, ROOK_BUNDLE_LEN - off);\n");
+        c.push_str("      if (nw <= 0) { close(pfd[0]); close(pfd[1]); return 1; }\n");
+        c.push_str("      off += (size_t)nw;\n");
+        c.push_str("    }\n");
+        c.push_str("    close(pfd[1]);\n");
+        c.push_str("  } else {\n");
+        c.push_str("    pid_t writer = fork();\n");
+        c.push_str("    if (writer < 0) { close(pfd[0]); close(pfd[1]); return 1; }\n");
+        c.push_str("    if (writer == 0) {\n");
+        c.push_str("      close(pfd[0]);\n");
+        c.push_str("      size_t off = 0;\n");
+        c.push_str("      while (off < ROOK_BUNDLE_LEN) {\n");
         c.push_str(
-            "  if (ROOK_SRC_LEN > 0 && write(fd, ROOK_SRC, ROOK_SRC_LEN) < 0) { close(fd); unlink(tmp_tpl); return 1; }\n",
+            "        ssize_t nw = write(pfd[1], ROOK_BUNDLE + off, ROOK_BUNDLE_LEN - off);\n",
         );
-        c.push_str("  close(fd);\n");
+        c.push_str("        if (nw <= 0) _exit(1);\n");
+        c.push_str("        off += (size_t)nw;\n");
+        c.push_str("      }\n");
+        c.push_str("      close(pfd[1]);\n");
+        c.push_str("      _exit(0);\n");
+        c.push_str("    }\n");
+        c.push_str("    close(pfd[1]);\n");
+        c.push_str("  }\n");
+        c.push_str("  if (dup2(pfd[0], 0) < 0) { close(pfd[0]); return 1; }\n");
+        c.push_str("  close(pfd[0]);\n");
         c.push_str("  char **nargv = (char **)calloc((size_t)argc + 4, sizeof(char *));\n");
         let _ = writeln!(c, "  nargv[0] = (char *)\"{escaped_drv}\";");
-        c.push_str("  nargv[1] = (char *)\"run\";\n");
-        c.push_str("  nargv[2] = tmp_tpl;\n");
+        c.push_str("  nargv[1] = (char *)\"exec-bundle\";\n");
+        let _ = writeln!(c, "  nargv[2] = (char *)\"{opt_flag}\";");
         c.push_str(
             "  if (argc > 1) { nargv[3] = (char *)\"--\"; for (int i = 1; i < argc; ++i) nargv[i + 3] = argv[i]; }\n",
         );
         let _ = writeln!(c, "  execv(\"{escaped_drv}\", nargv);");
-        c.push_str("  unlink(tmp_tpl); free(nargv); return 127;\n");
+        c.push_str("  free(nargv);\n");
+        c.push_str("  return 127;\n");
         c.push_str("#endif\n");
         c.push_str("}\n");
     } else {
-        c.push_str("int main(void) { return ROOK_SRC[0] == 255 ? 1 : 0; }\n");
+        c.push_str("int main(void) { return ROOK_BUNDLE[0] == 255 ? 1 : 0; }\n");
     }
     c
 }

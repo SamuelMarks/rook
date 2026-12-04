@@ -5,8 +5,9 @@
 
 use rook_codegen::{ClangToolDriver, OptLevel};
 use rook_driver::{
-    Fc1Action, FmtMode, InputFormat, PassStage, RookCommand, fc1_exit_code, parse_fc1_args,
-    parse_rook_args, rook_exit_code, run_fc1_cli, run_repl, run_rook_cli,
+    Fc1Action, FmtMode, InputFormat, PassStage, RookCommand, exec_bundle_status, fc1_exit_code,
+    parse_fc1_args, parse_rook_args, rook_driver_exec_bundle_c, rook_exit_code, run_fc1_cli,
+    run_repl, run_rook_cli,
 };
 use rook_error::{RookError, RookResult, ensure};
 #[cfg(unix)]
@@ -301,6 +302,15 @@ fn cli_parsers_cover_all_flags_opt_levels_and_error_branches() -> RookResult<()>
             },
         "repl command",
     )?;
+    let eb_cmd = parse_rook_args(&argv(&["rook", "exec-bundle", "-O3", "--", "argA", "argB"]))?;
+    ensure(
+        eb_cmd
+            == RookCommand::ExecBundle {
+                opt_level: OptLevel::O3,
+                trailing_args: vec!["argA".to_owned(), "argB".to_owned()],
+            },
+        "exec-bundle command",
+    )?;
 
     for bad_rook in [
         &["rook"][..],
@@ -320,6 +330,7 @@ fn cli_parsers_cover_all_flags_opt_levels_and_error_branches() -> RookResult<()>
         &["rook", "fmt", "--bad", "a.R"][..],
         &["rook", "fmt", "a.R", "b.R"][..],
         &["rook", "repl", "extra"][..],
+        &["rook", "exec-bundle", "--bad"][..],
     ] {
         ensure(
             parse_rook_args(&argv(bad_rook)).is_err(),
@@ -633,13 +644,15 @@ fn fc1_and_rook_pipelines_aot_jit_fmt_repl_and_binaries_succeed() -> RookResult<
     // `rook build` AOT compilation + executing the resulting native binary with CLI arguments!
     let aot_bin = tmp.join(format!("sample_aot_bin{}", std::env::consts::EXE_SUFFIX));
     let aot_str = aot_bin.to_string_lossy().into_owned();
-    run_rook_cli(
-        &argv(&["rook", "build", &r_str, "-o", &aot_str, "-O3"]),
-        &clang,
-        Some(&rook_exe),
-        &mut empty_in,
-        &mut Vec::new(),
-    )?;
+    for opt_f in ["-O0", "-O1", "-O2", "-O3"] {
+        run_rook_cli(
+            &argv(&["rook", "build", &r_str, "-o", &aot_str, opt_f]),
+            &clang,
+            Some(&rook_exe),
+            &mut empty_in,
+            &mut Vec::new(),
+        )?;
+    }
     let aot_exec = Command::new(&aot_bin)
         .args(["alpha", "beta", "gamma"])
         .output()?;
@@ -647,7 +660,14 @@ fn fc1_and_rook_pipelines_aot_jit_fmt_repl_and_binaries_succeed() -> RookResult<
         aot_exec.status.success() && String::from_utf8_lossy(&aot_exec.stdout).contains("[1] 53"),
         "AOT binary ran and printed [1] 53",
     )?;
-    for bad_build in [&bad_r_str, &"/nonexistent_build.R".to_owned()] {
+    let sema_err_r = tmp.join("sema_err.R");
+    fs::write(&sema_err_r, "names(1L) <- \"a\"\n")?;
+    let sema_err_str = sema_err_r.to_string_lossy().into_owned();
+    for bad_build in [
+        &bad_r_str,
+        &sema_err_str,
+        &"/nonexistent_build.R".to_owned(),
+    ] {
         ensure(
             run_rook_cli(
                 &argv(&["rook", "build", bad_build, "-o", &aot_str]),
@@ -658,6 +678,130 @@ fn fc1_and_rook_pipelines_aot_jit_fmt_repl_and_binaries_succeed() -> RookResult<
             )
             .is_err(),
             "rook build error path",
+        )?;
+    }
+
+    // `rook exec-bundle` success and error paths (FailingReader, corrupt bundle, FailingWriter)
+    let valid_bundle = rook_eval::PreloweredBundle::compile_source(
+        rook_core::FileId::MIN,
+        "print(length(commandArgs()) + 10L)\n",
+        rook_eval::OptLevelTag::O3,
+    )?
+    .encode();
+    let mut eb_out = Vec::new();
+    run_rook_cli(
+        &argv(&["rook", "exec-bundle", "-O3", "--", "p", "q"]),
+        &clang,
+        None,
+        &mut Cursor::new(valid_bundle.clone()),
+        &mut eb_out,
+    )?;
+    ensure(
+        String::from_utf8_lossy(&eb_out).contains("[1] 12"),
+        "exec-bundle output",
+    )?;
+    ensure(
+        run_rook_cli(
+            &argv(&["rook", "exec-bundle"]),
+            &clang,
+            None,
+            &mut FailingReader,
+            &mut Vec::new(),
+        )
+        .is_err(),
+        "exec-bundle reader fail",
+    )?;
+    ensure(
+        run_rook_cli(
+            &argv(&["rook", "exec-bundle"]),
+            &clang,
+            None,
+            &mut Cursor::new(b"corrupt".to_vec()),
+            &mut Vec::new(),
+        )
+        .is_err(),
+        "exec-bundle corrupt bundle fail",
+    )?;
+    ensure(
+        run_rook_cli(
+            &argv(&["rook", "exec-bundle"]),
+            &clang,
+            None,
+            &mut Cursor::new(valid_bundle.clone()),
+            &mut FailingWriter { remaining_ok: 0 },
+        )
+        .is_err(),
+        "exec-bundle writer fail",
+    )?;
+
+    // `exec_bundle_status` & `rook_driver_exec_bundle_c` C-ABI entrypoint across all branches
+    let mut c_abi_out = Vec::new();
+    let mut c_abi_err = Vec::new();
+    ensure(
+        exec_bundle_status(
+            &valid_bundle,
+            vec!["x".to_owned()],
+            &mut c_abi_out,
+            &mut c_abi_err,
+        ) == 0
+            && String::from_utf8_lossy(&c_abi_out).contains("[1] 11"),
+        "exec_bundle_status ok",
+    )?;
+    ensure(
+        exec_bundle_status(b"corrupt", Vec::new(), &mut Vec::new(), &mut c_abi_err) == 1,
+        "exec_bundle_status corrupt bundle err",
+    )?;
+    ensure(
+        exec_bundle_status(
+            &valid_bundle,
+            Vec::new(),
+            &mut FailingWriter { remaining_ok: 0 },
+            &mut c_abi_err,
+        ) == 1,
+        "exec_bundle_status writer err",
+    )?;
+
+    let silent_bundle = rook_eval::PreloweredBundle::compile_source(
+        rook_core::FileId::MIN,
+        "invisible(length(commandArgs()))\n",
+        rook_eval::OptLevelTag::O3,
+    )?
+    .encode();
+    let c_arg0 = std::ffi::CString::new("prog").map_err(|e| RookError::Codegen {
+        message: e.to_string(),
+    })?;
+    let c_arg1 = std::ffi::CString::new("alpha").map_err(|e| RookError::Codegen {
+        message: e.to_string(),
+    })?;
+    let ptr_table: [*const core::ffi::c_char; 3] =
+        [c_arg0.as_ptr(), c_arg1.as_ptr(), core::ptr::null()];
+    // SAFETY: All pointer/length combinations below satisfy `rook_driver_exec_bundle_c` preconditions.
+    unsafe {
+        ensure(
+            rook_driver_exec_bundle_c(core::ptr::null(), 0, 0, core::ptr::null()) == 1,
+            "zero-len null bundle returns 1",
+        )?;
+        ensure(
+            rook_driver_exec_bundle_c(core::ptr::null(), 4, 1, ptr_table.as_ptr()) == 1,
+            "non-zero-len null bundle with argc=1 returns 1",
+        )?;
+        ensure(
+            rook_driver_exec_bundle_c(
+                silent_bundle.as_ptr(),
+                silent_bundle.len(),
+                0,
+                core::ptr::null(),
+            ) == 0,
+            "valid bundle with null argv returns 0",
+        )?;
+        ensure(
+            rook_driver_exec_bundle_c(
+                silent_bundle.as_ptr(),
+                silent_bundle.len(),
+                3,
+                ptr_table.as_ptr(),
+            ) == 0,
+            "valid bundle with trailing C argv and null slot returns 0",
         )?;
     }
 

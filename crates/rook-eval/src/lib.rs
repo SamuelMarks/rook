@@ -12,8 +12,12 @@ pub mod arrays;
 pub mod builtins;
 /// Extended sequence, string, regex, NSE, environment, condition, and S4 builtins.
 pub mod builtins_ext;
+/// Deterministic binary codec (`ROOKAOT\x01`) for pre-lowered standalone AOT program bundles.
+pub mod bundle;
 /// Coercion hierarchy, `as.*` conversions, `c()`, and binary attribute propagation.
 pub mod coerce;
+/// Epoch-guarded register bytecode closure plans and indexed frame slots.
+pub mod fast_plan;
 /// Exact R 4.x `print()`, `formatReal`, matrix/list/S4 display, and `deparse()`.
 pub mod format;
 /// Homoiconic lowering from `rook-ast::AstModule` into `RVal`.
@@ -27,11 +31,14 @@ pub mod value;
 /// Virtual machine, lexical environments, lazy promises, conditions, and special forms.
 pub mod vm;
 
+use bundle::AotBundle;
 use lower_ast::parse_and_lower_r;
 use rook_core::FileId;
 use rook_error::RookResult;
 use value::{EvalFlow, EvalOutput, RVal, rt_err};
 use vm::Vm;
+
+pub use bundle::{AotBundle as PreloweredBundle, BUNDLE_MAGIC, OptLevelTag};
 
 /// Persistent R 4.x evaluation session maintaining `.GlobalEnv`, S3/S4 tables, and captured stdout.
 pub struct RSession {
@@ -77,10 +84,40 @@ impl RSession {
     /// Propagates lexical, syntax, or uncaught runtime [`rook_error::RookError`]s.
     pub fn eval_source(&mut self, file: FileId, source: &str) -> RookResult<EvalOutput> {
         let stmts = parse_and_lower_r(file, source)?;
+        self.eval_statements(&stmts)
+    }
+
+    /// Deserializes a pre-lowered `ROOKAOT\x01` binary bundle and executes its statements in
+    /// `.GlobalEnv` with zero runtime lexing, parsing, or IR re-lowering.
+    ///
+    /// # Arguments
+    /// * `bundle_bytes` - Serialized [`AotBundle`] payload.
+    ///
+    /// # Returns
+    /// Final top-level [`EvalOutput`].
+    ///
+    /// # Errors
+    /// Propagates [`rook_error::RookError::AotBundleCorrupt`] or uncaught runtime [`rook_error::RookError`]s.
+    pub fn eval_prelowered_bundle(&mut self, bundle_bytes: &[u8]) -> RookResult<EvalOutput> {
+        let bundle = AotBundle::decode(bundle_bytes)?;
+        self.eval_statements(&bundle.statements)
+    }
+
+    /// Evaluates a slice of pre-lowered homoiconic [`RVal`] statements in `.GlobalEnv`.
+    ///
+    /// # Arguments
+    /// * `stmts` - Ordered top-level [`RVal`] expressions.
+    ///
+    /// # Returns
+    /// Final top-level [`EvalOutput`].
+    ///
+    /// # Errors
+    /// Propagates uncaught runtime [`rook_error::RookError`]s.
+    fn eval_statements(&mut self, stmts: &[RVal]) -> RookResult<EvalOutput> {
         let mut last = EvalOutput::invis(RVal::Null);
         for stmt in stmts {
             let _ = core::mem::replace(&mut last.value, RVal::Null);
-            let out = Self::unwrap_top_flow(self.vm.eval_expr(&stmt, Vm::GLOBAL_ENV))?;
+            let out = Self::unwrap_top_flow(self.vm.eval_expr(stmt, Vm::GLOBAL_ENV))?;
             if out.visible {
                 let _ =
                     Self::unwrap_top_flow(self.vm.eval_print(out.value.clone(), Vm::GLOBAL_ENV))?;
