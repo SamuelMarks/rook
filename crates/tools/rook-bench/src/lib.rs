@@ -32,9 +32,9 @@ pub use compare::{
 };
 pub use json::{parse_hyperfine_json, parse_scaled_u64};
 pub use markdown::{
-    BENCHMARK_TABLE_END, BENCHMARK_TABLE_START, format_duration_ms, format_kib, format_mib,
-    format_speed_ratio, render_benchmark_table, splice_benchmark_table,
-    split_benchmark_table_markers, upsert_benchmark_table_in_markdown,
+    BENCHMARK_TABLE_END, BENCHMARK_TABLE_START, SpeedupVerdict, format_duration_ms, format_kib,
+    format_mib, format_speed_ratio, format_speedup_verdict, render_benchmark_table,
+    splice_benchmark_table, split_benchmark_table_markers, upsert_benchmark_table_in_markdown,
 };
 pub use pgo::{
     PgoTrainReport, collect_conformance_samples, discover_llvm_profdata, merge_pgo_profiles,

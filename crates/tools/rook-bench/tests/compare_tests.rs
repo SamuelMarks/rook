@@ -6,11 +6,11 @@ use rook_bench::{
     BENCHMARK_TABLE_END, BENCHMARK_TABLE_START, BenchCommandOutput, BenchCommandSpec, BenchFsPort,
     BenchProcessPort, BenchSubcommand, BenchmarkCliArgs, BenchmarkWorkloadRow, ByteCount,
     CompilerModeMetrics, DurationMicros, MeasuredRuns, OsBenchProcessRunner, ProcessExitStatus,
-    RCompilerVersion, SampleStats, StdBenchFs, ToolDiscoveryEnv, WarmupRuns, WorkloadStem,
-    collect_filtered_workloads, format_duration_ms, format_kib, format_mib, format_speed_ratio,
-    parse_bench_cli, parse_hyperfine_json, parse_scaled_u64, probe_official_r_version,
-    render_benchmark_table, run_bench_cli_with_ports, run_comparative_benchmarks,
-    upsert_benchmark_table_in_markdown,
+    RCompilerVersion, SampleStats, SpeedupVerdict, StdBenchFs, ToolDiscoveryEnv, WarmupRuns,
+    WorkloadStem, collect_filtered_workloads, format_duration_ms, format_kib, format_mib,
+    format_speed_ratio, format_speedup_verdict, parse_bench_cli, parse_hyperfine_json,
+    parse_scaled_u64, probe_official_r_version, render_benchmark_table, run_bench_cli_with_ports,
+    run_comparative_benchmarks, upsert_benchmark_table_in_markdown,
 };
 use rook_codegen::{LlvmToolDriver, OptLevel};
 use rook_error::{RookError, RookResult, ensure};
@@ -835,6 +835,29 @@ fn markdown_table_rendering_and_marker_splicing_cover_all_branches() -> RookResu
         "zero baseline clamped",
     )?;
     ensure(
+        SpeedupVerdict::between(
+            DurationMicros::from_micros(500),
+            DurationMicros::from_micros(1_250),
+        ) == SpeedupVerdict::RookFaster { hundredths: 250 }
+            && format_speedup_verdict(
+                DurationMicros::from_micros(500),
+                DurationMicros::from_micros(1_250),
+            ) == "rook 2.50x faster"
+            && format_speedup_verdict(
+                DurationMicros::from_micros(999),
+                DurationMicros::from_micros(1_000),
+            ) == "1.00x (tie)"
+            && format_speedup_verdict(
+                DurationMicros::from_micros(3_120),
+                DurationMicros::from_micros(1_000),
+            ) == "R 3.12x faster"
+            && format_speedup_verdict(
+                DurationMicros::from_micros(1_000),
+                DurationMicros::from_micros(1_000),
+            ) == "1.00x (tie)",
+        "SpeedupVerdict & format_speedup_verdict cover rook-faster, R-faster, and both tie branches",
+    )?;
+    ensure(
         format_mib(ByteCount::from_bytes(2_621_440)) == "2.5 MiB",
         "MiB formatting",
     )?;
@@ -868,7 +891,7 @@ fn markdown_table_rendering_and_marker_splicing_cover_all_branches() -> RookResu
     };
     let tbl = render_benchmark_table(&[row], &r_ver);
     ensure(
-        tbl.contains("`01_mandelbrot`") && tbl.contains("(**1.00x**)"),
+        tbl.contains("`01_mandelbrot`") && tbl.contains("(**1.00x (tie)**)"),
         "row rendered",
     )?;
 

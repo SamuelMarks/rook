@@ -324,16 +324,7 @@ pub fn discover_vs_install_roots(probe: &dyn MsvcProbePort) -> Vec<PathBuf> {
     if probe.is_file(&vswhere)
         && let Some(json) = probe.run_probe_stdout(
             &vswhere,
-            &[
-                "-latest",
-                "-products",
-                "*",
-                "-requires",
-                "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
-                "-format",
-                "json",
-                "-utf8",
-            ],
+            &["-latest", "-products", "*", "-format", "json", "-utf8"],
         )
         && let Ok(parsed) = parse_vswhere_json(&json)
     {
@@ -557,29 +548,28 @@ fn find_in_path_env(
     None
 }
 
-/// Resolves the optimal Windows compiler (`clang.exe`, `clang-cl.exe`, or `cl.exe`) and `PE`/`COFF`
-/// linker (`lld-link.exe` or `link.exe`) for `arch`.
+/// Collects candidate Visual Studio and standalone `LLVM\bin` directories ordered for `arch`.
+///
+/// Probes the native `ARM64` Visual Studio `LLVM` subdirectory before `x64` when targeting
+/// `MsvcArch::Arm64` or `MsvcArch::Arm64Ec`, and `x64` before `ARM64` when targeting `MsvcArch::X64`.
 ///
 /// # Arguments
-/// * `arch` - Target [`MsvcArch`].
-/// * `probe` - [`MsvcProbePort`].
-///
-/// # Returns
-/// Validated [`ResolvedWindowsToolchain`].
-///
-/// Collects candidate Visual Studio and standalone `LLVM\bin` directories via `probe`.
-///
-/// # Arguments
+/// * `arch` - Target [`MsvcArch`] governing `LLVM\bin` architecture search priority.
 /// * `probe` - [`MsvcProbePort`] environment/filesystem query implementation.
 ///
 /// # Returns
 /// Ordered candidate LLVM binary directories.
-fn candidate_llvm_bin_dirs(probe: &dyn MsvcProbePort) -> Vec<PathBuf> {
+fn candidate_llvm_bin_dirs(arch: MsvcArch, probe: &dyn MsvcProbePort) -> Vec<PathBuf> {
     let mut llvm_bin_dirs: Vec<PathBuf> = Vec::new();
+    let arch_subdirs = match arch {
+        MsvcArch::X64 => ["x64", "ARM64"],
+        MsvcArch::Arm64 | MsvcArch::Arm64Ec => ["ARM64", "x64"],
+    };
     for vs_root in discover_vs_install_roots(probe) {
         let vc_llvm = vs_root.join("VC").join("Tools").join("Llvm");
-        llvm_bin_dirs.push(vc_llvm.join("x64").join("bin"));
-        llvm_bin_dirs.push(vc_llvm.join("ARM64").join("bin"));
+        for sub in arch_subdirs {
+            llvm_bin_dirs.push(vc_llvm.join(sub).join("bin"));
+        }
     }
     let pf = probe
         .read_env("ProgramFiles")
@@ -643,7 +633,7 @@ pub fn resolve_windows_toolchain(
     }
 
     // 2. Probe Visual Studio bundled LLVM & standalone LLVM (`clang.exe` / `clang-cl.exe` + `lld-link.exe`).
-    for bin_dir in candidate_llvm_bin_dirs(probe) {
+    for bin_dir in candidate_llvm_bin_dirs(arch, probe) {
         for (exe_name, kind) in [
             ("clang.exe", WindowsCompilerKind::ClangGnuDriver),
             ("clang-cl.exe", WindowsCompilerKind::ClangClDriver),
@@ -734,14 +724,20 @@ pub fn detect_companion_linker(
     }
     if let Some(valid_sdk) = sdk {
         let sub = arch.sdk_lib_subdir();
-        let link_exe = valid_sdk
-            .vc_tools_dir
-            .join("bin")
-            .join("Hostx64")
-            .join(sub)
-            .join("link.exe");
-        if probe.is_file(&link_exe) {
-            return (PeLinkerKind::MsvcLink, Some(link_exe));
+        let host_dirs = match arch {
+            MsvcArch::X64 => ["Hostx64", "Hostarm64"],
+            MsvcArch::Arm64 | MsvcArch::Arm64Ec => ["Hostarm64", "Hostx64"],
+        };
+        for host_dir in host_dirs {
+            let link_exe = valid_sdk
+                .vc_tools_dir
+                .join("bin")
+                .join(host_dir)
+                .join(sub)
+                .join("link.exe");
+            if probe.is_file(&link_exe) {
+                return (PeLinkerKind::MsvcLink, Some(link_exe));
+            }
         }
     }
     (PeLinkerKind::MsvcLink, None)

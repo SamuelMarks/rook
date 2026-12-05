@@ -380,11 +380,11 @@ impl ClangToolDriver {
             }) = resolve_windows_toolchain(msvc_arch, probe)
                 && kind != WindowsCompilerKind::MsvcClExe
             {
-                let extra_args = if kind == WindowsCompilerKind::ClangClDriver {
-                    vec!["--driver-mode=gcc".to_owned()]
-                } else {
-                    Vec::new()
-                };
+                let mut extra_args = Vec::with_capacity(2);
+                if kind == WindowsCompilerKind::ClangClDriver {
+                    extra_args.push("--driver-mode=gcc".to_owned());
+                }
+                extra_args.push(format!("--target={}", msvc_arch.canonical_triple()));
                 let env_overrides = sdk.map_or_else(Vec::new, |layout| {
                     layout.synthesized_env(
                         probe.read_env("INCLUDE").as_deref(),
@@ -573,9 +573,7 @@ impl LlvmToolDriver for ClangToolDriver {
         prefix_args.extend_from_slice(policy.dead_strip_flags(opt));
 
         let mut owned_link_flags: Vec<String> = Vec::new();
-        if policy != LinkerStripPolicy::PeOrDefault
-            && let Some(link_dir) = extract_link_dir_from_ir(llvm_ir)
-        {
+        if let Some(link_dir) = extract_link_dir_from_ir(llvm_ir) {
             owned_link_flags.push(format!("-L{link_dir}"));
             owned_link_flags.push(format!("-Wl,-rpath,{link_dir}"));
             owned_link_flags.push("-lrook_driver".to_owned());

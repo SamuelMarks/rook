@@ -1,141 +1,134 @@
 <!-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception -->
 
-# `rook` vs. Official GNU R 4.x — Differential Benchmarks, Bottleneck Analysis, & Optimization Roadmap
+# `rook` vs. Official GNU R 4.x — Comparative Benchmarks & Optimization Opportunities
 
-This document tracks reproducible compile-time, run-time, resident memory (Peak `RSS`), and compiled artifact-size benchmarks comparing **`rook` `0.1.0`** (`-O2` and `-O3`, built atop Flang-inspired `HLRIR` / `RIR` / MLIR / LLVM) against the **official GNU R `4.x` bytecode compiler** (`compiler::cmpfile(..., options = list(optimize = 3L))` + `compiler::loadcmp(...)` with `R_ENABLE_JIT=3`).
+This document compares **`rook` `0.1.0`** (`rook build -O2` and `-O3`) head-to-head against the **official GNU R `4.x` bytecode compiler** (`compiler::cmpfile(..., options = list(optimize = 3L))` + `compiler::loadcmp(...)` with `R_ENABLE_JIT=3`) across **15 clean-room R workloads**:
 
-In addition to live measurements across all 7 clean-room numerical and statistical workloads in [`benches/`](benches/), this report documents:
-1. **How `rook` `0.1.0` retired its initial `B0` standalone launcher, interpreter, and two-step `clang` bottlenecks** across optimization phases `P0`–`P4`—down to exact Rust modules, IR passes, and C-ABI entrypoints.
-2. **Where `rook` outperforms GNU R's `compiler::cmpfile` bytecode VM by `~18x–25x` in runtime, `~3x` in warm compile+link latency, and `~10x` in Peak `RSS`**, and the exact `HLRIR` / `RIR` / MLIR / `rook-eval` / `rook-rt` mechanisms responsible.
-3. **Completed `P0`–`P4` engineering architecture** compounding `rook`'s static shape, purity, `COW`, compact-sequence, `S3` inline cache, and SIMD advantages.
+- **7 short-running CLI, batch, & embedded workloads** ([`benches/`](benches/)), where startup latency, compile time, and resident memory (`Peak RSS`) dominate.
+- **8 sustained compute-bound & algorithmic workloads** ([`benches/sustained/`](benches/sustained/)), scaled large enough to amortize `Rscript --vanilla`'s `~195 ms` session bootstrap floor and expose raw kernel, `LAPACK`, recursion, and table-lookup throughput.
 
----
-
-## Reproducing & Updating the Benchmark Table
-
-Re-running the differential suite requires official GNU R `4.x` (`Rscript` on `PATH`) and [`hyperfine`](https://github.com/sharkdp/hyperfine) (`>= 1.18`, `2.0+` recommended for kernel Peak `RSS` telemetry):
-
-```sh
-# Build release-optimized `rook` and `rook-bench`, verify exact stdout & FileCheck
-# parity against GNU R (`compiler::cmpfile` -O3), measure compile/run metrics, and
-# surgically update ONLY the table below:
-./benches/run_benchmarks.sh
-
-# Customize warmup/sample counts or filter to a single workload substring:
-./benches/run_benchmarks.sh --warmup 3 --runs 10
-./benches/run_benchmarks.sh --warmup 1 --runs 5 --filter 01_mandelbrot
-
-# On Windows PowerShell (auto-discovers Rscript.exe on PATH or under C:\Program Files\R):
-.\benches\run_benchmarks.ps1 --warmup 3 --runs 10
-```
-
-> [!NOTE]
-> **Surgical Table Updates**: [`benches/run_benchmarks.sh`](benches/run_benchmarks.sh) invokes `rook-bench compare` ([`crates/tools/rook-bench/src/compare.rs`](crates/tools/rook-bench/src/compare.rs)), which replaces **only** the Markdown lines bounded by standalone `<!-- BENCHMARK_TABLE_START -->` and `<!-- BENCHMARK_TABLE_END -->` markers below. All surrounding headings, root-cause analyses, and roadmap sections remain byte-for-byte intact.
-
-### Measurement Methodology
-
-1. **Release-Profile Compiler & Harness**: Both `rook` (`rook-driver`) and `rook-bench` are compiled with `cargo build --release --locked` prior to any timing measurements.
-2. **Official GNU R Bytecode Baseline (`optimize = 3L`)**: Rather than timing uncompiled AST interpretation, each `.R` script is compiled ahead of execution with GNU R's official `compiler` package (`compiler::cmpfile('<stem>.R', '<stem>.Rc', options = list(optimize = 3L))`) and executed from the pre-compiled `.Rc` bytecode image (`compiler::loadcmp('<stem>.Rc')` with `R_ENABLE_JIT=3` and `R_COMPILE_PKGS=1`).
-3. **Pre-Timing Differential Behavioral Gate**: Inside an isolated per-workload scratch directory (`target/benchmarks-work/<stem>/`), every workload is compiled and executed once under GNU R (`cmpfile` + `loadcmp`), `rook build -O2`, and `rook build -O3`. Any non-zero exit code, `rook-lit` `# CHECK:` failure, or byte-level `stdout` divergence aborts the benchmark run immediately (`RookError::BenchmarkParityMismatch`, `E0706`).
-4. **Metrics Reported**:
-   - **Run**: Wall-clock execution `median ± σ` in milliseconds, plus relative latency ratio `rook / R` (`< 1.00x` = **`rook` is faster**; `> 1.00x` = `rook` is slower).
-   - **Compile Warm**: Steady-state compilation latency (`R cmpfile -O3` / `rook build -O2` / `rook build -O3`).
-   - **Peak RSS**: Median kernel maximum resident set size during execution (`MiB`).
-   - **Artifact Size**: Portable `.Rc` bytecode size (`KiB`) vs. standalone linked `rook` native executable size (`KiB`).
+Every row reports **which toolchain is faster and by how many times (`Nx faster`)**.
 
 ---
 
-## Benchmark Results (`rook 0.1.0` vs. Official GNU R `4.x`)
+## Executive Summary: Toolchain Dimension Matrix
+
+| Dimension | Faster / Better Today | Multiplier | Why |
+| :--- | :--- | ---: | :--- |
+| **CLI / Batch Script Execution** (`01`–`07`) | **`rook`** | **`14.8x`–`22.6x` faster** (`18.9x` suite total) | In-process `ROOKAOT\x01` bundle execution (`~8.5 ms` floor) vs. `Rscript --vanilla` `.rdb` namespace bootstrap (`~195 ms` floor) |
+| **Coerced Sequence Reductions** (`08`) | **`rook`** | **`64.6x` faster** | `as.numeric(1L:N)` stays a zero-allocation `CompactSeq(Double)` with `O(1)` closed-form `sum`/`mean`; GNU R materializes `8N`-byte `REALSXP` vectors |
+| **Warm AOT Compilation Latency** | **`rook`** | **`3.1x`–`3.2x` faster** | Single-pass Rust frontend + single-invocation `clang` link (`~65–80 ms`) vs. spawning `Rscript` + `compiler::cmpfile` (`~195–255 ms`) |
+| **Sustained `S3` Polymorphic Dispatch** (`10`) | **`rook`** | **`2.9x` faster** | `S3DispatchEpoch`-guarded `S3MethodCache` + zero-promise `VarSlot::Eager` actuals + indexed `FastRegOp` method plans |
+| **Resident Memory (`Peak RSS`, non-recursive)** | **`rook`** | **`3.8x`–`13.6x` lower RAM** | `6.6–33.5 MiB` vs. `67.1–134.9 MiB` in GNU R's full `SEXPREC` + base-package image |
+| **Sustained Scalar + `[<-` Loops** (`11`) | **Official GNU R** | **`1.35x` faster** (`~3.3x` pure compute) | GNU R's C `bcEval` threaded bytecode VM avoids `FastRegOp`'s per-step `Rc<VecBox>` `c(...)` boxing and `RVal` tag dispatch |
+| **Large Vectorized Arithmetic Loops** (`12`) | **Official GNU R** | **`1.32x` faster** (`~2.6x` pure compute) | `rook build` currently runs `PreloweredBundle` via `rook-eval::arith` (`RDouble` `1954`-payload loop) rather than calling emitted `<4 x double>` LLVM SIMD `@rook_fn_*` kernels |
+| **Dense `LAPACK` Factorizations** (`13`) | **Official GNU R** | **`1.98x` faster** (`~8.2x` pure compute) | GNU R calls vendor `LAPACK` (`dgesv`, `dgeqrf`, `dgesdd`); `rook-rt::linalg` currently uses clean-room unblocked `O(n^3)` Rust factorizations |
+| **Deep Recursive Closures & Frame GC** (`14`) | **Official GNU R** | **`2.42x` faster** & **`13.2x` lower RAM** | GNU R uses C stack bytecode frames + generational GC (`80 MiB`); `rook-eval` allocates `EnvSlot` call frames without GC (`1,055 MiB` on `1M` calls) |
+| **Large `sort`, `order`, & `match`** (`15`) | **Official GNU R** | **`3.12x` faster** (`~16.6x` pure compute) | GNU R uses C radix sort (`radixsort`) and open-addressed integer hash tables; `rook-eval` uses comparison sort and `BTreeMap`/keyed lookup |
+| **Portable Artifact Size & CRAN Ecosystem** | **Official GNU R** | **`2.2x`–`3.7x` smaller** (`.Rc`) | `3–35 KiB` platform-independent `.Rc` bytecode + full CRAN `SEXP` C/C++/Fortran ABI vs. `33 KiB` native executable + `librook_driver` |
+
+---
+
+## Table 1: Short-Running CLI, Batch, & Embedded Workloads ([`benches/`](benches/))
+
+Each script is pre-compiled ahead of timing (`compiler::cmpfile(..., optimize = 3L)` vs. `rook build -O2` / `-O3`), verified for byte-exact `stdout` and `FileCheck` parity, and timed over `5` measured runs (`2` warmups) with `hyperfine --shell=none`.
 
 <!-- BENCHMARK_TABLE_START -->
 
 | Benchmark | `R 4.6.2` (`cmpfile -O3`) Run | `rook -O2` Run (vs `R`) | `rook -O3` Run (vs `R`) | Compile Warm (`R` / `-O2` / `-O3`) | Peak RSS (`R` / `-O2` / `-O3`) | Artifact Size (`.Rc` / `-O2` / `-O3`) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `01_mandelbrot` | 211.90 ms ± 10.57 ms | 14.69 ms ± 0.99 ms (**0.07x**) | 16.55 ms ± 2.20 ms (**0.08x**) | 228.14 ms / 67.65 ms / 70.90 ms | 68.6 MiB / 6.9 MiB / 6.9 MiB | 9 KiB / 33 KiB / 33 KiB |
-| `02_nbody` | 215.07 ms ± 18.57 ms | 12.51 ms ± 0.85 ms (**0.06x**) | 13.69 ms ± 1.81 ms (**0.06x**) | 238.70 ms / 66.95 ms / 74.35 ms | 67.3 MiB / 7.0 MiB / 7.0 MiB | 35 KiB / 33 KiB / 33 KiB |
-| `03_dense_matrix_ops` | 215.35 ms ± 26.65 ms | 9.76 ms ± 5.53 ms (**0.05x**) | 8.84 ms ± 0.51 ms (**0.04x**) | 224.63 ms / 72.13 ms / 78.34 ms | 67.9 MiB / 6.8 MiB / 6.9 MiB | 11 KiB / 33 KiB / 33 KiB |
-| `04_monte_carlo_pi` | 205.99 ms ± 21.53 ms | 14.07 ms ± 1.92 ms (**0.07x**) | 13.34 ms ± 0.81 ms (**0.06x**) | 236.00 ms / 68.48 ms / 66.61 ms | 67.8 MiB / 6.7 MiB / 6.8 MiB | 11 KiB / 33 KiB / 33 KiB |
-| `05_bootstrap_resampling` | 198.93 ms ± 9.79 ms | 14.62 ms ± 1.82 ms (**0.07x**) | 13.65 ms ± 1.90 ms (**0.07x**) | 222.56 ms / 68.83 ms / 66.96 ms | 69.3 MiB / 6.8 MiB / 6.8 MiB | 15 KiB / 33 KiB / 33 KiB |
-| `06_grouped_reductions` | 200.30 ms ± 9.64 ms | 14.33 ms ± 0.66 ms (**0.07x**) | 15.82 ms ± 1.98 ms (**0.08x**) | 212.16 ms / 70.13 ms / 70.15 ms | 67.2 MiB / 6.8 MiB / 6.8 MiB | 13 KiB / 33 KiB / 33 KiB |
-| `07_s3_dispatch_microbench` | 198.57 ms ± 15.48 ms | 11.30 ms ± 1.19 ms (**0.06x**) | 9.28 ms ± 2.90 ms (**0.05x**) | 227.78 ms / 66.42 ms / 65.62 ms | 67.7 MiB / 7.0 MiB / 7.0 MiB | 14 KiB / 33 KiB / 33 KiB |
-| **TOTAL / MAX-RSS / AVG-SIZE** | **1446.09 ms** | **91.27 ms (0.06x)** | **91.16 ms (0.06x)** | **1589.96 ms / 480.57 ms / 492.93 ms** | **69.3 MiB / 7.0 MiB / 7.0 MiB** | **15 KiB / 33 KiB / 33 KiB** |
+| `01_mandelbrot` | 195.93 ms ± 28.75 ms | 8.86 ms ± 0.52 ms (**rook 22.11x faster**) | 8.67 ms ± 0.23 ms (**rook 22.60x faster**) | 201.26 ms / 67.77 ms / 67.77 ms | 68.7 MiB / 6.9 MiB / 6.9 MiB | 9 KiB / 33 KiB / 33 KiB |
+| `02_nbody` | 204.83 ms ± 15.16 ms | 9.23 ms ± 3.02 ms (**rook 22.19x faster**) | 9.48 ms ± 0.51 ms (**rook 21.61x faster**) | 227.03 ms / 70.95 ms / 71.74 ms | 67.3 MiB / 7.0 MiB / 7.0 MiB | 35 KiB / 33 KiB / 33 KiB |
+| `03_dense_matrix_ops` | 184.16 ms ± 35.05 ms | 8.54 ms ± 0.74 ms (**rook 21.56x faster**) | 8.62 ms ± 0.93 ms (**rook 21.36x faster**) | 218.19 ms / 69.91 ms / 71.31 ms | 67.9 MiB / 6.8 MiB / 6.9 MiB | 11 KiB / 33 KiB / 33 KiB |
+| `04_monte_carlo_pi` | 179.27 ms ± 4.31 ms | 8.72 ms ± 0.29 ms (**rook 20.56x faster**) | 9.66 ms ± 0.76 ms (**rook 18.56x faster**) | 195.47 ms / 64.61 ms / 66.67 ms | 67.8 MiB / 6.7 MiB / 6.8 MiB | 11 KiB / 33 KiB / 33 KiB |
+| `05_bootstrap_resampling` | 182.75 ms ± 4.00 ms | 11.90 ms ± 0.38 ms (**rook 15.36x faster**) | 12.34 ms ± 0.17 ms (**rook 14.81x faster**) | 212.98 ms / 70.08 ms / 67.17 ms | 69.3 MiB / 6.8 MiB / 6.8 MiB | 15 KiB / 33 KiB / 33 KiB |
+| `06_grouped_reductions` | 232.38 ms ± 4.38 ms | 13.49 ms ± 1.56 ms (**rook 17.23x faster**) | 13.22 ms ± 1.63 ms (**rook 17.58x faster**) | 255.77 ms / 80.88 ms / 77.34 ms | 67.2 MiB / 6.8 MiB / 6.7 MiB | 13 KiB / 33 KiB / 33 KiB |
+| `07_s3_dispatch_microbench` | 229.49 ms ± 4.83 ms | 14.05 ms ± 0.98 ms (**rook 16.33x faster**) | 12.72 ms ± 0.74 ms (**rook 18.04x faster**) | 243.86 ms / 78.36 ms / 77.91 ms | 67.8 MiB / 7.0 MiB / 7.0 MiB | 14 KiB / 33 KiB / 33 KiB |
+| **TOTAL / MAX-RSS / AVG-SIZE** | **1408.80 ms** | **74.79 ms (rook 18.84x faster)** | **74.70 ms (rook 18.86x faster)** | **1554.56 ms / 502.55 ms / 499.91 ms** | **69.3 MiB / 7.0 MiB / 7.0 MiB** | **15 KiB / 33 KiB / 33 KiB** |
 
 <!-- BENCHMARK_TABLE_END -->
 
-### Suite Workload Guide
+---
 
-| Workload | Primary Compiler / Runtime Subsystem Exercised |
-| :--- | :--- |
-| [`01_mandelbrot`](benches/01_mandelbrot.R) | Vectorized `41 × 41 × 24` Mandelbrot escape-time kernel exercising elemental loop fusion (`zr * zr`, `2 * zr * zi + ci`) and `no_na` SIMD arithmetic |
-| [`02_nbody`](benches/02_nbody.R) | Symplectic 3-body gravitational integrator exercising nested scalar/vector indexing, energy conservation, and single-owner zero-copy `COW` subassignment |
-| [`03_dense_matrix_ops`](benches/03_dense_matrix_ops.R) | Column-major dense linear algebra (`%*%`, `crossprod`, `solve`, `qr`, `qr.Q`, `qr.R`, `det`) on symmetric positive-definite matrices |
-| [`04_monte_carlo_pi`](benches/04_monte_carlo_pi.R) | Deterministic `2,048`-sample LCG quadrature combining scalar state recurrence, in-place vector writes (`0` `COW` copies), and vectorized boolean reductions |
-| [`05_bootstrap_resampling`](benches/05_bootstrap_resampling.R) | Nonparametric `80`-replicate bootstrap confidence-interval estimation exercising integer gather indexing (`x[idx]`), `mean`, and `sort` |
-| [`06_grouped_reductions`](benches/06_grouped_reductions.R) | `1L:100000000L` zero-allocation `CompactSeqDesc` range creation, closed-form `O(1)` sequence summation, and `1,024`-observation grouped scatter-add reductions |
-| [`07_s3_dispatch_microbench`](benches/07_s3_dispatch_microbench.R) | `S3` `UseMethod("norm_l2")` and `Ops.scaled_vec` group-generic dispatch contrasted against unclassed fast-path vector arithmetic |
+## Table 2: Sustained Compute-Bound & Algorithmic Workloads ([`benches/sustained/`](benches/sustained/))
+
+Scaling problem sizes into the `100–900 ms` range separates fixed process startup (`~195 ms` for `Rscript --vanilla` vs. `~8.5 ms` for `rook`) from steady-state execution speed:
+
+| Benchmark | Workload Scale | `R 4.6.2` (`cmpfile -O3`) | `rook -O2` | `rook -O3` | End-to-End Winner (`-O3` vs `R`) | Peak RSS (`R` / `rook -O3`) |
+| :--- | :--- | ---: | ---: | ---: | :--- | ---: |
+| [`08_compact_seq_coercion`](benches/sustained/08_compact_seq_coercion.R) | `10×` `sum` + `mean` over `as.numeric(1L:25000000L)` | 705.64 ms ± 17.09 ms | 14.94 ms ± 0.98 ms | 10.93 ms ± 1.28 ms | **`rook` `64.56x` faster** | 67.1 MiB / **6.6 MiB** (`10.2x` less) |
+| [`09_blas_gemm_512`](benches/sustained/09_blas_gemm_512.R) | `512 × 512` `crossprod` + `%*%` (`CBLAS` `dgemm`) | 215.31 ms ± 12.12 ms | 18.44 ms ± 1.06 ms | 23.31 ms ± 1.67 ms | **`rook` `9.24x` faster** (`11.68x` at `-O2`) | 78.2 MiB / **20.7 MiB** (`3.8x` less) |
+| [`10_sustained_s3_dispatch`](benches/sustained/10_sustained_s3_dispatch.R) | `20,000` `UseMethod("norm_l2")` + `Ops.scaled_vec` iterations | 310.53 ms ± 4.81 ms | 107.38 ms ± 3.34 ms | 108.89 ms ± 2.88 ms | **`rook` `2.85x` faster** | 83.5 MiB / **7.2 MiB** (`11.6x` less) |
+| [`11_scalar_nbody_60k`](benches/sustained/11_scalar_nbody_60k.R) | `60,000` symplectic 3-body timesteps + `[<-` subassignments | 325.91 ms ± 7.27 ms | 433.60 ms ± 1.77 ms | 438.79 ms ± 9.74 ms | **Official `R` `1.35x` faster** | 95.3 MiB / **7.0 MiB** (`13.6x` less) |
+| [`12_vector_mandelbrot_600`](benches/sustained/12_vector_mandelbrot_600.R) | `600 × 600 × 120` vectorized complex escape kernel (`43.2M` steps) | 391.66 ms ± 19.70 ms | 527.00 ms ± 11.21 ms | 516.15 ms ± 5.67 ms | **Official `R` `1.32x` faster** | 134.9 MiB / **31.8 MiB** (`4.2x` less) |
+| [`13_lapack_qr_svd_240`](benches/sustained/13_lapack_qr_svd_240.R) | `240 × 240` `solve` + Householder `qr` + `svd` | 256.15 ms ± 8.23 ms | 508.36 ms ± 12.28 ms | 507.19 ms ± 5.47 ms | **Official `R` `1.98x` faster** | 82.5 MiB / **12.0 MiB** (`6.9x` less) |
+| [`14_recursive_closures_fib28`](benches/sustained/14_recursive_closures_fib28.R) | `fib(28L)` (`1,028,457` recursive closure calls) | 354.06 ms ± 17.67 ms | 979.74 ms ± 234.45 ms | 857.16 ms ± 17.78 ms | **Official `R` `2.42x` faster** | **80.0 MiB** / 1055.2 MiB (`R` `13.2x` less) |
+| [`15_radix_sort_match_400k`](benches/sustained/15_radix_sort_match_400k.R) | `sort` + `order` + `match` over `400,000` values | 239.37 ms ± 14.71 ms | 750.36 ms ± 8.09 ms | 745.65 ms ± 4.72 ms | **Official `R` `3.12x` faster** | 93.4 MiB / **33.5 MiB** (`2.8x` less) |
 
 ---
 
-## Completed `P0`–`P4` Bottleneck Resolutions (`B0` Baseline → Current `rook 0.1.0`)
+## What `rook` Currently Excels At
 
-Inspecting [`crates/rook-codegen/src/aot.rs`](crates/rook-codegen/src/aot.rs), [`crates/rook-driver/src/lib.rs`](crates/rook-driver/src/lib.rs), [`crates/rook-hlrir/src/passes.rs`](crates/rook-hlrir/src/passes.rs), [`crates/rook-rir/src/cow_opt.rs`](crates/rook-rir/src/cow_opt.rs), and [`crates/rook-eval/`](crates/rook-eval) shows how each `B0` bottleneck was eliminated:
-
-### 1. Pre-Lowered `ROOKAOT\x01` Bundles & In-Process `librook_driver` C-ABI Entry (`P0` + `P4`)
-- **`B0` bottleneck**: Standalone `rook build` binaries originally wrote embedded `.R` text to `$TMPDIR/rook_aot_XXXXXX` and `fork`/`execv`'d `rook run`, re-lexing, re-parsing, and re-running MLIR/JIT passes at runtime (`186.64 ms` `-O2` / `207.09 ms` `-O3` total).
-- **Implemented fix**: [`crates/rook-eval/src/bundle.rs`](crates/rook-eval/src/bundle.rs) serializes FNV-1a64-verified `PreloweredBundle` (`ROOKAOT\x01`) images at `rook build` time (`zero` runtime lexing, parsing, or `HLRIR`/`RIR`/MLIR re-lowering), and [`crates/rook-codegen/src/aot.rs`](crates/rook-codegen/src/aot.rs) emits a single-unit `.ll` `@main` entrypoint calling `rook_driver_exec_bundle_c` directly in-process via `librook_driver` (falling back to an in-memory anonymous `pipe` + `execv` `rook exec-bundle` stub only when standalone).
-
-### 2. Epoch-Guarded Register Closure Plans, In-Place Reuse, & Fused `FMA` (`P1`)
-- **`B0` bottleneck**: Hot closures walked `LangCall` AST trees, allocated `BTreeMap<String, VarSlot>` activation frames, and allocated intermediate `Vec<RDouble>` buffers across chained vector arithmetic.
-- **Implemented fix**: [`crates/rook-eval/src/fast_plan.rs`](crates/rook-eval/src/fast_plan.rs) compiles `ClosurePurityTier::EligibleFastPlan` closures into flat `FastRegOp` bytecode indexed by `LocalSlotIdx(u16)` and guarded by `BaseGuardEpoch(u64)` (transparently deoptimizing if any guarded `base` primitive is shadowed), while [`crates/rook-eval/src/arith.rs`](crates/rook-eval/src/arith.rs) reuses uniquely owned `Rc::get_mut` buffers in place and fuses `a * b + c` via `ElementalKernelOp::Fma` (`f64::mul_add`).
-
-### 3. Scalar Loop Unboxing, `VecLen` Hoisting, & Contiguous Gather/Scalar Indexing (`P2`)
-- **Implemented fix**: [`crates/rook-hlrir/src/passes.rs`](crates/rook-hlrir/src/passes.rs) (`promote_scalar_loop_accumulators`) propagates `NaState::GuaranteedNoNa` across scalar `hlrir.scf.for` `iter_args` so [`crates/rook-rir/src/bufferize.rs`](crates/rook-rir/src/bufferize.rs) lowers loop accumulators to unboxed `!rir.f64` / `!rir.i32` SSA values; [`crates/rook-rir/src/cow_opt.rs`](crates/rook-rir/src/cow_opt.rs) (`hoist_invariant_vec_len_and_bounds`) hoists loop-invariant `rir.vec_len` queries into preheaders; and [`crates/rook-eval/src/subset.rs`](crates/rook-eval/src/subset.rs) adds zero-allocation `vec_get_scalar_fast`, `vec_set_scalar_fast`, and `vec_gather_contiguous_int_fast` (`x[idx]`) kernels.
-
-### 4. Epoch-Invalidated `S3` Polymorphic Caches & Zero-Promise Eager Actuals (`P3`)
-- **Implemented fix**: [`crates/rook-eval/src/oop.rs`](crates/rook-eval/src/oop.rs) caches `UseMethod` and `Ops`/`Math`/`Summary` resolutions in `S3MethodCache` stamped with `S3DispatchEpoch(u64)` (invalidated on `registerS3method`, dotted assignments, `<<-`, `delayedAssign`, and `rm`) with zero-allocation `implicit_unclassed_s3_class` and `single_explicit_s3_class` probes, while [`crates/rook-eval/src/vm.rs`](crates/rook-eval/src/vm.rs) binds pure actuals directly to `VarSlot::Eager` (`0` transient `PromiseEntry` allocations).
-
-### 5. Single-Invocation `clang` Compile+Link & Dead-Symbol Stripping (`P4`)
-- **`B0` bottleneck**: Two separate `clang` spawns (`.ll -> .o` and `.c + .o -> bin`) took `~1000–1016 ms` warm compile time across the 7-workload suite and produced `40 KiB` binaries.
-- **Implemented fix**: `ClangToolDriver::compile_ir_and_link_executable` and `LinkerStripPolicy::for_target_triple` in [`crates/rook-codegen/src/aot.rs`](crates/rook-codegen/src/aot.rs) compile and link in **one single direct `clang` invocation** with `-Wl,-dead_strip` (Mach-O) / `-Wl,--gc-sections` (ELF), cutting suite warm compile+link latency in half (`<= 510 ms`, `~3x` faster than GNU R `cmpfile`) and shrinking every linked binary to **`33 KiB` (`<= 36 KiB`)**.
+1. **Instant Native Startup & Low Memory Footprint (`15x`–`23x` faster CLI runs, `~10x` lower RAM)**
+   - [`crates/rook-eval/src/bundle.rs`](crates/rook-eval/src/bundle.rs) serializes pre-lowered `ROOKAOT\x01` program bundles at `rook build` time, and [`crates/rook-codegen/src/aot.rs`](crates/rook-codegen/src/aot.rs) calls `rook_driver_exec_bundle_c` directly in-process via `librook_driver` (`~6.7–7.0 MiB` `Peak RSS`, zero `.rdb` lazy-load package bootstrap).
+2. **Coercion-Preserving Compact Sequences & `O(1)` Closed-Form Reductions (`64.6x` faster on `08_compact_seq_coercion`)**
+   - While GNU R `4.x` uses `ALTREP` for raw integer `1L:N` ranges, calling `as.numeric(1L:N)` in GNU R allocates and fills an `8N`-byte `REALSXP` vector. [`crates/rook-eval/src/coerce.rs`](crates/rook-eval/src/coerce.rs) (`CompactSeqMode::Double`) preserves `RVal::CompactSeq` across numeric coercions with `0` heap allocations and evaluates `sum`, `mean`, `min`, and `max` in `O(1)` closed form ([`crates/rook-rt/src/seq.rs`](crates/rook-rt/src/seq.rs)).
+3. **Cached `S3` Polymorphic & Group-Generic Dispatch (`2.85x` faster on `10_sustained_s3_dispatch`)**
+   - [`crates/rook-eval/src/oop.rs`](crates/rook-eval/src/oop.rs) caches `UseMethod` and `Ops`/`Math`/`Summary` resolutions in `S3MethodCache` stamped with `S3DispatchEpoch(u64)`, binds pure arguments directly to `VarSlot::Eager` without transient `PromiseEntry` allocations, and executes eligible method bodies via flat `FastRegOp` register plans ([`crates/rook-eval/src/fast_plan.rs`](crates/rook-eval/src/fast_plan.rs)).
+4. **Fast Warm Compile + Link (`~3.1x` faster than `compiler::cmpfile`) & Direct `CBLAS` `DGEMM` (`9.2x`–`11.7x` faster on `09_blas_gemm_512`)**
+   - `rook build` lowers R to LLVM IR and links in a single `clang` / `lld-link` invocation (`~65–80 ms`), and [`crates/rook-rt/src/linalg.rs`](crates/rook-rt/src/linalg.rs) dispatches finite `%*%`, `crossprod`, and `tcrossprod` directly to Apple `Accelerate` `cblas_dgemm` (with a clean-room `96 × 256 × 128` `4 × 4` `FMA` microkernel fallback on hosts without external `CBLAS`).
 
 ---
 
-## Where `rook` Outperforms Official GNU R `4.x` (and Why)
+## Where the Official GNU R 4.x Toolchain Is Currently Better
 
-### 1. Lean Native Startup & `~10x` Lower Peak `RSS` (`6.7–7.1 MiB` vs. `69.3 MiB`)
-- Official `Rscript --vanilla` initializes GNU R's full `SEXPREC` heap, `base`/`methods`/`utils`/`stats` namespaces, and lazy-load `.rdb` databases on startup (`~67–69 MiB` Peak `RSS` and `~170–270 ms` per workload even from pre-compiled `.Rc` bytecode).
-- `rook` executes pre-lowered `ROOKAOT\x01` bundles directly in-process with zero `.rdb` package database bootstrap, keeping Peak `RSS` at **`6.7–7.1 MiB` across all 7 workloads** (`<= 10.0 MiB` target; down from `24.0 MiB` on `06_grouped_reductions` in `B0`).
-
-### 2. Zero-Allocation `O(1)` Compact Sequences & Coerced Reductions (`06_grouped_reductions`)
-- **Where**: [`crates/rook-rt/src/seq.rs`](crates/rook-rt/src/seq.rs) (`CompactSeqDesc::sum_f64`), [`crates/rook-eval/src/coerce.rs`](crates/rook-eval/src/coerce.rs) (`CompactSeqMode::Double`), and [`crates/rook-eval/src/builtins.rs`](crates/rook-eval/src/builtins.rs).
-- Constructing `1L:100000000L` and coercing `as.numeric(1L:1000000L)` preserve `RVal::CompactSeq` with **`0` heap vector allocations**, evaluating `sum`, `mean`, `min`, and `max` in **`O(1)` closed form**.
-
-### 3. High-Level Elemental Loop Fusion, In-Place Reuse, & Single-Owner `COW` Elision (`01`, `02`, `04`, `05`, `06`)
-- **Where**: [`crates/rook-hlrir/`](crates/rook-hlrir) (`fuse_elementals`, `elide_cow_copies`, `promote_scalar_loop_accumulators`) and [`crates/rook-eval/src/fast_plan.rs`](crates/rook-eval/src/fast_plan.rs) (`TakeLocal`, `ElementalKernelOp::Fma`).
-- Producer-consumer `hlrir.elemental` regions fuse into single-pass kernels, and `UniqueOwned` provenance across loop-carried updates guarantees **`0` `COW` copies** across `02_nbody`, `04_monte_carlo_pi`, `05_bootstrap_resampling`, and `06_grouped_reductions`.
-
-### 4. Speculative `no_na` Loop Versioning & `<4 x double>` LLVM SIMD (`rook-rir` & `rook-codegen`)
-- **Where**: [`crates/rook-rir/`](crates/rook-rir) and [`crates/rook-codegen/src/llvm_ir.rs`](crates/rook-codegen/src/llvm_ir.rs).
-- Speculative `no_na=true` loop versioning isolates IEEE `NaN` vs. R `NA_real_` (`1954` payload) checks so fast-path kernels lower directly to `<4 x double>` / `<8 x i32>` LLVM SIMD instructions (`cargo run -p rook-bench -- run-all`).
+1. **Large-Vector `sort`, `order`, & `match` (`R` is `3.12x` faster end-to-end; `~16.6x` faster excluding startup)**
+   - GNU R dispatches numeric `sort`/`order` to a C radix sort (`radixsort`) and `match`/`%in%` to open-addressed C integer/pointer hash tables. `rook-eval` currently converts `RVal` buffers and uses `O(n log n)` comparison sorting plus `BTreeMap`/keyed lookups.
+2. **Deep / Recursive Closure Calls & Frame Garbage Collection (`R` is `2.42x` faster and uses `13.2x` less RAM on `fib(28L)`)**
+   - GNU R's `BCODESXP` VM executes recursive calls on a contiguous C evaluation stack and reclaims ephemeral call environments via generational GC (`80.0 MiB` `Peak RSS`). `rook-eval` falls back to full `CallFrame` pushes on recursion and appends lexical frames onto `Vm::envs: Vec<EnvSlot>` without frame reclamation (`1,055.2 MiB` `Peak RSS` across `1,028,457` calls).
+3. **Dense `LAPACK` Matrix Decompositions (`R` is `1.98x` faster end-to-end on `240 × 240` `solve` + `qr` + `svd`; `~8.2x` faster excluding startup)**
+   - GNU R delegates `solve`, `qr`, `chol`, `eigen`, and `svd` to blocked Fortran/vendor `LAPACK` (`dgesv`, `dgeqrf`, `dpotrf`, `dsyevd`, `dgesdd`), whereas [`crates/rook-rt/src/linalg.rs`](crates/rook-rt/src/linalg.rs) currently executes unblocked clean-room Rust `O(n^3)` factorizations.
+4. **Sustained Large-Vector Arithmetic & Scalar Tight Loops (`R` is `1.32x`–`1.35x` faster end-to-end; `~2.6x`–`3.3x` faster excluding startup)**
+   - Although `rook-codegen` lowers `HLRIR` and `RIR` into fused `<4 x double>` LLVM SIMD `@rook_fn_*` functions, `rook build` currently internalizes those IR functions and executes `@ROOK_BUNDLE` through `rook-eval` (`FastRegOp` + `rook-eval::arith`), which checks `NA_real_` (`1954`) bit payloads element-by-element in Rust and boxes small `c(...)` vectors per loop iteration. GNU R's C vector primitives and `bcEval` loop run directly over raw `double*` arrays with hardware IEEE-754 `NaN` propagation.
+5. **Bytecode Artifact Size & CRAN Native Package Ecosystem**
+   - `.Rc` bytecode files average `9–15 KiB` and are OS/CPU-independent, whereas `rook build` outputs `33 KiB` target-specific executables linked against `librook_driver`. Official GNU R also provides the full `Rinternals.h` `SEXP` C/C++/Fortran ABI required by compiled CRAN packages.
 
 ---
 
-## Completed Optimization Roadmap Summary (`P0` – `P5`)
+## Opportunities for Future Optimizations in `rook`
 
-```mermaid
-flowchart TD
-    P0["P0 (DONE): ROOKAOT\\x01 Pre-Lowered Bundles &\nO(1) CompactSeq Double Coerced Reductions"] --> P1["P1 (DONE): Epoch-Guarded FastRegOp Closure Plans,\nIndexed Frame Slots, & In-Place FMA Reuse"]
-    P1 --> P2["P2 (DONE): Unboxed Scalar i32/f64 Loop Promotion,\nVecLen Hoisting, & Fast Gather/Scalar Indexing"]
-    P2 --> P3["P3 (DONE): S3DispatchEpoch Inline Caches &\nZero-Promise Eager Argument Binding"]
-    P3 --> P4["P4 (DONE): Single-Invocation clang Compile+Link,\nIn-Process librook_driver Entry, & Dead-Stripping"]
-    P4 --> P5["P5 (DONE): Windows MSVC 2-Stage PGO + Fat-LTO,\nPE /OPT:REF,ICF + lld-link + rook_driver.dll,\n& Cache-Blocked 4x4 FMA DGEMM Microkernel"]
+Each workload where official GNU R currently leads maps directly to a concrete compiler or runtime optimization in `rook`:
+
+| Priority | Target Bottleneck | Planned Optimization | Subsystem(s) | Expected Impact |
+| :--- | :--- | :--- | :--- | :--- |
+| **1** | `14_recursive_closures_fib28` (`2.42x` slower, `1,055 MiB` RSS) | **Escape-analyzed stack frames, direct self-recursion in `FastRegOp`, & `EnvSlot` reclamation**: keep non-escaping closure call frames out of `Vm::envs`, add a `FastRegOp::SelfCall` register transfer fast path, and sweep unreachable `EnvSlot`s | [`crates/rook-eval/src/fast_plan.rs`](crates/rook-eval/src/fast_plan.rs), [`crates/rook-eval/src/vm.rs`](crates/rook-eval/src/vm.rs), [`crates/rook-sema/`](crates/rook-sema/) | Eliminate `> 1 GiB` recursive RSS growth and surpass `BCODESXP` call throughput |
+| **2** | `12_vector_mandelbrot_600` (`1.32x` slower) | **Direct AOT & `FastRegOp` dispatch into compiled MLIR/LLVM SIMD `@rook_fn_*` kernels**: wire `@main` and hot closure calls directly to `rook-codegen`'s fused `<4 x double>` / `<8 x double>` `no_na` versioned machine-code loops instead of `rook-eval::arith` `Vec<RDouble>` passes | [`crates/rook-codegen/src/aot.rs`](crates/rook-codegen/src/aot.rs), [`crates/rook-codegen/src/llvm_ir.rs`](crates/rook-codegen/src/llvm_ir.rs), [`crates/rook-driver/src/pipeline.rs`](crates/rook-driver/src/pipeline.rs) | Eliminate intermediate loop-body vector allocations and per-element `1954` `NA` bit checks (`3x`–`6x` kernel speedup) |
+| **3** | `15_radix_sort_match_400k` (`3.12x` slower) | **IEEE-754 `u64` radix sort & open-addressed primitive hash tables**: implement `NA`/`NaN`-partitioned radix `sort`/`order` for `integer` and `double` vectors and flat unboxed hash tables for `match` / `%in%` / `unique` / `duplicated` | [`crates/rook-eval/src/builtins_ext.rs`](crates/rook-eval/src/builtins_ext.rs), [`crates/rook-rt/`](crates/rook-rt/) | `5x`–`15x` speedup on large tabular sorting, ranking, and join keys |
+| **4** | `13_lapack_qr_svd_240` (`1.98x` slower) | **Platform `LAPACK` bindings & blocked `WY` Householder panels**: bind `Accelerate` / `OpenBLAS` / `oneMKL` `dgesv`, `dgeqrf`, `dorgqr`, `dpotrf`, `dsyevd`, and `dgesdd` alongside `cblas_dgemm`, plus blocked `DGEMM`-backed fallback panels | [`crates/rook-rt/src/linalg.rs`](crates/rook-rt/src/linalg.rs) | `5x`–`10x` speedup on `N >= 150` `solve`, `qr`, `chol`, `eigen`, and `svd` |
+| **5** | `11_scalar_nbody_60k` (`1.35x` slower) | **Typed unboxed `f64`/`i32` virtual registers & small-vector scalar replacement (SROA)**: avoid `RVal` enum tagging on proven-scalar `FastRegOp` slots and unbox non-escaping fixed-length `c(0.0, 0.0, 0.0)` accumulators into stack scalars | [`crates/rook-hlrir/src/passes.rs`](crates/rook-hlrir/src/passes.rs), [`crates/rook-eval/src/fast_plan.rs`](crates/rook-eval/src/fast_plan.rs) | Remove per-timestep `Rc<VecBox>` heap churn and `RVal` branch dispatch (`2x`–`4x` loop speedup) |
+
+---
+
+## Reproducing the Benchmarks
+
+Re-running the benchmarks requires official GNU R `4.x` (`Rscript` on `PATH`) and [`hyperfine`](https://github.com/sharkdp/hyperfine) (`>= 1.18`, `2.0+` recommended for `Peak RSS` telemetry):
+
+```sh
+# 1. Run the 7-workload CLI/batch suite (`benches/*.R`) and surgically update Table 1 above
+#    (between `<!-- BENCHMARK_TABLE_START -->` and `<!-- BENCHMARK_TABLE_END -->`):
+./benches/run_benchmarks.sh --warmup 2 --runs 5
+
+# On Windows PowerShell:
+.\benches\run_benchmarks.ps1 --warmup 2 --runs 5
+
+# 2. Run the 8-workload sustained compute suite (`benches/sustained/*.R`):
+cargo run --release --locked -p rook-bench -- compare \
+  --rook-bin target/release/rook \
+  --suite-dir benches/sustained \
+  --markdown-out target/benchmarks-work/sustained_results.md \
+  --work-dir target/benchmarks-work/sustained \
+  --warmup 2 --runs 5
 ```
 
-| Phase | Subsystems | Key Delivered Result |
-| :--- | :--- | :--- |
-| **`P0`** | `rook-eval::bundle`, `rook-eval::coerce`, `rook-driver` | Zero runtime re-lexing/parsing/MLIR passes; `06_grouped_reductions` Peak `RSS` cut from `24.0 MiB` to `6.8 MiB` |
-| **`P1`** | `rook-eval::fast_plan`, `rook-eval::arith` | Contiguous `LocalSlotIdx(u16)` register execution, `BaseGuardEpoch` deoptimization, `Rc::get_mut` reuse, & `FMA` |
-| **`P2`** | `rook-hlrir::passes`, `rook-rir::cow_opt`, `rook-eval::subset` | Unboxed `!rir.f64`/`!rir.i32` loop accumulators, hoisted `rir.vec_len`, and fast scalar/gather indexing |
-| **`P3`** | `rook-eval::oop`, `rook-eval::vm` | `S3DispatchEpoch`-guarded `UseMethod`/`Ops` caches and zero-promise `VarSlot::Eager` binding |
-| **`P4`** | `rook-codegen::aot`, `rook-driver` | Single-invocation `clang` + `LinkerStripPolicy` (`-Wl,-dead_strip` / `-Wl,--gc-sections`) -> `<= 510 ms` warm compile & `33 KiB` binaries |
-| **`P5`** | `rook-codegen::{msvc,aot,llvm_ir}`, `rook-rt::linalg`, `rook-bench::pgo` | Windows `Win64Msvc`/`Aapcs64` ABI + `uwtable`, `/OPT:REF,ICF` + `lld-link`, zero-spawn `rook_driver.dll` PE execution, `96x256x128` `4x4` FMA `DGEMM`, & 2-stage LLVM PGO |
+> [!NOTE]
+> Every benchmark run first executes a pre-timing parity gate (`RookError::BenchmarkParityMismatch`, `E0706`): any non-zero exit status, `rook-lit` `# CHECK:` failure, or byte-level `stdout` mismatch between GNU R (`cmpfile` + `loadcmp`), `rook build -O2`, and `rook build -O3` aborts measurement immediately.

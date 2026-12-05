@@ -34,6 +34,109 @@ pub fn format_duration_ms(duration: DurationMicros) -> String {
     format!("{whole}.{frac:02} ms")
 }
 
+/// Strongly-typed head-to-head execution speedup verdict between `rook` and official GNU R.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpeedupVerdict {
+    /// `rook` executed faster than official GNU R by `hundredths / 100.0` times (`> 1.00x`).
+    RookFaster {
+        /// Fixed-point speedup multiplier scaled by `100` (e.g., `2260` for `22.60x`).
+        hundredths: u64,
+    },
+    /// Official GNU R executed faster than `rook` by `hundredths / 100.0` times (`> 1.00x`).
+    OfficialRFaster {
+        /// Fixed-point speedup multiplier scaled by `100` (e.g., `312` for `3.12x`).
+        hundredths: u64,
+    },
+    /// Both toolchains finished within rounding tolerance of `1.00x`.
+    Tie,
+}
+
+/// Computes `round((numer * 100) / denom)` with saturating integer arithmetic (`denom >= 1`).
+///
+/// # Arguments
+/// * `numer` - Numerator duration in microseconds.
+/// * `denom` - Denominator duration in microseconds (`clamped >= 1`).
+///
+/// # Returns
+/// Fixed-point ratio scaled by `100`.
+#[must_use]
+fn scaled_ratio_hundredths(numer: u64, denom: u64) -> u64 {
+    let clamped_denom = denom.max(1);
+    let half_denom = clamped_denom.checked_div(2).unwrap_or(0);
+    numer
+        .saturating_mul(100)
+        .saturating_add(half_denom)
+        .checked_div(clamped_denom)
+        .unwrap_or(0)
+}
+
+impl SpeedupVerdict {
+    /// Classifies which toolchain executed faster and computes the rounded `>= 1.00x` speedup factor.
+    ///
+    /// # Arguments
+    /// * `rook_dur` - Measured `rook` execution duration in microseconds.
+    /// * `r_dur` - Measured official GNU R execution duration in microseconds.
+    ///
+    /// # Returns
+    /// Strongly-typed [`SpeedupVerdict`].
+    #[must_use]
+    pub fn between(rook_dur: DurationMicros, r_dur: DurationMicros) -> Self {
+        let rook_us = rook_dur.micros().max(1);
+        let r_us = r_dur.micros().max(1);
+        if rook_us < r_us {
+            let hundredths = scaled_ratio_hundredths(r_us, rook_us);
+            if hundredths > 100 {
+                Self::RookFaster { hundredths }
+            } else {
+                Self::Tie
+            }
+        } else {
+            let hundredths = scaled_ratio_hundredths(rook_us, r_us);
+            if hundredths > 100 {
+                Self::OfficialRFaster { hundredths }
+            } else {
+                Self::Tie
+            }
+        }
+    }
+
+    /// Formats this [`SpeedupVerdict`] as human-readable Markdown text (`"rook 22.60x faster"`,
+    /// `"R 3.12x faster"`, or `"1.00x (tie)"`).
+    ///
+    /// # Returns
+    /// Formatted speedup summary string.
+    #[must_use]
+    pub fn display_label(self) -> String {
+        match self {
+            Self::RookFaster { hundredths } => {
+                let whole = hundredths.checked_div(100).unwrap_or(0);
+                let frac = hundredths.checked_rem(100).unwrap_or(0);
+                format!("rook {whole}.{frac:02}x faster")
+            }
+            Self::OfficialRFaster { hundredths } => {
+                let whole = hundredths.checked_div(100).unwrap_or(0);
+                let frac = hundredths.checked_rem(100).unwrap_or(0);
+                format!("R {whole}.{frac:02}x faster")
+            }
+            Self::Tie => "1.00x (tie)".to_owned(),
+        }
+    }
+}
+
+/// Formats how many times faster `rook` or official GNU R executed (`"rook X.XXx faster"`,
+/// `"R X.XXx faster"`, or `"1.00x (tie)"`).
+///
+/// # Arguments
+/// * `rook_dur` - Candidate (`rook`) duration in microseconds.
+/// * `r_dur` - Baseline (official GNU R) duration in microseconds.
+///
+/// # Returns
+/// Human-readable winner and speedup multiplier string.
+#[must_use]
+pub fn format_speedup_verdict(rook_dur: DurationMicros, r_dur: DurationMicros) -> String {
+    SpeedupVerdict::between(rook_dur, r_dur).display_label()
+}
+
 /// Formats the relative latency ratio `candidate / baseline` with two decimal places (e.g. `"0.84x"`).
 ///
 /// Values `< 1.00x` indicate `rook` executed faster than official GNU R; values `> 1.00x` indicate slower.
@@ -46,14 +149,7 @@ pub fn format_duration_ms(duration: DurationMicros) -> String {
 /// Formatted `"<whole>.<frac:02>x"` ratio string.
 #[must_use]
 pub fn format_speed_ratio(candidate: DurationMicros, baseline: DurationMicros) -> String {
-    let denom = baseline.micros().max(1);
-    let half_denom = denom.checked_div(2).unwrap_or(0);
-    let hundredths = candidate
-        .micros()
-        .saturating_mul(100)
-        .saturating_add(half_denom)
-        .checked_div(denom)
-        .unwrap_or(0);
+    let hundredths = scaled_ratio_hundredths(candidate.micros(), baseline.micros());
     let whole = hundredths.checked_div(100).unwrap_or(0);
     let frac = hundredths.checked_rem(100).unwrap_or(0);
     format!("{whole}.{frac:02}x")
@@ -108,21 +204,21 @@ fn append_workload_row(out: &mut String, row: &BenchmarkWorkloadRow) {
         format_duration_ms(row.official_r.execution.median),
         format_duration_ms(row.official_r.execution.stddev),
     );
-    let two_ratio = format_speed_ratio(
+    let two_verdict = format_speedup_verdict(
         row.rook_o2.execution.median,
         row.official_r.execution.median,
     );
-    let three_ratio = format_speed_ratio(
+    let three_verdict = format_speedup_verdict(
         row.rook_o3.execution.median,
         row.official_r.execution.median,
     );
     let two_run = format!(
-        "{} ± {} (**{two_ratio}**)",
+        "{} ± {} (**{two_verdict}**)",
         format_duration_ms(row.rook_o2.execution.median),
         format_duration_ms(row.rook_o2.execution.stddev),
     );
     let three_run = format!(
-        "{} ± {} (**{three_ratio}**)",
+        "{} ± {} (**{three_verdict}**)",
         format_duration_ms(row.rook_o3.execution.median),
         format_duration_ms(row.rook_o3.execution.stddev),
     );
@@ -205,12 +301,12 @@ pub fn render_benchmark_table(
     let avg_two_size = ByteCount::from_bytes(sum_two_size.bytes().checked_div(count).unwrap_or(0));
     let avg_three_size =
         ByteCount::from_bytes(sum_three_size.bytes().checked_div(count).unwrap_or(0));
-    let tot_two_ratio = format_speed_ratio(sum_two_run, sum_ref_run);
-    let tot_three_ratio = format_speed_ratio(sum_three_run, sum_ref_run);
+    let tot_two_verdict = format_speedup_verdict(sum_two_run, sum_ref_run);
+    let tot_three_verdict = format_speedup_verdict(sum_three_run, sum_ref_run);
 
     let _ = writeln!(
         out,
-        "| **TOTAL / MAX-RSS / AVG-SIZE** | **{}** | **{} ({tot_two_ratio})** | **{} ({tot_three_ratio})** | **{} / {} / {}** | **{} / {} / {}** | **{} / {} / {}** |",
+        "| **TOTAL / MAX-RSS / AVG-SIZE** | **{}** | **{} ({tot_two_verdict})** | **{} ({tot_three_verdict})** | **{} / {} / {}** | **{} / {} / {}** | **{} / {} / {}** |",
         format_duration_ms(sum_ref_run),
         format_duration_ms(sum_two_run),
         format_duration_ms(sum_three_run),

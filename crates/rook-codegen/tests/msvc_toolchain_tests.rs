@@ -598,7 +598,8 @@ fn msvc_sdk_discovery_vswhere_and_toolchain_resolution_cover_all_branches() -> R
         "ROOK_CC clang-cl + lld-link",
     )?;
 
-    // Visual Studio bundled LLVM (`VC\Tools\Llvm\x64\bin\clang.exe` + SDK `link.exe`)
+    // Visual Studio bundled LLVM (`VC\Tools\Llvm\x64\bin\clang.exe` + SDK `link.exe` on X64,
+    // and `VC\Tools\Llvm\ARM64\bin\clang.exe` preferred over `x64` + `Hostarm64\arm64\link.exe` on Arm64)
     let mut vs_llvm_probe = probe.clone();
     vs_llvm_probe.add_file(vs_root.join("VC/Tools/Llvm/x64/bin/clang.exe"));
     vs_llvm_probe.add_file(vs_root.join("VC/Tools/MSVC/14.42.34433/bin/Hostx64/x64/link.exe"));
@@ -608,6 +609,27 @@ fn msvc_sdk_discovery_vswhere_and_toolchain_resolution_cover_all_branches() -> R
             && tc_vs_llvm.linker_kind == PeLinkerKind::MsvcLink
             && tc_vs_llvm.linker_bin.is_some(),
         "VS bundled clang.exe + SDK link.exe",
+    )?;
+
+    let mut vs_arm64_probe = MockMsvcProbe::default();
+    vs_arm64_probe.populate_valid_sdk(&vs_root, "14.42.34433", &sdk_root, "10.0.26100.0", "arm64");
+    vs_arm64_probe
+        .env
+        .insert("VSINSTALLDIR".to_owned(), vs_root.display().to_string());
+    vs_arm64_probe
+        .env
+        .insert("WindowsSdkDir".to_owned(), sdk_root.display().to_string());
+    let arm64_clang = vs_root.join("VC/Tools/Llvm/ARM64/bin/clang.exe");
+    vs_arm64_probe.add_file(vs_root.join("VC/Tools/Llvm/x64/bin/clang.exe"));
+    vs_arm64_probe.add_file(&arm64_clang);
+    let arm64_link = vs_root.join("VC/Tools/MSVC/14.42.34433/bin/Hostarm64/arm64/link.exe");
+    vs_arm64_probe.add_file(&arm64_link);
+    let tc_vs_arm64 = resolve_windows_toolchain(MsvcArch::Arm64, &vs_arm64_probe)?;
+    ensure(
+        tc_vs_arm64.compiler_bin == arm64_clang
+            && tc_vs_arm64.linker_kind == PeLinkerKind::MsvcLink
+            && tc_vs_arm64.linker_bin == Some(arm64_link),
+        "VS bundled ARM64 clang.exe preferred over x64 + Hostarm64 link.exe",
     )?;
 
     // `:`-delimited PATH `clang` discovery
@@ -793,9 +815,13 @@ fn pe_fused_launcher_win32_quoting_clang_host_driver_and_win64_simd_ir() -> Rook
         ClangToolDriver::for_host_platform(HostOs::Windows, HostArch::X86_64, &win_probe, &[]);
     ensure(
         drv_win_cl.prefer_lld_link
-            && drv_win_cl.extra_args == vec!["--driver-mode=gcc".to_owned()]
+            && drv_win_cl.extra_args
+                == vec![
+                    "--driver-mode=gcc".to_owned(),
+                    "--target=x86_64-pc-windows-msvc".to_owned(),
+                ]
             && drv_win_cl.env_overrides.len() == 2,
-        "Windows clang-cl + lld-link + synthesized SDK env",
+        "Windows clang-cl + lld-link + explicit x64 target + synthesized SDK env",
     )?;
 
     let mut arm_probe = MockMsvcProbe::default();
@@ -807,9 +833,9 @@ fn pe_fused_launcher_win32_quoting_clang_host_driver_and_win64_simd_ir() -> Rook
         ClangToolDriver::for_host_platform(HostOs::Windows, HostArch::Aarch64, &arm_probe, &[]);
     ensure(
         !drv_win_arm.prefer_lld_link
-            && drv_win_arm.extra_args.is_empty()
+            && drv_win_arm.extra_args == vec!["--target=aarch64-pc-windows-msvc".to_owned()]
             && drv_win_arm.env_overrides.is_empty(),
-        "Windows ARM64 clang without SDK",
+        "Windows ARM64 clang passes --target=aarch64-pc-windows-msvc",
     )?;
 
     let mut cl_only_win = win_probe;
