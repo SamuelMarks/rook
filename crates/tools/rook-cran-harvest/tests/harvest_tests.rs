@@ -160,7 +160,7 @@ fn corpus_and_testthat_extractors_render_and_update_notice() -> RookResult<()> {
         "6 pure base-R assertions extracted",
     )?;
 
-    let dcf = format!("Package: air{lf}Version: 0.1.0{lf}License: MIT{lf}Copyright: Posit{lf}");
+    let dcf = format!("Package: air{lf}Version: 0.0.1{lf}License: MIT{lf}Copyright: Posit{lf}");
     let meta = verify_cran_description(&dcf)?;
 
     for c in syntax_cases.iter().chain(assertion_cases.iter()) {
@@ -222,7 +222,7 @@ impl rook_cran_harvest::NoticeFs for ReadOnlyNoticeFs {
 #[test]
 fn notice_attribution_updates_and_io_errors() -> RookResult<()> {
     let lf = char::from(0x0A);
-    let dcf = format!("Package: air{lf}Version: 0.1.0{lf}License: MIT{lf}Copyright: Posit{lf}");
+    let dcf = format!("Package: air{lf}Version: 0.0.1{lf}License: MIT{lf}Copyright: Posit{lf}");
     let meta = verify_cran_description(&dcf)?;
 
     let tmp_dir = std::env::temp_dir().join("rook_harvest_notice_test");

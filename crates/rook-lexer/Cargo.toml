@@ -17,7 +17,7 @@ rook-error.workspace = true
 rook-source.workspace = true
 
 [dev-dependencies]
-rook-lit = { path = "../tools/rook-lit", version = "0.1.0" }
+rook-lit = { path = "../tools/rook-lit", version = "0.0.1" }
 
 [lints]
 workspace = true

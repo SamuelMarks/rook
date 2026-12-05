@@ -20,8 +20,8 @@ rook-parser.workspace = true
 rook-source.workspace = true
 
 [dev-dependencies]
-rook-cran-harvest = { path = "../tools/rook-cran-harvest", version = "0.1.0" }
-rook-lit = { path = "../tools/rook-lit", version = "0.1.0" }
+rook-cran-harvest = { path = "../tools/rook-cran-harvest", version = "0.0.1" }
+rook-lit = { path = "../tools/rook-lit", version = "0.0.1" }
 
 [lints]
 workspace = true

@@ -4,13 +4,14 @@
 //! Decouples `rook-bench` from host I/O and external binaries (`Rscript`, `rook`, `hyperfine`)
 //! so 100% of success and fault branches are deterministically verified across all platforms.
 
-use crate::types::ProcessExitStatus;
+use crate::types::{DurationMicros, ProcessExitStatus};
 use rook_error::{RookError, RookResult};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Instant;
 
 /// Strongly typed subprocess invocation specification.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -385,5 +386,55 @@ impl ToolDiscoveryEnv {
                 "required executable '{program_name}' was not found on PATH (pass --{program_name}-bin or install '{program_name}')"
             ),
         })
+    }
+}
+
+/// Monotonic microsecond clock boundary port enabling deterministic timing in unit tests.
+pub trait BenchClockPort {
+    /// Returns monotonic elapsed microseconds since this clock's reference epoch.
+    ///
+    /// # Returns
+    /// Elapsed [`DurationMicros`] since clock initialization.
+    fn elapsed_micros(&self) -> DurationMicros;
+}
+
+/// Production [`BenchClockPort`] backed by [`std::time::Instant`].
+#[derive(Debug, Clone, Copy)]
+pub struct StdBenchClock {
+    /// Monotonic reference instant captured when the clock was constructed.
+    epoch: Instant,
+}
+
+impl StdBenchClock {
+    /// Captures [`Instant::now`] as the reference epoch for a new [`StdBenchClock`].
+    ///
+    /// # Returns
+    /// Newly initialized [`StdBenchClock`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            epoch: Instant::now(),
+        }
+    }
+}
+
+impl Default for StdBenchClock {
+    /// Constructs a [`StdBenchClock`] anchored at [`Instant::now`].
+    ///
+    /// # Returns
+    /// Default [`StdBenchClock`].
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BenchClockPort for StdBenchClock {
+    /// Reads monotonic microseconds elapsed since `self.epoch`.
+    ///
+    /// # Returns
+    /// Elapsed [`DurationMicros`].
+    fn elapsed_micros(&self) -> DurationMicros {
+        let raw = u64::try_from(self.epoch.elapsed().as_micros()).unwrap_or(u64::MAX);
+        DurationMicros::from_micros(raw)
     }
 }

@@ -434,6 +434,262 @@ pub struct PgoMergeArgs {
     pub llvm_profdata_bin: Option<PathBuf>,
 }
 
+/// Verified `-O0` vs `-O3` optimization, allocation-elision, and SIMD codegen audit metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OptimizationAuditReport {
+    /// Count of `hlrir.elemental` regions before loop fusion.
+    pub unopt_elemental_kernels: usize,
+    /// Count of `hlrir.elemental` regions after loop fusion (`< unopt_elemental_kernels`).
+    pub fused_elemental_kernels: usize,
+    /// `true` when `1:100_000_000` allocates `0` heap vectors on `RtHeap` and computes `O(1)` sum.
+    pub compact_range_zero_alloc: bool,
+    /// `true` when loop-carried single-owner `hlrir.subassign` is rewritten to `in_place=true`.
+    pub cow_in_place_verified: bool,
+    /// Count of vector kernel loop passes (`linalg.generic` + `scf.for.simd`) under `-O0`.
+    pub o0_kernel_loops: usize,
+    /// Count of vector kernel loop passes (`linalg.generic` + `scf.for.simd`) under `-O3` (`< o0_kernel_loops`).
+    pub o3_kernel_loops: usize,
+    /// `true` when `-O0` MLIR omits SIMD `vector<4xf64>` ops and `-O3` emits SIMD `vector<4xf64>` + `<4 x double>`.
+    pub o3_simd_verified: bool,
+    /// Wall-clock nanoseconds spent running 16 iterations of the unboxed `-O3` `JitEngine` `Fma` fast path.
+    pub jit_fast_path_nanos: u128,
+}
+
+/// Canonical native OS + CPU architecture combination benchmarked on `GitHub` Releases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ReleasePlatform {
+    /// Windows `x86_64` (`x86_64-pc-windows-msvc`).
+    WindowsX86_64,
+    /// Windows ARM64 (`aarch64-pc-windows-msvc`).
+    WindowsArm64,
+    /// Apple Silicon macOS (`aarch64-apple-darwin`).
+    MacosAarch64,
+    /// Linux `x86_64` (`x86_64-unknown-linux-gnu`).
+    LinuxX86_64,
+    /// Linux aarch64 (`aarch64-unknown-linux-gnu`).
+    LinuxAarch64,
+}
+
+impl ReleasePlatform {
+    /// Canonical ordered list of all five native `GitHub` Releases benchmark platforms.
+    pub const ALL: [Self; 5] = [
+        Self::WindowsX86_64,
+        Self::WindowsArm64,
+        Self::MacosAarch64,
+        Self::LinuxX86_64,
+        Self::LinuxAarch64,
+    ];
+
+    /// Comma-separated list of supported canonical release benchmark target triples.
+    pub const SUPPORTED_TRIPLES: &'static str = "x86_64-pc-windows-msvc, aarch64-pc-windows-msvc, aarch64-apple-darwin, x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu";
+
+    /// Parses a canonical LLVM target `triple` into its [`ReleasePlatform`].
+    ///
+    /// # Arguments
+    /// * `triple` - Candidate LLVM target triple string.
+    ///
+    /// # Returns
+    /// Matching [`ReleasePlatform`].
+    ///
+    /// # Errors
+    /// Returns [`RookError::UnsupportedTargetSpec`] when `triple` is not one of the five
+    /// supported native release benchmark targets.
+    pub fn from_target_triple(triple: &str) -> RookResult<Self> {
+        match triple.trim() {
+            "x86_64-pc-windows-msvc" => Ok(Self::WindowsX86_64),
+            "aarch64-pc-windows-msvc" => Ok(Self::WindowsArm64),
+            "aarch64-apple-darwin" => Ok(Self::MacosAarch64),
+            "x86_64-unknown-linux-gnu" => Ok(Self::LinuxX86_64),
+            "aarch64-unknown-linux-gnu" => Ok(Self::LinuxAarch64),
+            _ => Err(RookError::UnsupportedTargetSpec {
+                flag: "--target",
+                value: triple.to_owned(),
+                supported: Self::SUPPORTED_TRIPLES,
+            }),
+        }
+    }
+
+    /// Returns the canonical LLVM target triple for this [`ReleasePlatform`].
+    ///
+    /// # Returns
+    /// Static target triple string.
+    #[must_use]
+    pub const fn target_triple(self) -> &'static str {
+        match self {
+            Self::WindowsX86_64 => "x86_64-pc-windows-msvc",
+            Self::WindowsArm64 => "aarch64-pc-windows-msvc",
+            Self::MacosAarch64 => "aarch64-apple-darwin",
+            Self::LinuxX86_64 => "x86_64-unknown-linux-gnu",
+            Self::LinuxAarch64 => "aarch64-unknown-linux-gnu",
+        }
+    }
+
+    /// Returns the human-readable column header and display name for this [`ReleasePlatform`].
+    ///
+    /// # Returns
+    /// Static display label (e.g., `"Windows x86_64"`, `"Windows ARM64"`, `"macOS aarch64"`).
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::WindowsX86_64 => "Windows x86_64",
+            Self::WindowsArm64 => "Windows ARM64",
+            Self::MacosAarch64 => "macOS aarch64",
+            Self::LinuxX86_64 => "Linux x86_64",
+            Self::LinuxAarch64 => "Linux aarch64",
+        }
+    }
+
+    /// Returns the expected GNU R `R.version$arch` identifier guaranteeing native (non-emulated) R execution.
+    ///
+    /// # Returns
+    /// `"x86_64"` or `"aarch64"`.
+    #[must_use]
+    pub const fn expected_r_arch(self) -> &'static str {
+        match self {
+            Self::WindowsX86_64 | Self::LinuxX86_64 => "x86_64",
+            Self::WindowsArm64 | Self::MacosAarch64 | Self::LinuxAarch64 => "aarch64",
+        }
+    }
+
+    /// Returns the native executable suffix (`".exe"` on Windows, `""` on Unix).
+    ///
+    /// # Returns
+    /// Static executable filename suffix.
+    #[must_use]
+    pub const fn exe_suffix(self) -> &'static str {
+        match self {
+            Self::WindowsX86_64 | Self::WindowsArm64 => ".exe",
+            Self::MacosAarch64 | Self::LinuxX86_64 | Self::LinuxAarch64 => "",
+        }
+    }
+}
+
+/// Discovery policy for optional head-to-head official GNU R `4.x` (`Rscript`) benchmarking.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RBaselinePolicy {
+    /// Probe `PATH` for `Rscript`; include GNU R `4.x` only when native architecture matches.
+    AutoDetect,
+    /// Require an explicit `Rscript` binary at the given path with native `4.x` parity.
+    ExplicitBinary(
+        /// Explicit filesystem path to `Rscript` / `Rscript.exe`.
+        PathBuf,
+    ),
+    /// Skip GNU R `4.x` probing (`--no-rscript`), running pure self-contained `rook` benchmarks.
+    Disabled,
+}
+
+/// Completeness policy when aggregating per-target `JSON` benchmark reports into release notes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleaseTargetCompleteness {
+    /// Require all five [`ReleasePlatform::ALL`] targets to be present (`--require-all-targets`).
+    RequireAllFive,
+    /// Allow rendering a partial subset of [`ReleasePlatform::ALL`] (`--allow-partial`).
+    AllowPartial,
+}
+
+/// Internal wall-clock timing summary computed by `rook-bench` across measured samples.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimingStats {
+    /// Median wall-clock duration in microseconds.
+    pub median: DurationMicros,
+    /// Sample standard deviation in microseconds.
+    pub stddev: DurationMicros,
+}
+
+/// In-process `RSession` execution timing and `COW` copy count for one workload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EvalSessionMetrics {
+    /// Wall-clock evaluation timing across measured `RSession` runs.
+    pub timing: TimingStats,
+    /// Total `COW` vector/list/object copies recorded during `RSession` evaluation.
+    pub cow_copies: u64,
+}
+
+/// Warm-compile, native execution, and artifact-size telemetry for one compiler mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeModeMetrics {
+    /// Warm compilation timing (`rook build` or `compiler::cmpfile`).
+    pub compile: TimingStats,
+    /// Compiled execution timing (`AOT` executable or `compiler::loadcmp`).
+    pub execution: TimingStats,
+    /// Compiled executable or `.Rc` bytecode size in bytes.
+    pub artifact_size: ByteCount,
+}
+
+/// Complete native and optional GNU R `4.x` telemetry for one `.R` workload on a release target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseWorkloadMetrics {
+    /// Validated `.R` workload filename stem (e.g. `"01_mandelbrot"`).
+    pub stem: WorkloadStem,
+    /// In-process `RSession` evaluation timing and `COW` copy count.
+    pub eval_session: EvalSessionMetrics,
+    /// `rook build -O2` compilation, `AOT` execution, and binary size metrics.
+    pub rook_o2: NativeModeMetrics,
+    /// `rook build -O3` compilation, `AOT` execution, and binary size metrics.
+    pub rook_o3: NativeModeMetrics,
+    /// Optional official GNU R `4.x` (`compiler::cmpfile` + `loadcmp`) baseline when native R `4.x` is available.
+    pub official_r: Option<NativeModeMetrics>,
+}
+
+/// Complete serialized benchmark report produced by `rook-bench release-run` for one OS+arch target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseTargetBenchmarkReport {
+    /// Target OS + CPU architecture combination.
+    pub platform: ReleasePlatform,
+    /// Warmup iterations executed per timed step.
+    pub warmup_runs: WarmupRuns,
+    /// Measured iterations executed per timed step.
+    pub measured_runs: MeasuredRuns,
+    /// Verified official GNU R `4.x` version when native R `4.x` baseline ran.
+    pub official_r_version: Option<RCompilerVersion>,
+    /// Verified `-O0` vs `-O3` fusion, compact-sequence, `COW`, and `SIMD` audit metrics.
+    pub opt_audit: OptimizationAuditReport,
+    /// Ordered per-workload benchmark measurements.
+    pub workloads: Vec<ReleaseWorkloadMetrics>,
+}
+
+/// Strongly typed CLI configuration for `rook-bench release-run`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseRunArgs {
+    /// Target OS + architecture being benchmarked (`--target <triple>`).
+    pub platform: ReleasePlatform,
+    /// Packaged `rook` compiler executable path (`--rook-bin <path>`).
+    pub rook_bin: PathBuf,
+    /// Ordered directories containing `.R` benchmark suites (`--suite-dir <dir>`).
+    pub suite_dirs: Vec<PathBuf>,
+    /// Scratch working directory for staged scripts and `AOT` binaries (`--work-dir <dir>`).
+    pub work_dir: PathBuf,
+    /// Destination `JSON` report path (`--json-out <file>`).
+    pub json_out: PathBuf,
+    /// Optional standalone per-target Markdown output path (`--markdown-out <file>`).
+    pub markdown_out: Option<PathBuf>,
+    /// Warmup iteration count per timed step (`--warmup <N>`).
+    pub warmup_runs: WarmupRuns,
+    /// Measured sample count per timed step (`--runs <N>`).
+    pub measured_runs: MeasuredRuns,
+    /// Optional substring filter matched against `.R` filename stems (`--filter <substr>`).
+    pub suite_filter: Option<String>,
+    /// Discovery policy for optional official GNU R `4.x` baseline.
+    pub rscript_policy: RBaselinePolicy,
+}
+
+/// Strongly typed CLI configuration for `rook-bench release-report`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseReportArgs {
+    /// Release git tag label (e.g. `"v0.0.1"`, `--tag <tag>`).
+    pub release_tag: String,
+    /// Explicit `JSON` report file paths (`--json <file>`).
+    pub json_files: Vec<PathBuf>,
+    /// Optional directory scanned for `*-benchmarks.json` files (`--json-dir <dir>`).
+    pub json_dir: Option<PathBuf>,
+    /// Completeness policy (`--require-all-targets` vs `--allow-partial`).
+    pub completeness: ReleaseTargetCompleteness,
+    /// Destination standalone consolidated benchmark Markdown path (`--markdown-out <file>`).
+    pub markdown_out: PathBuf,
+    /// Optional `GitHub` Release notes body output path (`--release-body-out <file>`).
+    pub release_body_out: Option<PathBuf>,
+}
+
 /// Top-level parsed subcommand for the `rook-bench` binary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BenchSubcommand {
@@ -456,5 +712,15 @@ pub enum BenchSubcommand {
     PgoMerge(
         /// Validated `PGO` profile merge options.
         PgoMergeArgs,
+    ),
+    /// Hybrid self-contained + optional GNU R `4.x` release benchmark runner (`rook-bench release-run`).
+    ReleaseRun(
+        /// Validated per-target release benchmark options.
+        ReleaseRunArgs,
+    ),
+    /// Cross-platform release benchmark Markdown matrix & `GitHub` Release notes aggregator (`rook-bench release-report`).
+    ReleaseReport(
+        /// Validated multi-target report aggregation options.
+        ReleaseReportArgs,
     ),
 }

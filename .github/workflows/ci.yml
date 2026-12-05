@@ -15,10 +15,13 @@
 #                        lines, regions, and branches on BOTH Ubuntu and Windows MSVC.
 #   4. `build-release` — 6-target 2-stage LLVM PGO + Fat-LTO (`--profile dist`) release
 #                        binaries, `rook_driver.dll`/`.so`/`.dylib`, `.natvis`, companion
-#                        `-pdb.zip` symbol archives, out-of-tree smoke tests, & SHA-256
-#                        checksums (on git tags beginning with `v`).
-#   5. `release`       — Verifies `SHA256SUMS.txt`, signs SLSA build provenance attestations,
-#                        and publishes all archives & PDBs to GitHub Releases.
+#                        `-pdb.zip` symbol archives, out-of-tree smoke tests, native 5-platform
+#                        `rook-bench release-run` telemetry (Windows x86_64, Windows ARM64,
+#                        macOS aarch64, Linux x86_64, Linux aarch64), & SHA-256 checksums.
+#   5. `release`       — Aggregates all 5 OS+arch benchmark JSON shards into a unified
+#                        Markdown matrix & release notes via `rook-bench release-report`,
+#                        verifies `SHA256SUMS.txt`, signs SLSA build provenance attestations,
+#                        and publishes archives, PDBs, & benchmark reports to GitHub Releases.
 
 name: CI & Release
 
@@ -469,6 +472,15 @@ jobs:
           $PdbHash = (Get-FileHash -Algorithm SHA256 -Path $PdbArchivePath).Hash.ToLowerInvariant()
           [System.IO.File]::WriteAllText("$PWD\$PdbArchivePath.sha256", "$PdbHash  $PkgName-pdb.zip`n")
 
+      - name: Provision official GNU R 4.x baseline where native builds exist
+        if: matrix.pgo == true
+        uses: r-lib/actions/setup-r@v2
+        continue-on-error: true
+        with:
+          r-version: release
+          install-rtools: false
+          use-public-rspm: true
+
       - name: Smoke-test packaged release archive out-of-tree
         if: matrix.pgo == true
         shell: pwsh
@@ -517,18 +529,61 @@ jobs:
             Pop-Location
           }
 
-      - name: Upload staged release & symbol artifacts
+      - name: Run native release benchmarks via rook-bench (${{ matrix.target }})
+        if: matrix.pgo == true
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+          ARCHIVE_FMT: ${{ matrix.archive }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PkgName = "rook-$env:TAG-$env:TARGET"
+          $SmokeDir = Join-Path $env:RUNNER_TEMP "rook-release-smoke-$env:TARGET"
+          $ExtractedRoot = Join-Path $SmokeDir $PkgName
+          $ExeExt = if ($env:ARCHIVE_FMT -eq "zip") { ".exe" } else { "" }
+          $RookBin = Join-Path $ExtractedRoot "bin/rook$ExeExt"
+          $BenchBin = Join-Path $ExtractedRoot "bin/rook-bench$ExeExt"
+
+          $JsonName = "$PkgName-benchmarks.json"
+          $MdName = "$PkgName-benchmarks.md"
+          $JsonPath = "dist/$JsonName"
+          $MdPath = "dist/$MdName"
+          $BenchWork = Join-Path $SmokeDir "bench-work"
+
+          & $BenchBin release-run `
+            --target $env:TARGET `
+            --rook-bin $RookBin `
+            --suite-dir "$PWD/benches" `
+            --suite-dir "$PWD/benches/sustained" `
+            --work-dir $BenchWork `
+            --json-out $JsonPath `
+            --markdown-out $MdPath `
+            --warmup 1 `
+            --runs 3
+
+          foreach ($Asset in @($JsonName, $MdName)) {
+            $AssetPath = "dist/$Asset"
+            $AssetHash = (Get-FileHash -Algorithm SHA256 -Path $AssetPath).Hash.ToLowerInvariant()
+            [System.IO.File]::WriteAllText("$PWD/$AssetPath.sha256", "$AssetHash  $Asset`n")
+          }
+
+      - name: Upload staged release, symbol, & benchmark artifacts
         uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.target }}
           path: |
             dist/rook-${{ github.ref_name }}-${{ matrix.target }}*.${{ matrix.archive }}
             dist/rook-${{ github.ref_name }}-${{ matrix.target }}*.${{ matrix.archive }}.sha256
+            dist/rook-${{ github.ref_name }}-${{ matrix.target }}-benchmarks.json
+            dist/rook-${{ github.ref_name }}-${{ matrix.target }}-benchmarks.json.sha256
+            dist/rook-${{ github.ref_name }}-${{ matrix.target }}-benchmarks.md
+            dist/rook-${{ github.ref_name }}-${{ matrix.target }}-benchmarks.md.sha256
           if-no-files-found: error
           retention-days: 7
 
   # ============================================================================
-  # Job 5: Verify Checksums, Sign SLSA Provenance, & Publish GitHub Release
+  # Job 5: Aggregate 5-Platform Benchmarks, Verify Checksums, Sign SLSA, & Publish
   # ============================================================================
   release:
     name: Publish GitHub Release
@@ -548,6 +603,33 @@ jobs:
           path: release-assets
           merge-multiple: true
 
+      - name: Aggregate 5-platform benchmark matrix & release notes via rook-bench
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          TOOL_DIR="${RUNNER_TEMP}/rook-release-tool"
+          rm -rf "${TOOL_DIR}"
+          mkdir -p "${TOOL_DIR}"
+          tar -xzf "release-assets/rook-${TAG}-x86_64-unknown-linux-gnu.tar.gz" -C "${TOOL_DIR}"
+
+          ROOK_BENCH_BIN="${TOOL_DIR}/rook-${TAG}-x86_64-unknown-linux-gnu/bin/rook-bench"
+          SUMMARY_MD="rook-${TAG}-benchmarks.md"
+
+          "${ROOK_BENCH_BIN}" release-report \
+            --tag "${TAG}" \
+            --json-dir release-assets \
+            --require-all-targets \
+            --markdown-out "release-assets/${SUMMARY_MD}" \
+            --release-body-out release-body.md
+
+          (
+            cd release-assets
+            sha256sum "${SUMMARY_MD}" > "${SUMMARY_MD}.sha256"
+          )
+          cat release-body.md >> "${GITHUB_STEP_SUMMARY}"
+
       - name: Generate and verify consolidated SHA256SUMS.txt
         shell: bash
         run: |
@@ -563,32 +645,22 @@ jobs:
           subject-path: |
             release-assets/*.tar.gz
             release-assets/*.zip
+            release-assets/*benchmarks.json
+            release-assets/*benchmarks.md
             release-assets/SHA256SUMS.txt
 
-      - name: Publish archives, MSVC PDB symbols, & checksums to GitHub Releases
+      - name: Publish archives, MSVC PDB symbols, benchmarks, & checksums to GitHub Releases
         uses: softprops/action-gh-release@v3
         with:
           name: Rook ${{ github.ref_name }}
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-') }}
           fail_on_unmatched_files: true
-          body: |
-            ### Prebuilt PGO + Fat-LTO Release Archives (`${{ github.ref_name }}`)
-
-            | Target | Archive | Contents |
-            | :--- | :--- | :--- |
-            | **Windows x64 (`MSVC`)** | `rook-${{ github.ref_name }}-x86_64-pc-windows-msvc.zip` | `rook.exe`, `rook-fc1.exe`, `rook-bench.exe`, `rook-quality.exe`, `rook_driver.dll`, `rook_driver.dll.lib`, `rook.natvis` |
-            | **Windows x64 Symbols** | `rook-${{ github.ref_name }}-x86_64-pc-windows-msvc-pdb.zip` | Packed `.pdb` debug symbols + `rook.natvis` for Visual Studio / WinDbg |
-            | **Windows ARM64 (`MSVC`)** | `rook-${{ github.ref_name }}-aarch64-pc-windows-msvc.zip` | Native ARM64 Windows binaries + `rook_driver.dll` + `rook.natvis` |
-            | **Windows ARM64 Symbols** | `rook-${{ github.ref_name }}-aarch64-pc-windows-msvc-pdb.zip` | Packed ARM64 `.pdb` debug symbols + `rook.natvis` |
-            | **Linux x86_64** | `rook-${{ github.ref_name }}-x86_64-unknown-linux-gnu.tar.gz` | PGO + Fat-LTO binaries + `librook_driver.so` |
-            | **Linux ARM64** | `rook-${{ github.ref_name }}-aarch64-unknown-linux-gnu.tar.gz` | PGO + Fat-LTO binaries + `librook_driver.so` |
-            | **macOS Apple Silicon** | `rook-${{ github.ref_name }}-aarch64-apple-darwin.tar.gz` | PGO + Fat-LTO binaries + `librook_driver.dylib` |
-            | **macOS Intel** | `rook-${{ github.ref_name }}-x86_64-apple-darwin.tar.gz` | Fat-LTO binaries + `librook_driver.dylib` |
-
-            Verify artifact integrity with `sha256sum -c SHA256SUMS.txt` (or PowerShell `Get-FileHash -Algorithm SHA256`) and SLSA provenance via `gh attestation verify <archive> --repo ${{ github.repository }}`.
+          body_path: release-body.md
           files: |
             release-assets/*.tar.gz
             release-assets/*.zip
+            release-assets/*benchmarks.json
+            release-assets/*benchmarks.md
             release-assets/*.sha256
             release-assets/SHA256SUMS.txt

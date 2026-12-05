@@ -26,7 +26,7 @@ rook-source.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-rook-lit = { path = "../tools/rook-lit", version = "0.1.0" }
+rook-lit = { path = "../tools/rook-lit", version = "0.0.1" }
 rook-parser.workspace = true
 
 [lints]

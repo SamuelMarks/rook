@@ -155,7 +155,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "rook-ast"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "rook-core",
  "rook-error",
@@ -165,7 +165,7 @@ dependencies = [
 
 [[package]]
 name = "rook-bench"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "rook-codegen",
  "rook-core",
@@ -181,7 +181,7 @@ dependencies = [
 
 [[package]]
 name = "rook-codegen"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "rook-core",
  "rook-error",
@@ -197,7 +197,7 @@ dependencies = [
 
 [[package]]
 name = "rook-core"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "rook-error",
  "rook-source",
@@ -205,7 +205,7 @@ dependencies = [
 
 [[package]]
 name = "rook-cov-check"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "rook-error",
  "serde_json",
@@ -213,14 +213,14 @@ dependencies = [
 
 [[package]]
 name = "rook-cran-harvest"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "rook-error",
 ]
 
 [[package]]
 name = "rook-doc-check"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "rook-error",
  "syn 2.0.119",
@@ -228,7 +228,7 @@ dependencies = [
 
 [[package]]
 name = "rook-driver"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "rook-ast",
  "rook-codegen",
@@ -248,14 +248,14 @@ dependencies = [
 
 [[package]]
 name = "rook-error"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "derive_more",
 ]
 
 [[package]]
 name = "rook-eval"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "regex",
  "rook-ast",
@@ -270,7 +270,7 @@ dependencies = [
 
 [[package]]
 name = "rook-hlrir"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "rook-ast",
  "rook-core",
@@ -283,7 +283,7 @@ dependencies = [
 
 [[package]]
 name = "rook-lexer"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "rook-core",
  "rook-error",
@@ -293,7 +293,7 @@ dependencies = [
 
 [[package]]
 name = "rook-lit"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "rayon",
  "regex",
@@ -302,14 +302,14 @@ dependencies = [
 
 [[package]]
 name = "rook-oracle"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "rook-error",
 ]
 
 [[package]]
 name = "rook-parser"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "rook-ast",
  "rook-core",
@@ -321,7 +321,7 @@ dependencies = [
 
 [[package]]
 name = "rook-quality"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "rook-cov-check",
  "rook-doc-check",
@@ -330,7 +330,7 @@ dependencies = [
 
 [[package]]
 name = "rook-rir"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "rook-core",
  "rook-error",
@@ -343,7 +343,7 @@ dependencies = [
 
 [[package]]
 name = "rook-rt"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "regex",
  "rook-core",
@@ -353,7 +353,7 @@ dependencies = [
 
 [[package]]
 name = "rook-sema"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "rook-ast",
  "rook-core",
@@ -365,21 +365,21 @@ dependencies = [
 
 [[package]]
 name = "rook-source"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "rook-error",
 ]
 
 [[package]]
 name = "rook-spec-gen"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "rook-error",
 ]
 
 [[package]]
 name = "rook-unparser"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "rook-ast",
  "rook-core",

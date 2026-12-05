@@ -762,9 +762,28 @@ cargo run --release --locked -p rook-bench -- compare \
   --markdown-out BENCHMARKS.md \
   --work-dir target/benchmarks-work \
   --warmup 2 --runs 5
+
+# Per-target hybrid GitHub Release benchmark shard (`Windows x86_64`, `Windows ARM64`,
+# `macOS aarch64`, `Linux x86_64`, `Linux aarch64`):
+cargo run --release --locked -p rook-bench -- release-run \
+  --target aarch64-apple-darwin \
+  --rook-bin target/release/rook \
+  --suite-dir benches \
+  --suite-dir benches/sustained \
+  --json-out target/release-bench/rook-v0.0.1-aarch64-apple-darwin-benchmarks.json \
+  --markdown-out target/release-bench/rook-v0.0.1-aarch64-apple-darwin-benchmarks.md \
+  --warmup 1 --runs 3
+
+# Aggregate all 5 OS+arch JSON shards into the unified GitHub Releases Markdown matrix:
+cargo run --release --locked -p rook-bench -- release-report \
+  --tag v0.0.1 \
+  --json-dir target/release-bench \
+  --require-all-targets \
+  --markdown-out target/release-bench/rook-v0.0.1-benchmarks.md \
+  --release-body-out target/release-bench/release-body.md
 ```
 
-`run-all` executes all 7 `.R` suites in [`benches/`](benches) via `rook-lit` `FileCheck` and verifies `-O0` vs `-O3` elemental kernel fusion, zero-allocation `CompactSeqDesc` ranges, zero-copy single-owner COW updates, and `<4 x double>` SIMD LLVM vectorization. `compare` (wrapped by [`benches/run_benchmarks.sh`](benches/run_benchmarks.sh) and [`benches/run_benchmarks.ps1`](benches/run_benchmarks.ps1)) verifies byte-exact `stdout` parity across official GNU R `4.x` (`compiler::cmpfile(..., options = list(optimize = 3L))` + `compiler::loadcmp(...)`), `rook build -O2`, and `rook build -O3` before measuring warm compile/run latencies and Peak `RSS` via `hyperfine` into [`BENCHMARKS.md`](BENCHMARKS.md).
+`run-all` executes all 7 `.R` suites in [`benches/`](benches) via `rook-lit` `FileCheck` and verifies `-O0` vs `-O3` elemental kernel fusion, zero-allocation `CompactSeqDesc` ranges, zero-copy single-owner COW updates, and `<4 x double>` SIMD LLVM vectorization. `compare` (wrapped by [`benches/run_benchmarks.sh`](benches/run_benchmarks.sh) and [`benches/run_benchmarks.ps1`](benches/run_benchmarks.ps1)) verifies byte-exact `stdout` parity across official GNU R `4.x` (`compiler::cmpfile(..., options = list(optimize = 3L))` + `compiler::loadcmp(...)`), `rook build -O2`, and `rook build -O3` before measuring warm compile/run latencies and Peak `RSS` via `hyperfine` into [`BENCHMARKS.md`](BENCHMARKS.md). On tagged GitHub Releases (`v*`), `release-run` measures all 15 clean-room workloads natively on each of the 5 PGO+Fat-LTO OS+arch targets (using `rook-bench`'s internal monotonic timer plus native GNU R `4.x` where silicon-matched builds exist), and `release-report` renders the unified 5-column Markdown comparison matrix and collapsible per-platform tables directly into the GitHub Release notes.
 
 ---
 
@@ -773,7 +792,7 @@ cargo run --release --locked -p rook-bench -- compare \
 ### Installing from GitHub Releases (PowerShell)
 
 ```powershell
-$Tag = "v0.1.0"
+$Tag = "v0.0.1"
 $Target = "x86_64-pc-windows-msvc" # or "aarch64-pc-windows-msvc"
 Invoke-WebRequest -Uri "https://github.com/SamuelMarks/rook/releases/download/$Tag/rook-$Tag-$Target.zip" -OutFile "rook.zip"
 Invoke-WebRequest -Uri "https://github.com/SamuelMarks/rook/releases/download/$Tag/SHA256SUMS.txt" -OutFile "SHA256SUMS.txt"

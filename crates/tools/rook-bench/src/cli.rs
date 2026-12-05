@@ -5,7 +5,8 @@
 //! `unwrap`, or primitive boolean flags.
 
 use crate::types::{
-    BenchSubcommand, BenchmarkCliArgs, MeasuredRuns, PgoMergeArgs, PgoTrainArgs, WarmupRuns,
+    BenchSubcommand, BenchmarkCliArgs, MeasuredRuns, PgoMergeArgs, PgoTrainArgs, RBaselinePolicy,
+    ReleasePlatform, ReleaseReportArgs, ReleaseRunArgs, ReleaseTargetCompleteness, WarmupRuns,
 };
 use rook_error::{RookError, RookResult};
 use std::path::{Path, PathBuf};
@@ -308,6 +309,258 @@ fn parse_pgo_merge_args(rest: &[String]) -> RookResult<PgoMergeArgs> {
     })
 }
 
+/// Value-bearing CLI flags accepted by `rook-bench release-run`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReleaseRunValueFlag {
+    /// `--target <triple>`
+    Target,
+    /// `--rook-bin <path>`
+    RookBin,
+    /// `--suite-dir <dir>`
+    SuiteDir,
+    /// `--work-dir <dir>`
+    WorkDir,
+    /// `--json-out <file>`
+    JsonOut,
+    /// `--markdown-out <file>`
+    MarkdownOut,
+    /// `--warmup <N>`
+    Warmup,
+    /// `--runs <N>`
+    Runs,
+    /// `--filter <substr>`
+    Filter,
+    /// `--rscript-bin <path>`
+    RscriptBin,
+}
+
+/// Classifies a value-bearing CLI token into [`ReleaseRunValueFlag`].
+///
+/// # Arguments
+/// * `token` - Raw flag string from `argv`.
+///
+/// # Returns
+/// Matching [`ReleaseRunValueFlag`].
+///
+/// # Errors
+/// Returns [`RookError::BenchmarkCliUsage`] when `token` is unrecognized.
+fn parse_release_run_flag(token: &str) -> RookResult<ReleaseRunValueFlag> {
+    match token {
+        "--target" => Ok(ReleaseRunValueFlag::Target),
+        "--rook-bin" => Ok(ReleaseRunValueFlag::RookBin),
+        "--suite-dir" => Ok(ReleaseRunValueFlag::SuiteDir),
+        "--work-dir" => Ok(ReleaseRunValueFlag::WorkDir),
+        "--json-out" => Ok(ReleaseRunValueFlag::JsonOut),
+        "--markdown-out" => Ok(ReleaseRunValueFlag::MarkdownOut),
+        "--warmup" => Ok(ReleaseRunValueFlag::Warmup),
+        "--runs" => Ok(ReleaseRunValueFlag::Runs),
+        "--filter" => Ok(ReleaseRunValueFlag::Filter),
+        "--rscript-bin" => Ok(ReleaseRunValueFlag::RscriptBin),
+        other => Err(RookError::BenchmarkCliUsage {
+            message: format!("unknown 'rook-bench release-run' flag '{other}'"),
+        }),
+    }
+}
+
+/// Parses trailing tokens of `rook-bench release-run` into [`ReleaseRunArgs`].
+///
+/// # Arguments
+/// * `rest` - Arguments following `release-run`.
+/// * `default_root` - Fallback workspace root used for default `benches/` and `benches/sustained/` directories.
+///
+/// # Returns
+/// Validated [`ReleaseRunArgs`].
+///
+/// # Errors
+/// Returns [`RookError`] on unknown flags, missing required arguments, invalid target triples,
+/// conflicting `--rscript-bin` + `--no-rscript`, or `--runs 0`.
+fn parse_release_run_args(rest: &[String], default_root: &Path) -> RookResult<ReleaseRunArgs> {
+    let mut platform: Option<ReleasePlatform> = None;
+    let mut rook_bin: Option<PathBuf> = None;
+    let mut suite_dirs: Vec<PathBuf> = Vec::new();
+    let mut work_dir = default_root.join("target").join("release-bench-work");
+    let mut json_out: Option<PathBuf> = None;
+    let mut markdown_out: Option<PathBuf> = None;
+    let mut warmup_runs = WarmupRuns::new(1);
+    let mut raw_runs: u32 = 3;
+    let mut suite_filter: Option<String> = None;
+    let mut explicit_rscript: Option<PathBuf> = None;
+    let mut disable_rscript = false;
+
+    let mut iter = rest.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--no-rscript" {
+            disable_rscript = true;
+            continue;
+        }
+        let kind = parse_release_run_flag(arg)?;
+        let val = take_flag_value(arg, &mut iter)?;
+        match kind {
+            ReleaseRunValueFlag::Target => {
+                platform = Some(ReleasePlatform::from_target_triple(val)?);
+            }
+            ReleaseRunValueFlag::RookBin => rook_bin = Some(PathBuf::from(val)),
+            ReleaseRunValueFlag::SuiteDir => suite_dirs.push(PathBuf::from(val)),
+            ReleaseRunValueFlag::WorkDir => work_dir = PathBuf::from(val),
+            ReleaseRunValueFlag::JsonOut => json_out = Some(PathBuf::from(val)),
+            ReleaseRunValueFlag::MarkdownOut => markdown_out = Some(PathBuf::from(val)),
+            ReleaseRunValueFlag::Warmup => {
+                warmup_runs = WarmupRuns::new(parse_u32_flag(arg, val)?);
+            }
+            ReleaseRunValueFlag::Runs => {
+                raw_runs = parse_u32_flag(arg, val)?;
+            }
+            ReleaseRunValueFlag::Filter => suite_filter = Some(val.to_owned()),
+            ReleaseRunValueFlag::RscriptBin => explicit_rscript = Some(PathBuf::from(val)),
+        }
+    }
+
+    if disable_rscript && explicit_rscript.is_some() {
+        return Err(RookError::BenchmarkCliUsage {
+            message:
+                "cannot combine '--no-rscript' with '--rscript-bin' in 'rook-bench release-run'"
+                    .to_owned(),
+        });
+    }
+
+    let platform = platform.ok_or_else(|| RookError::BenchmarkCliUsage {
+        message: "missing required '--target <triple>' for 'rook-bench release-run'".to_owned(),
+    })?;
+    let rook_bin = rook_bin.ok_or_else(|| RookError::BenchmarkCliUsage {
+        message: "missing required '--rook-bin <path>' for 'rook-bench release-run'".to_owned(),
+    })?;
+    let json_out = json_out.ok_or_else(|| RookError::BenchmarkCliUsage {
+        message: "missing required '--json-out <file>' for 'rook-bench release-run'".to_owned(),
+    })?;
+    let measured_runs = MeasuredRuns::try_new(raw_runs)?;
+
+    if suite_dirs.is_empty() {
+        suite_dirs.push(default_root.join("benches"));
+        suite_dirs.push(default_root.join("benches").join("sustained"));
+    }
+
+    let rscript_policy = if disable_rscript {
+        RBaselinePolicy::Disabled
+    } else if let Some(bin) = explicit_rscript {
+        RBaselinePolicy::ExplicitBinary(bin)
+    } else {
+        RBaselinePolicy::AutoDetect
+    };
+
+    Ok(ReleaseRunArgs {
+        platform,
+        rook_bin,
+        suite_dirs,
+        work_dir,
+        json_out,
+        markdown_out,
+        warmup_runs,
+        measured_runs,
+        suite_filter,
+        rscript_policy,
+    })
+}
+
+/// Value-bearing CLI flags accepted by `rook-bench release-report`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReleaseReportValueFlag {
+    /// `--tag <tag>`
+    Tag,
+    /// `--json <file>`
+    Json,
+    /// `--json-dir <dir>`
+    JsonDir,
+    /// `--markdown-out <file>`
+    MarkdownOut,
+    /// `--release-body-out <file>`
+    ReleaseBodyOut,
+}
+
+/// Classifies a value-bearing CLI token into [`ReleaseReportValueFlag`].
+///
+/// # Arguments
+/// * `token` - Raw flag string from `argv`.
+///
+/// # Returns
+/// Matching [`ReleaseReportValueFlag`].
+///
+/// # Errors
+/// Returns [`RookError::BenchmarkCliUsage`] when `token` is unrecognized.
+fn parse_release_report_flag(token: &str) -> RookResult<ReleaseReportValueFlag> {
+    match token {
+        "--tag" => Ok(ReleaseReportValueFlag::Tag),
+        "--json" => Ok(ReleaseReportValueFlag::Json),
+        "--json-dir" => Ok(ReleaseReportValueFlag::JsonDir),
+        "--markdown-out" => Ok(ReleaseReportValueFlag::MarkdownOut),
+        "--release-body-out" => Ok(ReleaseReportValueFlag::ReleaseBodyOut),
+        other => Err(RookError::BenchmarkCliUsage {
+            message: format!("unknown 'rook-bench release-report' flag '{other}'"),
+        }),
+    }
+}
+
+/// Parses trailing tokens of `rook-bench release-report` into [`ReleaseReportArgs`].
+///
+/// # Arguments
+/// * `rest` - Arguments following `release-report`.
+///
+/// # Returns
+/// Validated [`ReleaseReportArgs`].
+///
+/// # Errors
+/// Returns [`RookError::BenchmarkCliUsage`] on unknown flags, missing values, empty `--tag`, or
+/// missing `--markdown-out`.
+fn parse_release_report_args(rest: &[String]) -> RookResult<ReleaseReportArgs> {
+    let mut release_tag: Option<String> = None;
+    let mut json_files: Vec<PathBuf> = Vec::new();
+    let mut json_dir: Option<PathBuf> = None;
+    let mut completeness = ReleaseTargetCompleteness::AllowPartial;
+    let mut markdown_out: Option<PathBuf> = None;
+    let mut release_body_out: Option<PathBuf> = None;
+
+    let mut iter = rest.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--require-all-targets" {
+            completeness = ReleaseTargetCompleteness::RequireAllFive;
+            continue;
+        }
+        if arg == "--allow-partial" {
+            completeness = ReleaseTargetCompleteness::AllowPartial;
+            continue;
+        }
+        let kind = parse_release_report_flag(arg)?;
+        let val = take_flag_value(arg, &mut iter)?;
+        match kind {
+            ReleaseReportValueFlag::Tag => release_tag = Some(val.trim().to_owned()),
+            ReleaseReportValueFlag::Json => json_files.push(PathBuf::from(val)),
+            ReleaseReportValueFlag::JsonDir => json_dir = Some(PathBuf::from(val)),
+            ReleaseReportValueFlag::MarkdownOut => markdown_out = Some(PathBuf::from(val)),
+            ReleaseReportValueFlag::ReleaseBodyOut => release_body_out = Some(PathBuf::from(val)),
+        }
+    }
+
+    let release_tag =
+        release_tag
+            .filter(|tag| !tag.is_empty())
+            .ok_or_else(|| RookError::BenchmarkCliUsage {
+                message: "missing required non-empty '--tag <tag>' for 'rook-bench release-report'"
+                    .to_owned(),
+            })?;
+    let markdown_out = markdown_out.ok_or_else(|| RookError::BenchmarkCliUsage {
+        message: "missing required '--markdown-out <file>' for 'rook-bench release-report'"
+            .to_owned(),
+    })?;
+
+    Ok(ReleaseReportArgs {
+        release_tag,
+        json_files,
+        json_dir,
+        completeness,
+        markdown_out,
+        release_body_out,
+    })
+}
+
 /// Parses `rook-bench` CLI arguments (including `argv[0]`) into a [`BenchSubcommand`].
 ///
 /// Supports:
@@ -350,13 +603,22 @@ pub fn parse_bench_cli(args: &[String], default_root: &Path) -> RookResult<Bench
             let rest = args.get(2..).unwrap_or_default();
             parse_pgo_merge_args(rest).map(BenchSubcommand::PgoMerge)
         }
+        Some("release-run") => {
+            let rest = args.get(2..).unwrap_or_default();
+            parse_release_run_args(rest, default_root).map(BenchSubcommand::ReleaseRun)
+        }
+        Some("release-report") => {
+            let rest = args.get(2..).unwrap_or_default();
+            parse_release_report_args(rest).map(BenchSubcommand::ReleaseReport)
+        }
         Some(other) => Err(RookError::BenchmarkCliUsage {
             message: format!(
-                "unknown rook-bench subcommand '{other}' (expected 'run-all', 'compare', 'pgo-train', or 'pgo-merge')"
+                "unknown rook-bench subcommand '{other}' (expected 'run-all', 'compare', 'pgo-train', 'pgo-merge', 'release-run', or 'release-report')"
             ),
         }),
         None => Err(RookError::BenchmarkCliUsage {
-            message: "usage: rook-bench <run-all|compare|pgo-train|pgo-merge> [options]".to_owned(),
+            message: "usage: rook-bench <run-all|compare|pgo-train|pgo-merge|release-run|release-report> [options]"
+                .to_owned(),
         }),
     }
 }

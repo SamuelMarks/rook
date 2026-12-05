@@ -2,7 +2,7 @@
 
 # `rook` vs. Official GNU R 4.x — Comparative Benchmarks & Optimization Opportunities
 
-This document compares **`rook` `0.1.0`** (`rook build -O2` and `-O3`) head-to-head against the **official GNU R `4.x` bytecode compiler** (`compiler::cmpfile(..., options = list(optimize = 3L))` + `compiler::loadcmp(...)` with `R_ENABLE_JIT=3`) across **15 clean-room R workloads**:
+This document compares **`rook` `0.0.1`** (`rook build -O2` and `-O3`) head-to-head against the **official GNU R `4.x` bytecode compiler** (`compiler::cmpfile(..., options = list(optimize = 3L))` + `compiler::loadcmp(...)` with `R_ENABLE_JIT=3`) across **15 clean-room R workloads**:
 
 - **7 short-running CLI, batch, & embedded workloads** ([`benches/`](benches/)), where startup latency, compile time, and resident memory (`Peak RSS`) dominate.
 - **8 sustained compute-bound & algorithmic workloads** ([`benches/sustained/`](benches/sustained/)), scaled large enough to amortize `Rscript --vanilla`'s `~195 ms` session bootstrap floor and expose raw kernel, `LAPACK`, recursion, and table-lookup throughput.
@@ -128,6 +128,18 @@ cargo run --release --locked -p rook-bench -- compare \
   --markdown-out target/benchmarks-work/sustained_results.md \
   --work-dir target/benchmarks-work/sustained \
   --warmup 2 --runs 5
+
+# 3. Run the self-contained + optional GNU R 4.x GitHub Release benchmark shard & matrix renderer:
+cargo run --release --locked -p rook-bench -- release-run \
+  --target aarch64-apple-darwin \
+  --rook-bin target/release/rook \
+  --json-out target/benchmarks-work/rook-v0.0.1-aarch64-apple-darwin-benchmarks.json \
+  --markdown-out target/benchmarks-work/rook-v0.0.1-aarch64-apple-darwin-benchmarks.md
+cargo run --release --locked -p rook-bench -- release-report \
+  --tag v0.0.1 \
+  --json-dir target/benchmarks-work \
+  --allow-partial \
+  --markdown-out target/benchmarks-work/rook-v0.0.1-benchmarks.md
 ```
 
 > [!NOTE]

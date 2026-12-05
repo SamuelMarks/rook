@@ -20,8 +20,12 @@ pub mod json;
 pub mod markdown;
 /// Pure-Rust `LLVM` `PGO` training and `.profraw` -> `.profdata` merge orchestrator.
 pub mod pgo;
-/// Hexagonal filesystem, subprocess, and `PATH` discovery ports.
+/// Hexagonal filesystem, subprocess, monotonic clock, and `PATH` discovery ports.
 pub mod ports;
+/// Hybrid self-contained + optional GNU R `4.x` per-target release benchmark runner & `JSON` codec.
+pub mod release;
+/// Cross-platform 5-target release Markdown matrix & `GitHub` Release body generator.
+pub mod release_markdown;
 /// Strongly typed benchmark domain primitives and measurement records.
 pub mod types;
 
@@ -41,13 +45,26 @@ pub use pgo::{
     run_pgo_training_corpus,
 };
 pub use ports::{
-    BenchCommandOutput, BenchCommandSpec, BenchFsPort, BenchProcessPort, OsBenchProcessRunner,
-    StdBenchFs, ToolDiscoveryEnv,
+    BenchClockPort, BenchCommandOutput, BenchCommandSpec, BenchFsPort, BenchProcessPort,
+    OsBenchProcessRunner, StdBenchClock, StdBenchFs, ToolDiscoveryEnv,
+};
+pub use release::{
+    RELEASE_BENCH_JSON_SCHEMA_VERSION, collect_multi_suite_workloads, compute_timing_stats,
+    parse_release_target_report, probe_native_r4_arch, resolve_native_r_baseline,
+    run_release_benchmarks, serialize_release_target_report,
+};
+pub use release_markdown::{
+    aggregate_release_benchmark_reports, render_cross_platform_matrix_table,
+    render_github_release_body, render_multi_platform_release_markdown,
+    render_single_target_release_markdown,
 };
 pub use types::{
     BenchSubcommand, BenchmarkCliArgs, BenchmarkWorkloadRow, ByteCount, CompilerModeMetrics,
-    DurationMicros, MeasuredRuns, PgoMergeArgs, PgoTrainArgs, ProcessExitStatus, RCompilerVersion,
-    SampleStats, WarmupRuns, WorkloadStem,
+    DurationMicros, EvalSessionMetrics, MeasuredRuns, NativeModeMetrics, OptimizationAuditReport,
+    PgoMergeArgs, PgoTrainArgs, ProcessExitStatus, RBaselinePolicy, RCompilerVersion,
+    ReleasePlatform, ReleaseReportArgs, ReleaseRunArgs, ReleaseTargetBenchmarkReport,
+    ReleaseTargetCompleteness, ReleaseWorkloadMetrics, SampleStats, TimingStats, WarmupRuns,
+    WorkloadStem,
 };
 
 use rook_codegen::{
@@ -143,27 +160,6 @@ pub struct BenchCaseReport {
     pub elapsed_micros: u128,
     /// Total `COW` vector/list/object copies recorded during benchmark execution.
     pub cow_copies: u64,
-}
-
-/// Verified `-O0` vs `-O3` optimization, allocation-elision, and SIMD codegen audit metrics.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct OptimizationAuditReport {
-    /// Count of `hlrir.elemental` regions before loop fusion.
-    pub unopt_elemental_kernels: usize,
-    /// Count of `hlrir.elemental` regions after loop fusion (`< unopt_elemental_kernels`).
-    pub fused_elemental_kernels: usize,
-    /// `true` when `1:100_000_000` allocates `0` heap vectors on [`RtHeap`] and computes `O(1)` sum.
-    pub compact_range_zero_alloc: bool,
-    /// `true` when loop-carried single-owner `hlrir.subassign` is rewritten to `in_place=true`.
-    pub cow_in_place_verified: bool,
-    /// Count of vector kernel loop passes (`linalg.generic` + `scf.for.simd`) under `-O0`.
-    pub o0_kernel_loops: usize,
-    /// Count of vector kernel loop passes (`linalg.generic` + `scf.for.simd`) under `-O3` (`< o0_kernel_loops`).
-    pub o3_kernel_loops: usize,
-    /// `true` when `-O0` MLIR omits SIMD `vector<4xf64>` ops and `-O3` emits SIMD `vector<4xf64>` + `<4 x double>`.
-    pub o3_simd_verified: bool,
-    /// Wall-clock nanoseconds spent running 16 iterations of the unboxed `-O3` `JitEngine` `Fma` fast path.
-    pub jit_fast_path_nanos: u128,
 }
 
 /// Complete report returned by [`run_benchmark_suite`].
@@ -487,28 +483,30 @@ pub fn run_benchmark_suite(
     Ok(BenchSuiteSummary { cases, opt_audit })
 }
 
-/// Parses CLI arguments (`run-all` or `compare`) and executes against injected hexagonal ports.
+/// Parses CLI arguments and executes against all injected hexagonal ports (including `clock`).
 ///
 /// # Arguments
 /// * `args` - Raw CLI arguments including `argv[0]`.
 /// * `default_root` - Default workspace root when omitted on the CLI.
-/// * `llvm_driver` - Toolchain backend used by `run-all` `-O3` assembly verification.
-/// * `env` - [`ToolDiscoveryEnv`] used by `compare` binary lookup.
-/// * `fs` - [`BenchFsPort`] filesystem implementation used by `compare`.
-/// * `runner` - [`BenchProcessPort`] subprocess implementation used by `compare`.
+/// * `llvm_driver` - Toolchain backend used by `run-all` and `release-run` `-O3` audits.
+/// * `env` - [`ToolDiscoveryEnv`] used for binary lookup.
+/// * `fs` - [`BenchFsPort`] filesystem implementation.
+/// * `runner` - [`BenchProcessPort`] subprocess implementation.
+/// * `clock` - [`BenchClockPort`] monotonic microsecond clock implementation.
 ///
 /// # Returns
 /// Formatted summary text for the completed subcommand.
 ///
 /// # Errors
-/// Propagates CLI validation, suite execution, parity mismatch, I/O, or `hyperfine` errors.
-pub fn run_bench_cli_with_ports(
+/// Propagates CLI validation, suite execution, parity mismatch, I/O, `PGO`, or `hyperfine` errors.
+pub fn run_bench_cli_with_all_ports(
     args: &[String],
     default_root: &Path,
     llvm_driver: &dyn LlvmToolDriver,
     env: &ToolDiscoveryEnv,
     fs: &dyn BenchFsPort,
     runner: &dyn BenchProcessPort,
+    clock: &dyn BenchClockPort,
 ) -> RookResult<String> {
     match parse_bench_cli(args, default_root)? {
         BenchSubcommand::RunAll { workspace_root } => {
@@ -546,7 +544,60 @@ pub fn run_bench_cli_with_ports(
                 merge_args.merged_out.display(),
             ))
         }
+        BenchSubcommand::ReleaseRun(rel_args) => {
+            let report = run_release_benchmarks(&rel_args, llvm_driver, env, fs, runner, clock)?;
+            let r_label = report
+                .official_r_version
+                .as_ref()
+                .map_or("self-contained", RCompilerVersion::as_str);
+            Ok(format!(
+                "rook-bench release-run ok: {} ({}) — {} workloads (GNU R: {}), wrote '{}'",
+                report.platform.display_name(),
+                report.platform.target_triple(),
+                report.workloads.len(),
+                r_label,
+                rel_args.json_out.display(),
+            ))
+        }
+        BenchSubcommand::ReleaseReport(rep_args) => {
+            let reports = aggregate_release_benchmark_reports(&rep_args, fs)?;
+            let matrix = render_cross_platform_matrix_table(&reports);
+            Ok(format!(
+                "rook-bench release-report ok: aggregated {} target(s) for '{}' -> '{}'\n\n{matrix}",
+                reports.len(),
+                rep_args.release_tag,
+                rep_args.markdown_out.display(),
+            ))
+        }
     }
+}
+
+/// Parses CLI arguments (`run-all`, `compare`, `pgo-*`, or `release-*`) and executes against
+/// injected filesystem/process ports and the host monotonic clock.
+///
+/// # Arguments
+/// * `args` - Raw CLI arguments including `argv[0]`.
+/// * `default_root` - Default workspace root when omitted on the CLI.
+/// * `llvm_driver` - Toolchain backend used by `run-all` and `release-run` `-O3` assembly verification.
+/// * `env` - [`ToolDiscoveryEnv`] used for binary lookup.
+/// * `fs` - [`BenchFsPort`] filesystem implementation.
+/// * `runner` - [`BenchProcessPort`] subprocess implementation.
+///
+/// # Returns
+/// Formatted summary text for the completed subcommand.
+///
+/// # Errors
+/// Propagates CLI validation, suite execution, parity mismatch, I/O, or `hyperfine` errors.
+pub fn run_bench_cli_with_ports(
+    args: &[String],
+    default_root: &Path,
+    llvm_driver: &dyn LlvmToolDriver,
+    env: &ToolDiscoveryEnv,
+    fs: &dyn BenchFsPort,
+    runner: &dyn BenchProcessPort,
+) -> RookResult<String> {
+    let clock = StdBenchClock::default();
+    run_bench_cli_with_all_ports(args, default_root, llvm_driver, env, fs, runner, &clock)
 }
 
 /// Parses CLI arguments (`run-all` or `compare`) and executes against host OS ports.

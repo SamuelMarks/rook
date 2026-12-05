@@ -28,7 +28,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.0.1"
 edition = "2024"
 license = "Apache-2.0 WITH LLVM-exception"
 readme = "README.md"
@@ -42,22 +42,22 @@ rayon = { version = "1.10", default-features = false }
 regex = { version = "1.11", default-features = false, features = ["std", "perf"] }
 serde_json = { version = "1", default-features = false, features = ["std"] }
 syn = { version = "2", default-features = false, features = ["full", "parsing"] }
-rook-error = { path = "crates/rook-error", version = "0.1.0" }
-rook-source = { path = "crates/rook-source", version = "0.1.0" }
-rook-core = { path = "crates/rook-core", version = "0.1.0" }
-rook-lexer = { path = "crates/rook-lexer", version = "0.1.0" }
-rook-ast = { path = "crates/rook-ast", version = "0.1.0" }
-rook-parser = { path = "crates/rook-parser", version = "0.1.0" }
-rook-unparser = { path = "crates/rook-unparser", version = "0.1.0" }
-rook-sema = { path = "crates/rook-sema", version = "0.1.0" }
-rook-hlrir = { path = "crates/rook-hlrir", version = "0.1.0" }
-rook-rir = { path = "crates/rook-rir", version = "0.1.0" }
-rook-rt = { path = "crates/rook-rt", version = "0.1.0" }
-rook-codegen = { path = "crates/rook-codegen", version = "0.1.0" }
-rook-eval = { path = "crates/rook-eval", version = "0.1.0" }
-rook-lit = { path = "crates/tools/rook-lit", version = "0.1.0" }
-rook-doc-check = { path = "crates/tools/rook-doc-check", version = "0.1.0" }
-rook-cov-check = { path = "crates/tools/rook-cov-check", version = "0.1.0" }
+rook-error = { path = "crates/rook-error", version = "0.0.1" }
+rook-source = { path = "crates/rook-source", version = "0.0.1" }
+rook-core = { path = "crates/rook-core", version = "0.0.1" }
+rook-lexer = { path = "crates/rook-lexer", version = "0.0.1" }
+rook-ast = { path = "crates/rook-ast", version = "0.0.1" }
+rook-parser = { path = "crates/rook-parser", version = "0.0.1" }
+rook-unparser = { path = "crates/rook-unparser", version = "0.0.1" }
+rook-sema = { path = "crates/rook-sema", version = "0.0.1" }
+rook-hlrir = { path = "crates/rook-hlrir", version = "0.0.1" }
+rook-rir = { path = "crates/rook-rir", version = "0.0.1" }
+rook-rt = { path = "crates/rook-rt", version = "0.0.1" }
+rook-codegen = { path = "crates/rook-codegen", version = "0.0.1" }
+rook-eval = { path = "crates/rook-eval", version = "0.0.1" }
+rook-lit = { path = "crates/tools/rook-lit", version = "0.0.1" }
+rook-doc-check = { path = "crates/tools/rook-doc-check", version = "0.0.1" }
+rook-cov-check = { path = "crates/tools/rook-cov-check", version = "0.0.1" }
 
 [workspace.lints.rust]
 missing_docs = "deny"
