@@ -5,6 +5,7 @@
 //! configuration (`NEON` `vector<4xf64>` / `AVX2` `vector<8xi32>`), and zero-`unwrap` MLIR SSA builders
 //! returning structured [`rook_error::RookError::Codegen`] errors.
 
+use crate::target_spec::{BinaryObjectFormat, CallingConvAbi, CrtLinkage, SimdIsaTier};
 use core::fmt;
 use rook_error::{RookError, RookResult};
 
@@ -219,7 +220,7 @@ impl HostOs {
     }
 }
 
-/// Target triple, CPU microarchitecture, and SIMD lane configuration for LLVM code generation.
+/// Target triple, CPU microarchitecture, MSVC CRT linkage, and SIMD lane configuration for LLVM code generation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetConfig {
     /// LLVM target triple (e.g., `"arm64-apple-macosx14.0.0"`, `"x86_64-unknown-linux-gnu"`, or `"x86_64-pc-windows-msvc"`).
@@ -234,6 +235,8 @@ pub struct TargetConfig {
     pub f64_simd_lanes: u32,
     /// Preferred SIMD lane count for `i32` elemental kernels (default `8` -> `vector<8xi32>`).
     pub i32_simd_lanes: u32,
+    /// Windows MSVC C runtime linkage mode (`/MD` dynamic vs `/MT` static; ignored on Unix).
+    pub crt_linkage: CrtLinkage,
 }
 
 impl TargetConfig {
@@ -250,6 +253,7 @@ impl TargetConfig {
             data_layout: "e-m:o-i64:64-i128:128-n32:64-S128".to_owned(),
             f64_simd_lanes: 4,
             i32_simd_lanes: 8,
+            crt_linkage: CrtLinkage::DynamicMd,
         }
     }
 
@@ -268,6 +272,7 @@ impl TargetConfig {
                     .to_owned(),
             f64_simd_lanes: 4,
             i32_simd_lanes: 8,
+            crt_linkage: CrtLinkage::DynamicMd,
         }
     }
 
@@ -286,6 +291,7 @@ impl TargetConfig {
                     .to_owned(),
             f64_simd_lanes: 4,
             i32_simd_lanes: 8,
+            crt_linkage: CrtLinkage::DynamicMd,
         }
     }
 
@@ -302,6 +308,7 @@ impl TargetConfig {
             data_layout: "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128".to_owned(),
             f64_simd_lanes: 4,
             i32_simd_lanes: 8,
+            crt_linkage: CrtLinkage::DynamicMd,
         }
     }
 
@@ -320,6 +327,7 @@ impl TargetConfig {
                     .to_owned(),
             f64_simd_lanes: 4,
             i32_simd_lanes: 8,
+            crt_linkage: CrtLinkage::DynamicMd,
         }
     }
 
@@ -336,7 +344,94 @@ impl TargetConfig {
             data_layout: "e-m:w-p:64:64-i32:32-i64:64-i128:128-n32:64-S128".to_owned(),
             f64_simd_lanes: 4,
             i32_simd_lanes: 8,
+            crt_linkage: CrtLinkage::DynamicMd,
         }
+    }
+
+    /// Constructs a [`TargetConfig`] tuned for `ARM64EC` Windows MSVC PE/COFF targets (`arm64ec-pc-windows-msvc`).
+    ///
+    /// # Returns
+    /// `arm64ec` Windows MSVC [`TargetConfig`].
+    #[must_use]
+    pub fn arm64ec_windows_msvc() -> Self {
+        Self {
+            triple: "arm64ec-pc-windows-msvc".to_owned(),
+            cpu: "generic".to_owned(),
+            features: "+neon,+fp-armv8".to_owned(),
+            data_layout:
+                "e-m:w-p270:32:32-p271:32:32-p272:64:64-p:64:64-i32:32-i64:64-i128:128-n32:64-S128"
+                    .to_owned(),
+            f64_simd_lanes: 4,
+            i32_simd_lanes: 8,
+            crt_linkage: CrtLinkage::DynamicMd,
+        }
+    }
+
+    /// Returns the [`BinaryObjectFormat`] (`MachO`, `Elf`, or `PeCoff`) for `self.triple`.
+    ///
+    /// # Returns
+    /// Target [`BinaryObjectFormat`].
+    #[must_use]
+    pub fn object_format(&self) -> BinaryObjectFormat {
+        BinaryObjectFormat::from_target_triple(&self.triple)
+    }
+
+    /// Returns the C-ABI [`CallingConvAbi`] (`SysVAmd64`, `Win64Msvc`, or `Aapcs64`) for `self.triple`.
+    ///
+    /// # Returns
+    /// Target [`CallingConvAbi`].
+    #[must_use]
+    pub fn calling_conv_abi(&self) -> CallingConvAbi {
+        CallingConvAbi::from_target_triple(&self.triple)
+    }
+
+    /// Resolves a [`TargetConfig`] from optional CLI `--target`, `--target-cpu`, and `--msvc-crt` overrides.
+    ///
+    /// # Arguments
+    /// * `triple_override` - Optional canonical LLVM/Rust target triple (`None` selects [`Self::host`]).
+    /// * `cpu_override` - Optional CPU microarchitecture tier (`"x86-64-v2"`, `"x86-64-v3"`, `"x86-64-v4"`, `"native"`, `"generic"`, `"apple-m1"`, `"oryon-1"`).
+    /// * `crt_linkage` - Windows MSVC CRT linkage policy.
+    ///
+    /// # Returns
+    /// Validated [`TargetConfig`].
+    ///
+    /// # Errors
+    /// Returns [`RookError::UnsupportedTargetSpec`] (`E0803`) on unrecognized `triple_override` or `cpu_override`.
+    pub fn from_cli_overrides(
+        triple_override: Option<&str>,
+        cpu_override: Option<&str>,
+        crt_linkage: CrtLinkage,
+    ) -> RookResult<Self> {
+        let mut base = match triple_override {
+            None => Self::host(),
+            Some(raw) => match raw {
+                "x86_64-pc-windows-msvc" => Self::x86_64_windows_msvc(),
+                "aarch64-pc-windows-msvc" => Self::aarch64_windows_msvc(),
+                "arm64ec-pc-windows-msvc" => Self::arm64ec_windows_msvc(),
+                "x86_64-unknown-linux-gnu" => Self::x86_64_avx2(),
+                "aarch64-unknown-linux-gnu" => Self::aarch64_linux(),
+                "aarch64-apple-darwin" | "arm64-apple-macosx14.0.0" => Self::apple_silicon(),
+                "x86_64-apple-darwin" | "x86_64-apple-macosx14.0.0" => Self::x86_64_macos(),
+                _ => {
+                    return Err(RookError::UnsupportedTargetSpec {
+                        flag: "--target",
+                        value: raw.to_owned(),
+                        supported: "x86_64-pc-windows-msvc, aarch64-pc-windows-msvc, arm64ec-pc-windows-msvc, x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu, aarch64-apple-darwin, x86_64-apple-darwin",
+                    });
+                }
+            },
+        };
+        base.crt_linkage = crt_linkage;
+        if let Some(cpu_str) = cpu_override {
+            let lower_triple = base.triple.to_ascii_lowercase();
+            let is_arm64 = lower_triple.contains("aarch64") || lower_triple.contains("arm64");
+            let (tier, resolved_cpu) = SimdIsaTier::from_cpu_str(is_arm64, cpu_str)?;
+            resolved_cpu.clone_into(&mut base.cpu);
+            tier.llvm_features().clone_into(&mut base.features);
+            base.f64_simd_lanes = tier.f64_simd_lanes();
+            base.i32_simd_lanes = tier.i32_simd_lanes();
+        }
+        Ok(base)
     }
 
     /// Selects the canonical [`TargetConfig`] for `(arch, os)` with zero `#[cfg]` branches.
@@ -429,9 +524,22 @@ impl CodegenContext {
     /// Host-configured [`CodegenContext`].
     #[must_use]
     pub fn host(opt_level: OptLevel) -> Self {
+        Self::from_validated_target(TargetConfig::host(), opt_level)
+    }
+
+    /// Initializes a [`CodegenContext`] from a pre-validated [`TargetConfig`] (such as [`TargetConfig::from_cli_overrides`]).
+    ///
+    /// # Arguments
+    /// * `target` - Pre-validated [`TargetConfig`].
+    /// * `opt_level` - Optimization tier (`-O0`..`-O3`).
+    ///
+    /// # Returns
+    /// Initialized [`CodegenContext`] with all 8 upstream dialects registered.
+    #[must_use]
+    pub fn from_validated_target(target: TargetConfig, opt_level: OptLevel) -> Self {
         Self {
             dialects: MlirDialect::ALL.to_vec(),
-            target: TargetConfig::host(),
+            target,
             opt_level,
         }
     }

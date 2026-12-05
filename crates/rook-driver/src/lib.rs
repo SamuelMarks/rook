@@ -15,8 +15,8 @@ pub mod cli;
 pub mod pipeline;
 
 pub use cli::{
-    Fc1Action, Fc1Options, FmtMode, PassStage, RookCommand, driver_err, parse_fc1_args,
-    parse_rook_args,
+    Fc1Action, Fc1Options, FmtMode, PassStage, RookCommand, TargetOverrides, driver_err,
+    parse_fc1_args, parse_rook_args,
 };
 pub use pipeline::{InputFormat, execute_fc1, execute_rook_command, run_repl};
 

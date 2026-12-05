@@ -11,6 +11,7 @@ use crate::mlir::{
     ElementalKernelOp, MlirBlock, MlirElemTy, MlirFunc, MlirModule, MlirOp, MlirType, MlirVal,
     sanitize_ident,
 };
+use crate::target_spec::{BinaryObjectFormat, CallingConvAbi};
 use core::fmt::Write as _;
 use rook_error::RookResult;
 use std::collections::BTreeMap;
@@ -95,6 +96,17 @@ impl LlvmTy {
             Self::VecF64(_) | Self::VecI32(_) => "zeroinitializer",
         }
     }
+
+    /// Total lane count for SIMD vector types (`1` for scalar types).
+    ///
+    /// # Returns
+    /// Lane count (`>= 1`).
+    const fn simd_lanes(self) -> u32 {
+        match self {
+            Self::VecF64(n) | Self::VecI32(n) => n,
+            Self::I1 | Self::I32 | Self::I64 | Self::Double | Self::Ptr => 1,
+        }
+    }
 }
 
 /// Stateful per-function LLVM IR emitter using entry-block `alloca` slots (`mem2reg`-ready).
@@ -105,6 +117,8 @@ struct LlvmFuncEmitter<'a> {
     val_tys: BTreeMap<MlirVal, LlvmTy>,
     /// External runtime helper declarations `(symbol, ret_ty, arg_tys)` collected across calls.
     ext_decls: &'a mut BTreeMap<String, (String, Vec<String>)>,
+    /// Distinct `f64` SIMD lane widths referenced by `@llvm.fma.v<N>f64` / `@llvm.sqrt.v<N>f64`.
+    used_f64_vec_lanes: &'a mut Vec<u32>,
     /// Counter for unique local temporary registers (`%t1`, `%t2`, ...) and basic-block labels.
     tmp_id: u32,
 }
@@ -423,7 +437,8 @@ impl LlvmFuncEmitter<'_> {
         false
     }
 
-    /// Emits a hardware SIMD loop (`<4 x double>` / `<8 x i32>`) for `SimdElementalLoop`.
+    /// Emits a strip-mined hardware SIMD loop (`<N x double>` / `<N x i32>`) plus scalar remainder
+    /// cleanup loop for `SimdElementalLoop`.
     ///
     /// # Arguments
     /// * `kernel` - [`ElementalKernelOp`].
@@ -431,6 +446,7 @@ impl LlvmFuncEmitter<'_> {
     /// * `inputs` - Input buffer [`MlirVal`]s.
     /// * `output` - Output buffer [`MlirVal`].
     /// * `res_info` - Optional `(MlirVal, LlvmTy)` result.
+    #[allow(clippy::too_many_lines)]
     fn emit_simd_loop(
         &mut self,
         kernel: ElementalKernelOp,
@@ -440,13 +456,56 @@ impl LlvmFuncEmitter<'_> {
         res_info: Option<(MlirVal, LlvmTy)>,
     ) {
         let llvm_vty = LlvmTy::from_mlir(vec_ty);
+        let lanes = llvm_vty.simd_lanes().max(1);
+        let is_f64 = matches!(llvm_vty, LlvmTy::VecF64(_));
+        if is_f64 && !self.used_f64_vec_lanes.contains(&lanes) {
+            self.used_f64_vec_lanes.push(lanes);
+        }
         let vts = llvm_vty.as_llvm_str();
+        let scalar_ts = if is_f64 { "double" } else { "i32" };
+        let scalar_zero = if is_f64 { "0.0" } else { "0" };
         let (out_ptr, _) = self.load_val(output);
-        let mut loaded_vecs = Vec::with_capacity(inputs.len());
+        let mut in_ptrs = Vec::with_capacity(inputs.len());
         for &in_buf in inputs {
             let (in_ptr, _) = self.load_val(in_buf);
+            in_ptrs.push(in_ptr);
+        }
+
+        let lid = self.fresh_label_id();
+        let idx_slot = format!("%simd_idx_{lid}");
+        let _ = writeln!(self.out, "  {idx_slot} = alloca i64");
+        let _ = writeln!(self.out, "  store i64 0, ptr {idx_slot}");
+        let n_reg = self.fresh_reg();
+        let _ = writeln!(
+            self.out,
+            "  {n_reg} = call i64 @rook_rt_buf_len(ptr {out_ptr})"
+        );
+        let vec_end = self.fresh_reg();
+        let lanes_i64 = i64::from(lanes);
+        let mask_i64 = lanes_i64.wrapping_neg();
+        let _ = writeln!(self.out, "  {vec_end} = and i64 {n_reg}, {mask_i64}");
+        let _ = writeln!(self.out, "  br label %simd_vec_hdr_{lid}");
+
+        let _ = writeln!(self.out, "simd_vec_hdr_{lid}:");
+        let vec_pos = self.fresh_reg();
+        let _ = writeln!(self.out, "  {vec_pos} = load i64, ptr {idx_slot}");
+        let vcmp = self.fresh_reg();
+        let _ = writeln!(self.out, "  {vcmp} = icmp slt i64 {vec_pos}, {vec_end}");
+        let _ = writeln!(
+            self.out,
+            "  br i1 {vcmp}, label %simd_vec_body_{lid}, label %simd_rem_hdr_{lid}"
+        );
+
+        let _ = writeln!(self.out, "simd_vec_body_{lid}:");
+        let mut loaded_vecs = Vec::with_capacity(in_ptrs.len());
+        for in_ptr in &in_ptrs {
+            let gep = self.fresh_reg();
+            let _ = writeln!(
+                self.out,
+                "  {gep} = getelementptr inbounds {scalar_ts}, ptr {in_ptr}, i64 {vec_pos}"
+            );
             let vreg = self.fresh_reg();
-            let _ = writeln!(self.out, "  {vreg} = load {vts}, ptr {in_ptr}, align 8");
+            let _ = writeln!(self.out, "  {vreg} = load {vts}, ptr {gep}, align 8");
             loaded_vecs.push(vreg);
         }
         let z = llvm_vty.zero_lit();
@@ -454,7 +513,6 @@ impl LlvmFuncEmitter<'_> {
         let v1 = loaded_vecs.get(1).map_or(z, String::as_str);
         let v2 = loaded_vecs.get(2).map_or(z, String::as_str);
         let res_vec = self.fresh_reg();
-        let is_f64 = matches!(llvm_vty, LlvmTy::VecF64(_));
         match (kernel, is_f64) {
             (ElementalKernelOp::Add, true) => {
                 let _ = writeln!(self.out, "  {res_vec} = fadd {vts} {v0}, {v1}");
@@ -480,17 +538,106 @@ impl LlvmFuncEmitter<'_> {
             (ElementalKernelOp::Fma, _) => {
                 let _ = writeln!(
                     self.out,
-                    "  {res_vec} = call {vts} @llvm.fma.v4f64({vts} {v0}, {vts} {v1}, {vts} {v2})"
+                    "  {res_vec} = call {vts} @llvm.fma.v{lanes}f64({vts} {v0}, {vts} {v1}, {vts} {v2})"
                 );
             }
             (ElementalKernelOp::Sqrt, _) => {
                 let _ = writeln!(
                     self.out,
-                    "  {res_vec} = call {vts} @llvm.sqrt.v4f64({vts} {v0})"
+                    "  {res_vec} = call {vts} @llvm.sqrt.v{lanes}f64({vts} {v0})"
                 );
             }
         }
-        let _ = writeln!(self.out, "  store {vts} {res_vec}, ptr {out_ptr}, align 8");
+        let out_gep = self.fresh_reg();
+        let _ = writeln!(
+            self.out,
+            "  {out_gep} = getelementptr inbounds {scalar_ts}, ptr {out_ptr}, i64 {vec_pos}"
+        );
+        let _ = writeln!(self.out, "  store {vts} {res_vec}, ptr {out_gep}, align 8");
+        let next_vec_pos = self.fresh_reg();
+        let _ = writeln!(
+            self.out,
+            "  {next_vec_pos} = add i64 {vec_pos}, {lanes_i64}"
+        );
+        let _ = writeln!(self.out, "  store i64 {next_vec_pos}, ptr {idx_slot}");
+        let _ = writeln!(self.out, "  br label %simd_vec_hdr_{lid}");
+
+        let _ = writeln!(self.out, "simd_rem_hdr_{lid}:");
+        let rem_pos = self.fresh_reg();
+        let _ = writeln!(self.out, "  {rem_pos} = load i64, ptr {idx_slot}");
+        let rcmp = self.fresh_reg();
+        let _ = writeln!(self.out, "  {rcmp} = icmp slt i64 {rem_pos}, {n_reg}");
+        let _ = writeln!(
+            self.out,
+            "  br i1 {rcmp}, label %simd_rem_body_{lid}, label %simd_exit_{lid}"
+        );
+
+        let _ = writeln!(self.out, "simd_rem_body_{lid}:");
+        let mut loaded_scalars = Vec::with_capacity(in_ptrs.len());
+        for in_ptr in &in_ptrs {
+            let sgep = self.fresh_reg();
+            let _ = writeln!(
+                self.out,
+                "  {sgep} = getelementptr inbounds {scalar_ts}, ptr {in_ptr}, i64 {rem_pos}"
+            );
+            let sreg = self.fresh_reg();
+            let _ = writeln!(self.out, "  {sreg} = load {scalar_ts}, ptr {sgep}, align 4");
+            loaded_scalars.push(sreg);
+        }
+        let s0 = loaded_scalars.first().map_or(scalar_zero, String::as_str);
+        let s1 = loaded_scalars.get(1).map_or(scalar_zero, String::as_str);
+        let s2 = loaded_scalars.get(2).map_or(scalar_zero, String::as_str);
+        let res_sc = self.fresh_reg();
+        match (kernel, is_f64) {
+            (ElementalKernelOp::Add, true) => {
+                let _ = writeln!(self.out, "  {res_sc} = fadd double {s0}, {s1}");
+            }
+            (ElementalKernelOp::Add, false) => {
+                let _ = writeln!(self.out, "  {res_sc} = add i32 {s0}, {s1}");
+            }
+            (ElementalKernelOp::Sub, true) => {
+                let _ = writeln!(self.out, "  {res_sc} = fsub double {s0}, {s1}");
+            }
+            (ElementalKernelOp::Sub, false) => {
+                let _ = writeln!(self.out, "  {res_sc} = sub i32 {s0}, {s1}");
+            }
+            (ElementalKernelOp::Mul, true) => {
+                let _ = writeln!(self.out, "  {res_sc} = fmul double {s0}, {s1}");
+            }
+            (ElementalKernelOp::Mul, false) => {
+                let _ = writeln!(self.out, "  {res_sc} = mul i32 {s0}, {s1}");
+            }
+            (ElementalKernelOp::Div, _) => {
+                let _ = writeln!(self.out, "  {res_sc} = fdiv double {s0}, {s1}");
+            }
+            (ElementalKernelOp::Fma, _) => {
+                let _ = writeln!(
+                    self.out,
+                    "  {res_sc} = call double @llvm.fma.f64(double {s0}, double {s1}, double {s2})"
+                );
+            }
+            (ElementalKernelOp::Sqrt, _) => {
+                let _ = writeln!(
+                    self.out,
+                    "  {res_sc} = call double @llvm.sqrt.f64(double {s0})"
+                );
+            }
+        }
+        let sout_gep = self.fresh_reg();
+        let _ = writeln!(
+            self.out,
+            "  {sout_gep} = getelementptr inbounds {scalar_ts}, ptr {out_ptr}, i64 {rem_pos}"
+        );
+        let _ = writeln!(
+            self.out,
+            "  store {scalar_ts} {res_sc}, ptr {sout_gep}, align 4"
+        );
+        let next_rem_pos = self.fresh_reg();
+        let _ = writeln!(self.out, "  {next_rem_pos} = add i64 {rem_pos}, 1");
+        let _ = writeln!(self.out, "  store i64 {next_rem_pos}, ptr {idx_slot}");
+        let _ = writeln!(self.out, "  br label %simd_rem_hdr_{lid}");
+
+        let _ = writeln!(self.out, "simd_exit_{lid}:");
         self.store_opt(res_info, &out_ptr);
     }
 
@@ -825,6 +972,64 @@ pub fn translate_mlir_to_llvm_ir(ctx: &CodegenContext, module: &MlirModule) -> R
     Ok(translate_mlir_nonempty(ctx, module))
 }
 
+/// Formats a target-ABI-accurate LLVM IR call sequence to an `extern "C"` function returning
+/// and/or accepting 16-byte `#[repr(C)]` `%rook.sexp` values.
+///
+/// - On [`CallingConvAbi::Win64Msvc`] (`x86_64-pc-windows-msvc`), returns `void` via a hidden
+///   `ptr dead_on_unwind noalias writable sret(%rook.sexp) align 8` first parameter (`RCX`) and
+///   passes each `%rook.sexp` argument indirectly by `ptr noundef nonnull align 8`.
+/// - On [`CallingConvAbi::SysVAmd64`] and [`CallingConvAbi::Aapcs64`], returns `%rook.sexp`
+///   directly in two 64-bit registers (`RAX`+`RDX` / `X0`+`X1`) and passes `%rook.sexp` values directly.
+///
+/// # Arguments
+/// * `abi` - Target [`CallingConvAbi`].
+/// * `callee` - Unmangled `extern "C"` symbol name.
+/// * `arg_slots` - Stack `ptr` slot names holding `%rook.sexp` operands.
+/// * `sret_slot` - Stack `ptr` slot receiving the returned `%rook.sexp`.
+///
+/// # Returns
+/// Multi-line LLVM IR snippet (`declare` + `call`/`load`/`store` instructions).
+#[must_use]
+pub fn format_extern_sexp_abi_call(
+    abi: CallingConvAbi,
+    callee: &str,
+    arg_slots: &[&str],
+    sret_slot: &str,
+) -> String {
+    let mut ir = String::new();
+    if abi.passes_16byte_struct_indirectly() {
+        let mut decl_tys = vec!["ptr sret(%rook.sexp) align 8"];
+        decl_tys.extend(core::iter::repeat_n(
+            "ptr noundef nonnull align 8",
+            arg_slots.len(),
+        ));
+        let _ = writeln!(ir, "declare void @{callee}({})", decl_tys.join(", "));
+        let mut call_ops = vec![format!(
+            "ptr dead_on_unwind noalias writable sret(%rook.sexp) align 8 {sret_slot}"
+        )];
+        for &slot in arg_slots {
+            call_ops.push(format!("ptr noundef nonnull align 8 {slot}"));
+        }
+        let _ = writeln!(ir, "  call void @{callee}({})", call_ops.join(", "));
+    } else {
+        let decl_tys: Vec<&str> = core::iter::repeat_n("%rook.sexp", arg_slots.len()).collect();
+        let _ = writeln!(ir, "declare %rook.sexp @{callee}({})", decl_tys.join(", "));
+        let mut call_ops = Vec::with_capacity(arg_slots.len());
+        for (idx, &slot) in arg_slots.iter().enumerate() {
+            let val_reg = format!("%sexp_arg_{idx}");
+            let _ = writeln!(ir, "  {val_reg} = load %rook.sexp, ptr {slot}, align 8");
+            call_ops.push(format!("%rook.sexp {val_reg}"));
+        }
+        let _ = writeln!(
+            ir,
+            "  %sexp_ret = call %rook.sexp @{callee}({})",
+            call_ops.join(", ")
+        );
+        let _ = writeln!(ir, "  store %rook.sexp %sexp_ret, ptr {sret_slot}, align 8");
+    }
+    ir
+}
+
 /// Translates a non-empty [`MlirModule`] into standalone LLVM IR (`.ll`).
 ///
 /// # Arguments
@@ -835,7 +1040,17 @@ pub fn translate_mlir_to_llvm_ir(ctx: &CodegenContext, module: &MlirModule) -> R
 /// Complete `.ll` LLVM IR text.
 pub(crate) fn translate_mlir_nonempty(ctx: &CodegenContext, module: &MlirModule) -> String {
     let mut header = String::new();
-    let _ = writeln!(header, "; Rook Clean-Room LLVM IR ({})", ctx.opt_level);
+    let abi = ctx.target.calling_conv_abi();
+    let abi_tag = match abi {
+        CallingConvAbi::SysVAmd64 => "sysv-amd64",
+        CallingConvAbi::Win64Msvc => "win64-msvc-sret",
+        CallingConvAbi::Aapcs64 => "aapcs64",
+    };
+    let _ = writeln!(
+        header,
+        "; Rook Clean-Room LLVM IR ({}, abi={abi_tag})",
+        ctx.opt_level
+    );
     let _ = writeln!(header, "target datalayout = \"{}\"", ctx.target.data_layout);
     let _ = writeln!(header, "target triple = \"{}\"\n", ctx.target.triple);
     let _ = writeln!(header, "%rook.sexp = type {{ i64, i64 }}\n");
@@ -855,18 +1070,28 @@ pub(crate) fn translate_mlir_nonempty(ctx: &CodegenContext, module: &MlirModule)
     let _ = writeln!(header, "declare double @llvm.sqrt.f64(double)");
     let _ = writeln!(
         header,
-        "declare <4 x double> @llvm.fma.v4f64(<4 x double>, <4 x double>, <4 x double>)"
-    );
-    let _ = writeln!(
-        header,
-        "declare <4 x double> @llvm.sqrt.v4f64(<4 x double>)"
+        "declare double @llvm.fma.f64(double, double, double)"
     );
 
     let mut body_ir = String::new();
     let mut ext_decls: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
+    let mut used_f64_vec_lanes = vec![ctx.target.f64_simd_lanes];
 
     for func in &module.funcs {
-        emit_llvm_func(func, &mut body_ir, &mut ext_decls);
+        emit_llvm_func(func, &mut body_ir, &mut ext_decls, &mut used_f64_vec_lanes);
+    }
+
+    used_f64_vec_lanes.sort_unstable();
+    used_f64_vec_lanes.dedup();
+    for lanes in &used_f64_vec_lanes {
+        let _ = writeln!(
+            header,
+            "declare <{lanes} x double> @llvm.fma.v{lanes}f64(<{lanes} x double>, <{lanes} x double>, <{lanes} x double>)"
+        );
+        let _ = writeln!(
+            header,
+            "declare <{lanes} x double> @llvm.sqrt.v{lanes}f64(<{lanes} x double>)"
+        );
     }
 
     for (sym, (ret_s, arg_tys)) in &ext_decls {
@@ -880,9 +1105,14 @@ pub(crate) fn translate_mlir_nonempty(ctx: &CodegenContext, module: &MlirModule)
     } else {
         "nounwind"
     };
+    let seh_attr = if ctx.target.object_format() == BinaryObjectFormat::PeCoff {
+        " uwtable"
+    } else {
+        ""
+    };
     let _ = writeln!(
         header,
-        "attributes #0 = {{ {opt_attr} \"target-cpu\"=\"{}\" \"target-features\"=\"{}\" }}",
+        "attributes #0 = {{ {opt_attr}{seh_attr} \"target-cpu\"=\"{}\" \"target-features\"=\"{}\" }}",
         ctx.target.cpu, ctx.target.features
     );
     header
@@ -894,10 +1124,12 @@ pub(crate) fn translate_mlir_nonempty(ctx: &CodegenContext, module: &MlirModule)
 /// * `func` - [`MlirFunc`].
 /// * `out` - Destination LLVM IR body string.
 /// * `ext_decls` - Collected external runtime symbol signatures.
+/// * `used_f64_vec_lanes` - Collected `f64` SIMD lane widths for intrinsic declarations.
 fn emit_llvm_func(
     func: &MlirFunc,
     out: &mut String,
     ext_decls: &mut BTreeMap<String, (String, Vec<String>)>,
+    used_f64_vec_lanes: &mut Vec<u32>,
 ) {
     let mut val_tys: BTreeMap<MlirVal, LlvmTy> = BTreeMap::new();
     for &(pv, pty) in &func.params {
@@ -941,6 +1173,7 @@ fn emit_llvm_func(
         out,
         val_tys,
         ext_decls,
+        used_f64_vec_lanes,
         tmp_id: 0,
     };
     let terminated = emitter.emit_block(&func.body, ret_lty, &[], None);

@@ -435,23 +435,22 @@ fn eval_fast_f64_simd(
             reason: "unequal vector lengths require R recycling",
         };
     }
+    let empty: &[f64] = &[];
+    let s0 = slices.first().map_or(empty, Vec::as_slice);
+    let s1_iter = slices
+        .get(1)
+        .map_or(empty, Vec::as_slice)
+        .iter()
+        .copied()
+        .chain(core::iter::repeat(0.0_f64));
+    let s2_iter = slices
+        .get(2)
+        .map_or(empty, Vec::as_slice)
+        .iter()
+        .copied()
+        .chain(core::iter::repeat(0.0_f64));
     let mut out = Vec::with_capacity(n);
-    for idx in 0..n {
-        let x0 = slices
-            .first()
-            .and_then(|s| s.get(idx))
-            .copied()
-            .unwrap_or(0.0);
-        let x1 = slices
-            .get(1)
-            .and_then(|s| s.get(idx))
-            .copied()
-            .unwrap_or(0.0);
-        let x2 = slices
-            .get(2)
-            .and_then(|s| s.get(idx))
-            .copied()
-            .unwrap_or(0.0);
+    for ((&x0, x1), x2) in s0.iter().zip(s1_iter).zip(s2_iter) {
         let val = match kernel {
             ElementalKernelOp::Add => x0 + x1,
             ElementalKernelOp::Sub => x0 - x1,
@@ -510,14 +509,16 @@ fn eval_fast_i32_simd(
             reason: "unequal vector lengths require R recycling",
         };
     }
+    let empty_i: &[i32] = &[];
+    let s0 = slices.first().map_or(empty_i, Vec::as_slice);
+    let s1_iter = slices
+        .get(1)
+        .map_or(empty_i, Vec::as_slice)
+        .iter()
+        .copied()
+        .chain(core::iter::repeat(0_i32));
     let mut out = Vec::with_capacity(n);
-    for idx in 0..n {
-        let x0 = slices
-            .first()
-            .and_then(|s| s.get(idx))
-            .copied()
-            .unwrap_or(0);
-        let x1 = slices.get(1).and_then(|s| s.get(idx)).copied().unwrap_or(0);
+    for (&x0, x1) in s0.iter().zip(s1_iter) {
         let computed = match kernel {
             ElementalKernelOp::Add => x0.checked_add(x1),
             ElementalKernelOp::Sub => x0.checked_sub(x1),

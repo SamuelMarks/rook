@@ -225,21 +225,22 @@ impl BenchFsPort for FakeBenchFs {
         Ok(())
     }
 
-    /// Lists sorted `.R` files whose parent matches `dir`.
+    /// Lists sorted files matching `ext` whose parent matches `dir`.
     ///
     /// # Arguments
     /// * `dir` - Virtual suite directory.
+    /// * `ext` - File extension without leading dot.
     ///
     /// # Returns
-    /// Sorted vector of `.R` file paths.
+    /// Sorted vector of matching file paths.
     ///
     /// # Errors
     /// Returns [`RookError::Io`] when `self.fail_list_dir` is `true`.
-    fn list_r_files(&self, dir: &Path) -> RookResult<Vec<PathBuf>> {
+    fn list_files_with_ext(&self, dir: &Path, ext: &str) -> RookResult<Vec<PathBuf>> {
         if self.fail_list_dir {
             return Err(RookError::io_with_path(
                 dir,
-                io::Error::other("simulated list_r_files failure"),
+                io::Error::other("simulated list_files_with_ext failure"),
             ));
         }
         let mut out: Vec<PathBuf> = self
@@ -247,12 +248,40 @@ impl BenchFsPort for FakeBenchFs {
             .borrow()
             .keys()
             .filter(|p| {
-                p.parent() == Some(dir) && p.extension().and_then(|e| e.to_str()) == Some("R")
+                p.parent() == Some(dir) && p.extension().and_then(|e| e.to_str()) == Some(ext)
             })
             .cloned()
             .collect();
         out.sort();
         Ok(out)
+    }
+
+    /// Lists sorted virtual immediate subdirectories of `dir`.
+    ///
+    /// # Arguments
+    /// * `dir` - Parent directory path.
+    ///
+    /// # Returns
+    /// Sorted vector of immediate subdirectory paths.
+    ///
+    /// # Errors
+    /// Returns [`RookError::Io`] when `self.fail_list_dir` is `true`.
+    fn list_subdirs(&self, dir: &Path) -> RookResult<Vec<PathBuf>> {
+        if self.fail_list_dir {
+            return Err(RookError::io_with_path(
+                dir,
+                io::Error::other("simulated list_subdirs failure"),
+            ));
+        }
+        let mut set = BTreeSet::new();
+        for key in self.files.borrow().keys() {
+            if let Some(parent) = key.parent()
+                && parent.parent() == Some(dir)
+            {
+                set.insert(parent.to_path_buf());
+            }
+        }
+        Ok(set.into_iter().collect())
     }
 
     /// Checks whether `path` is registered in `self.files`.

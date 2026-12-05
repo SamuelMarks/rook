@@ -192,6 +192,7 @@ dependencies = [
  "rook-rt",
  "rook-sema",
  "rook-source",
+ "serde_json",
 ]
 
 [[package]]

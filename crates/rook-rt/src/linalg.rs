@@ -31,14 +31,78 @@ unsafe extern "C" {
 }
 
 /// `CBLAS` column-major storage constant (`CblasColMajor = 102`, matching R's Fortran layout).
-#[cfg(target_os = "macos")]
 const CBLAS_COL_MAJOR: i32 = 102;
 /// `CBLAS` non-transposed constant (`CblasNoTrans = 111`).
-#[cfg(target_os = "macos")]
 const CBLAS_NO_TRANS: i32 = 111;
 /// `CBLAS` transposed constant (`CblasTrans = 112`).
-#[cfg(target_os = "macos")]
 const CBLAS_TRANS: i32 = 112;
+
+/// L2 row-panel cache blocking factor (`MC = 96`) for [`clean_room_tiled_dgemm_finite`].
+const DGEMM_MC: usize = 96;
+/// L1 inner-dimension panel blocking factor (`KC = 256`) for [`clean_room_tiled_dgemm_finite`].
+const DGEMM_KC: usize = 256;
+/// L2/L3 column-panel blocking factor (`NC = 128`) for [`clean_room_tiled_dgemm_finite`].
+const DGEMM_NC: usize = 128;
+
+/// Foreign `extern "C"` `cblas_dgemm` function-pointer signature (`Accelerate`, `OpenBLAS`, `oneMKL`, `BLIS`).
+pub type CblasDgemmFn = unsafe extern "C" fn(
+    order: i32,
+    trans_a: i32,
+    trans_b: i32,
+    m: i32,
+    n: i32,
+    k: i32,
+    alpha: f64,
+    a: *const f64,
+    lda: i32,
+    b: *const f64,
+    ldb: i32,
+    beta: f64,
+    c: *mut f64,
+    ldc: i32,
+);
+
+/// Configurable external `CBLAS` backend (`OpenBLAS` / Intel `oneMKL` / `BLIS`) for Windows and Linux hosts.
+#[derive(Debug, Clone, Copy)]
+pub struct ExternalCblasProvider {
+    /// Validated `cblas_dgemm` C-ABI entrypoint pointer.
+    pub dgemm: CblasDgemmFn,
+}
+
+impl ExternalCblasProvider {
+    /// Constructs a new [`ExternalCblasProvider`] wrapping `dgemm`.
+    ///
+    /// # Arguments
+    /// * `dgemm` - External `cblas_dgemm` function pointer.
+    ///
+    /// # Returns
+    /// Configured [`ExternalCblasProvider`].
+    #[must_use]
+    pub const fn new(dgemm: CblasDgemmFn) -> Self {
+        Self { dgemm }
+    }
+
+    /// Evaluates column-major `op(lhs_mat) * op(rhs_mat)` on finite non-empty matrices via `self.dgemm`.
+    ///
+    /// # Arguments
+    /// * `lhs_mat` - Left [`DenseMatrix`].
+    /// * `trans_a` - Whether `lhs_mat` is transposed.
+    /// * `rhs_mat` - Right [`DenseMatrix`].
+    /// * `trans_b` - Whether `rhs_mat` is transposed.
+    ///
+    /// # Returns
+    /// Product [`DenseMatrix`].
+    #[must_use]
+    pub fn gemm_finite(
+        &self,
+        lhs_mat: &DenseMatrix,
+        trans_a: bool,
+        rhs_mat: &DenseMatrix,
+        trans_b: bool,
+    ) -> DenseMatrix {
+        invoke_cblas_dgemm(self.dgemm, lhs_mat, trans_a, rhs_mat, trans_b)
+    }
+}
 
 /// Dense 2-D `f64` matrix stored in column-major order (`elem(r, c) == data[c * rows + r]`).
 #[derive(Debug, Clone, PartialEq)]
@@ -312,7 +376,328 @@ pub fn tcrossprod(x: &DenseMatrix, y: &DenseMatrix) -> RookResult<DenseMatrix> {
     matmul(x, &y.transpose())
 }
 
-/// Invokes `Accelerate` `cblas_dgemm` on finite non-empty matrices (or clean-room `DGEMM` on non-macOS).
+/// Marshals column-major strides and invokes a `cblas_dgemm` function pointer safely on finite matrices.
+///
+/// # Arguments
+/// * `dgemm_fn` - `cblas_dgemm` entrypoint (`Accelerate` or [`ExternalCblasProvider`]).
+/// * `lhs_mat` - Matrix `A`.
+/// * `trans_a` - Whether to transpose `A`.
+/// * `rhs_mat` - Matrix `B`.
+/// * `trans_b` - Whether to transpose `B`.
+///
+/// # Returns
+/// Output [`DenseMatrix`].
+#[must_use]
+fn invoke_cblas_dgemm(
+    dgemm_fn: CblasDgemmFn,
+    lhs_mat: &DenseMatrix,
+    trans_a: bool,
+    rhs_mat: &DenseMatrix,
+    trans_b: bool,
+) -> DenseMatrix {
+    let rows_out = if trans_a { lhs_mat.cols } else { lhs_mat.rows };
+    let inner_k = if trans_a { lhs_mat.rows } else { lhs_mat.cols };
+    let cols_out = if trans_b { rhs_mat.rows } else { rhs_mat.cols };
+    let mut out = DenseMatrix::zeros(rows_out, cols_out);
+    let mi = i32::try_from(rows_out).unwrap_or(0);
+    let ni = i32::try_from(cols_out).unwrap_or(0);
+    let ki = i32::try_from(inner_k).unwrap_or(0);
+    let lda = i32::try_from(lhs_mat.rows.max(1)).unwrap_or(1);
+    let ldb = i32::try_from(rhs_mat.rows.max(1)).unwrap_or(1);
+    let ldc = i32::try_from(rows_out.max(1)).unwrap_or(1);
+    let ta = if trans_a { CBLAS_TRANS } else { CBLAS_NO_TRANS };
+    let tb = if trans_b { CBLAS_TRANS } else { CBLAS_NO_TRANS };
+    // SAFETY: `lhs_mat.data` has `lhs_mat.rows * lhs_mat.cols` valid `f64` elements,
+    // `rhs_mat.data` has `rhs_mat.rows * rhs_mat.cols` valid `f64` elements, `out.data`
+    // is uniquely owned with `rows_out * cols_out` initialized `f64` elements, and leading
+    // dimensions `lda`, `ldb`, `ldc` match exact column-major strides validated above.
+    unsafe {
+        dgemm_fn(
+            CBLAS_COL_MAJOR,
+            ta,
+            tb,
+            mi,
+            ni,
+            ki,
+            1.0,
+            lhs_mat.data.as_ptr(),
+            lda,
+            rhs_mat.data.as_ptr(),
+            ldb,
+            0.0,
+            out.data.as_mut_ptr(),
+            ldc,
+        );
+    }
+    out
+}
+
+/// Reads `op(mat)[row, col]` with zero-padding when `row >= op_rows` or `col >= op_cols`.
+///
+/// # Arguments
+/// * `mat` - Source [`DenseMatrix`].
+/// * `transposed` - Whether `op(mat) == t(mat)`.
+/// * `op_rows` - Logical row count of `op(mat)`.
+/// * `op_cols` - Logical column count of `op(mat)`.
+/// * `row` - Logical row index.
+/// * `col` - Logical column index.
+///
+/// # Returns
+/// Matrix element `f64`, or `0.0` outside bounds.
+#[inline]
+#[must_use]
+fn read_op_padded(
+    mat: &DenseMatrix,
+    transposed: bool,
+    op_rows: usize,
+    op_cols: usize,
+    row: usize,
+    col: usize,
+) -> f64 {
+    if row >= op_rows || col >= op_cols {
+        return 0.0;
+    }
+    if transposed {
+        mat.get(col, row)
+    } else {
+        mat.get(row, col)
+    }
+}
+
+/// Executes a register-tiled `4 x 4` fused-multiply-add (`FMA`) inner product over packed micro-panels.
+///
+/// Structured over `[f64; 4]` SIMD-width lanes (`256`-bit `AVX2` `YMM` / `2 x 128`-bit `NEON`)
+/// with zero bounds checks or heap allocations inside the `KC` reduction loop.
+///
+/// # Arguments
+/// * `a_panel` - Packed `kc x 4` contiguous rows of `op(A)`.
+/// * `b_panel` - Packed `kc x 4` contiguous columns of `op(B)`.
+///
+/// # Returns
+/// Accumulated `4 x 4` tile (`tile[row_offset][col_offset]`).
+#[inline]
+#[must_use]
+fn dgemm_fma_microkernel_4x4(a_panel: &[[f64; 4]], b_panel: &[[f64; 4]]) -> [[f64; 4]; 4] {
+    let mut r0 = [0.0_f64; 4];
+    let mut r1 = [0.0_f64; 4];
+    let mut r2 = [0.0_f64; 4];
+    let mut r3 = [0.0_f64; 4];
+    for (&[a0, a1, a2, a3], &[b0, b1, b2, b3]) in a_panel.iter().zip(b_panel.iter()) {
+        let [r00, r01, r02, r03] = r0;
+        r0 = [
+            a0.mul_add(b0, r00),
+            a0.mul_add(b1, r01),
+            a0.mul_add(b2, r02),
+            a0.mul_add(b3, r03),
+        ];
+        let [r10, r11, r12, r13] = r1;
+        r1 = [
+            a1.mul_add(b0, r10),
+            a1.mul_add(b1, r11),
+            a1.mul_add(b2, r12),
+            a1.mul_add(b3, r13),
+        ];
+        let [r20, r21, r22, r23] = r2;
+        r2 = [
+            a2.mul_add(b0, r20),
+            a2.mul_add(b1, r21),
+            a2.mul_add(b2, r22),
+            a2.mul_add(b3, r23),
+        ];
+        let [r30, r31, r32, r33] = r3;
+        r3 = [
+            a3.mul_add(b0, r30),
+            a3.mul_add(b1, r31),
+            a3.mul_add(b2, r32),
+            a3.mul_add(b3, r33),
+        ];
+    }
+    [r0, r1, r2, r3]
+}
+
+/// Packs a `kc x 4` column micro-panel of `op(rhs_mat)` starting at `(pc, col_base)` with zero-padding.
+///
+/// # Arguments
+/// * `rhs_mat` - Right-hand [`DenseMatrix`].
+/// * `trans_b` - Whether `op(rhs_mat) == t(rhs_mat)`.
+/// * `pc` - Starting inner-dimension offset.
+/// * `kc` - Active inner-panel width.
+/// * `col_base` - Starting output column index.
+/// * `b_strip` - Reusable packed panel destination buffer.
+fn pack_b_panel_4(
+    rhs_mat: &DenseMatrix,
+    trans_b: bool,
+    pc: usize,
+    kc: usize,
+    col_base: usize,
+    b_strip: &mut Vec<[f64; 4]>,
+) {
+    let inner_k = if trans_b { rhs_mat.cols } else { rhs_mat.rows };
+    let cols_out = if trans_b { rhs_mat.rows } else { rhs_mat.cols };
+    b_strip.clear();
+    for p_off in 0..kc {
+        let k_idx = pc.saturating_add(p_off);
+        b_strip.push([
+            read_op_padded(rhs_mat, trans_b, inner_k, cols_out, k_idx, col_base),
+            read_op_padded(
+                rhs_mat,
+                trans_b,
+                inner_k,
+                cols_out,
+                k_idx,
+                col_base.saturating_add(1),
+            ),
+            read_op_padded(
+                rhs_mat,
+                trans_b,
+                inner_k,
+                cols_out,
+                k_idx,
+                col_base.saturating_add(2),
+            ),
+            read_op_padded(
+                rhs_mat,
+                trans_b,
+                inner_k,
+                cols_out,
+                k_idx,
+                col_base.saturating_add(3),
+            ),
+        ]);
+    }
+}
+
+/// Packs a `kc x 4` row micro-panel of `op(lhs_mat)` starting at `(row_base, pc)` with zero-padding.
+///
+/// # Arguments
+/// * `lhs_mat` - Left-hand [`DenseMatrix`].
+/// * `trans_a` - Whether `op(lhs_mat) == t(lhs_mat)`.
+/// * `row_base` - Starting output row index.
+/// * `pc` - Starting inner-dimension offset.
+/// * `kc` - Active inner-panel width.
+/// * `a_strip` - Reusable packed panel destination buffer.
+fn pack_a_panel_4(
+    lhs_mat: &DenseMatrix,
+    trans_a: bool,
+    row_base: usize,
+    pc: usize,
+    kc: usize,
+    a_strip: &mut Vec<[f64; 4]>,
+) {
+    let rows_out = if trans_a { lhs_mat.cols } else { lhs_mat.rows };
+    let inner_k = if trans_a { lhs_mat.rows } else { lhs_mat.cols };
+    a_strip.clear();
+    for p_off in 0..kc {
+        let k_idx = pc.saturating_add(p_off);
+        a_strip.push([
+            read_op_padded(lhs_mat, trans_a, rows_out, inner_k, row_base, k_idx),
+            read_op_padded(
+                lhs_mat,
+                trans_a,
+                rows_out,
+                inner_k,
+                row_base.saturating_add(1),
+                k_idx,
+            ),
+            read_op_padded(
+                lhs_mat,
+                trans_a,
+                rows_out,
+                inner_k,
+                row_base.saturating_add(2),
+                k_idx,
+            ),
+            read_op_padded(
+                lhs_mat,
+                trans_a,
+                rows_out,
+                inner_k,
+                row_base.saturating_add(3),
+                k_idx,
+            ),
+        ]);
+    }
+}
+
+/// Accumulates a `4 x 4` microkernel tile into `out` at `(row_base, col_base)`, clipping edge remainders.
+///
+/// # Arguments
+/// * `out` - Destination [`DenseMatrix`].
+/// * `row_base` - Starting destination row index.
+/// * `col_base` - Starting destination column index.
+/// * `tile` - `4 x 4` register tile produced by [`dgemm_fma_microkernel_4x4`].
+fn accum_tile_4x4(out: &mut DenseMatrix, row_base: usize, col_base: usize, tile: &[[f64; 4]; 4]) {
+    for (r_sub, row_vals) in tile.iter().enumerate() {
+        let r_abs = row_base.saturating_add(r_sub);
+        if r_abs < out.rows {
+            for (c_sub, &delta) in row_vals.iter().enumerate() {
+                let c_abs = col_base.saturating_add(c_sub);
+                if c_abs < out.cols {
+                    out.set(r_abs, c_abs, out.get(r_abs, c_abs) + delta);
+                }
+            }
+        }
+    }
+}
+
+/// Clean-room, zero-transpose-clone, L1/L2 cache-blocked (`MC x KC x NC`), `4 x 4` register-tiled
+/// `FMA` `DGEMM` kernel for finite double-precision matrices on Windows `MSVC` and Linux hosts.
+///
+/// # Arguments
+/// * `lhs_mat` - Matrix `A`.
+/// * `trans_a` - Whether to transpose `A`.
+/// * `rhs_mat` - Matrix `B`.
+/// * `trans_b` - Whether to transpose `B`.
+///
+/// # Returns
+/// Product [`DenseMatrix`] (`op(A) * op(B)`).
+#[must_use]
+pub fn clean_room_tiled_dgemm_finite(
+    lhs_mat: &DenseMatrix,
+    trans_a: bool,
+    rhs_mat: &DenseMatrix,
+    trans_b: bool,
+) -> DenseMatrix {
+    let rows_out = if trans_a { lhs_mat.cols } else { lhs_mat.rows };
+    let inner_k = if trans_a { lhs_mat.rows } else { lhs_mat.cols };
+    let cols_out = if trans_b { rhs_mat.rows } else { rhs_mat.cols };
+    let mut out = DenseMatrix::zeros(rows_out, cols_out);
+    let mut b_strip = Vec::with_capacity(DGEMM_KC);
+    let mut a_strip = Vec::with_capacity(DGEMM_KC);
+
+    let mut jc: usize = 0;
+    while jc < cols_out {
+        let nc = cols_out.saturating_sub(jc).min(DGEMM_NC);
+        let mut pc: usize = 0;
+        while pc < inner_k {
+            let kc = inner_k.saturating_sub(pc).min(DGEMM_KC);
+            let mut jr: usize = 0;
+            while jr < nc {
+                let col_base = jc.saturating_add(jr);
+                pack_b_panel_4(rhs_mat, trans_b, pc, kc, col_base, &mut b_strip);
+                let mut ic: usize = 0;
+                while ic < rows_out {
+                    let mc = rows_out.saturating_sub(ic).min(DGEMM_MC);
+                    let mut ir: usize = 0;
+                    while ir < mc {
+                        let row_base = ic.saturating_add(ir);
+                        pack_a_panel_4(lhs_mat, trans_a, row_base, pc, kc, &mut a_strip);
+                        let tile = dgemm_fma_microkernel_4x4(&a_strip, &b_strip);
+                        accum_tile_4x4(&mut out, row_base, col_base, &tile);
+                        ir = ir.saturating_add(4);
+                    }
+                    ic = ic.saturating_add(DGEMM_MC);
+                }
+                jr = jr.saturating_add(4);
+            }
+            pc = pc.saturating_add(DGEMM_KC);
+        }
+        jc = jc.saturating_add(DGEMM_NC);
+    }
+    out
+}
+
+/// Invokes `Accelerate` `cblas_dgemm` on macOS or [`clean_room_tiled_dgemm_finite`] on Windows/Linux.
 ///
 /// # Arguments
 /// * `lhs_mat` - Matrix `A`.
@@ -330,56 +715,12 @@ fn blas_gemm_finite(
 ) -> DenseMatrix {
     #[cfg(target_os = "macos")]
     {
-        let rows_out = if trans_a { lhs_mat.cols } else { lhs_mat.rows };
-        let inner_k = if trans_a { lhs_mat.rows } else { lhs_mat.cols };
-        let cols_out = if trans_b { rhs_mat.rows } else { rhs_mat.cols };
-        let mut out = DenseMatrix::zeros(rows_out, cols_out);
-        let mi = i32::try_from(rows_out).unwrap_or(0);
-        let ni = i32::try_from(cols_out).unwrap_or(0);
-        let ki = i32::try_from(inner_k).unwrap_or(0);
-        let lda = i32::try_from(lhs_mat.rows.max(1)).unwrap_or(1);
-        let ldb = i32::try_from(rhs_mat.rows.max(1)).unwrap_or(1);
-        let ldc = i32::try_from(rows_out.max(1)).unwrap_or(1);
-        let ta = if trans_a { CBLAS_TRANS } else { CBLAS_NO_TRANS };
-        let tb = if trans_b { CBLAS_TRANS } else { CBLAS_NO_TRANS };
-        // SAFETY: `lhs_mat.data` has `lhs_mat.rows * lhs_mat.cols` valid `f64` elements,
-        // `rhs_mat.data` has `rhs_mat.rows * rhs_mat.cols` valid `f64` elements, `out.data`
-        // is uniquely owned with `rows_out * cols_out` initialized `f64` elements, and leading
-        // dimensions `lda`, `ldb`, `ldc` match exact column-major strides validated above.
-        unsafe {
-            cblas_dgemm(
-                CBLAS_COL_MAJOR,
-                ta,
-                tb,
-                mi,
-                ni,
-                ki,
-                1.0,
-                lhs_mat.data.as_ptr(),
-                lda,
-                rhs_mat.data.as_ptr(),
-                ldb,
-                0.0,
-                out.data.as_mut_ptr(),
-                ldc,
-            );
-        }
-        out
+        invoke_cblas_dgemm(cblas_dgemm, lhs_mat, trans_a, rhs_mat, trans_b)
     }
 
     #[cfg(not(target_os = "macos"))]
     {
-        let lhs_eff = if trans_a {
-            lhs_mat.transpose()
-        } else {
-            lhs_mat.clone()
-        };
-        let rhs_eff = if trans_b {
-            rhs_mat.transpose()
-        } else {
-            rhs_mat.clone()
-        };
-        na_preserving_matmul(&lhs_eff, &rhs_eff)
+        clean_room_tiled_dgemm_finite(lhs_mat, trans_a, rhs_mat, trans_b)
     }
 }
 

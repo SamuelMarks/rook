@@ -11,6 +11,7 @@ use rook_error::{RookResult, ensure};
 use rook_rt::abi::{
     rook_rt_refcount_is_unique, rook_rt_refcount_release, rook_rt_refcount_retain,
     rook_rt_sexp_from_double_bits, rook_rt_sexp_from_int, rook_rt_sexp_null,
+    rook_rt_sexp_write_double_bits_out, rook_rt_sexp_write_int_out, rook_rt_sexp_write_null_out,
     rook_rt_vec_header_release, rook_rt_vec_header_retain,
 };
 use rook_rt::kernels::{
@@ -41,6 +42,16 @@ use std::collections::BTreeMap;
 fn abi_layout_refcount_and_sexp_roundtrips() -> RookResult<()> {
     ensure(size_of::<Sexp>() == 16, "Sexp is 16 bytes")?;
     ensure(size_of::<VecHeader>() == 32, "VecHeader is 32 bytes")?;
+    let mut out_sexp = Sexp::int(RInteger::ONE);
+    rook_rt_sexp_write_null_out(&mut out_sexp);
+    ensure(out_sexp.is_null(), "write_null_out")?;
+    rook_rt_sexp_write_int_out(&mut out_sexp, 99);
+    ensure(out_sexp == rook_rt_sexp_from_int(99), "write_int_out")?;
+    rook_rt_sexp_write_double_bits_out(&mut out_sexp, NA_REAL_BITS);
+    ensure(
+        out_sexp == rook_rt_sexp_from_double_bits(NA_REAL_BITS),
+        "write_double_bits_out",
+    )?;
 
     ensure(VecId::from_raw(0).is_none(), "VecId 0 rejected")?;
     ensure(

@@ -1358,7 +1358,139 @@ fn verify_linalg_blas_and_solvers() -> RookResult<()> {
         solve(&a, &DenseMatrix::new(2, 1, vec![na_f, 1.0])?).is_err(),
         "solve rhs NA err",
     )?;
-    ensure(backsolve(&na_mat, &[1.0, 1.0]).is_err(), "backsolve NA err")
+    ensure(backsolve(&na_mat, &[1.0, 1.0]).is_err(), "backsolve NA err")?;
+
+    // Verify clean_room_tiled_dgemm_finite across multi-block (99x259 * 259x131 > MC=96, KC=256, NC=128),
+    // prime (37x53 * 53x29), and skinny/tall (1x64 * 64x1) shapes + all four transpose modes!
+    for (m_rows, k_dim, n_cols) in [(99_usize, 259_usize, 131_usize), (37, 53, 29), (1, 64, 1)] {
+        let lhs_big = DenseMatrix::new(
+            m_rows,
+            k_dim,
+            (0..m_rows.saturating_mul(k_dim))
+                .map(|i| {
+                    f64::from(u16::try_from(i.checked_rem(17).unwrap_or(0)).unwrap_or(0))
+                        .mul_add(0.25, -1.5)
+                })
+                .collect(),
+        )?;
+        let rhs_big = DenseMatrix::new(
+            k_dim,
+            n_cols,
+            (0..k_dim.saturating_mul(n_cols))
+                .map(|i| {
+                    f64::from(u16::try_from(i.checked_rem(13).unwrap_or(0)).unwrap_or(0))
+                        .mul_add(0.5, -2.0)
+                })
+                .collect(),
+        )?;
+        let ref_nn = matmul(&lhs_big, &rhs_big)?;
+        let prod_direct = rook_rt::clean_room_tiled_dgemm_finite(&lhs_big, false, &rhs_big, false);
+        let prod_left_tr =
+            rook_rt::clean_room_tiled_dgemm_finite(&lhs_big.transpose(), true, &rhs_big, false);
+        let prod_right_tr =
+            rook_rt::clean_room_tiled_dgemm_finite(&lhs_big, false, &rhs_big.transpose(), true);
+        let prod_both_tr = rook_rt::clean_room_tiled_dgemm_finite(
+            &lhs_big.transpose(),
+            true,
+            &rhs_big.transpose(),
+            true,
+        );
+        for (r_chk, c_chk) in [
+            (0, 0),
+            (m_rows / 2, n_cols / 2),
+            (m_rows.saturating_sub(1), n_cols.saturating_sub(1)),
+        ] {
+            let exp = ref_nn.get(r_chk, c_chk);
+            ensure(
+                (prod_direct.get(r_chk, c_chk) - exp).abs() < 1e-9
+                    && (prod_left_tr.get(r_chk, c_chk) - exp).abs() < 1e-9
+                    && (prod_right_tr.get(r_chk, c_chk) - exp).abs() < 1e-9
+                    && (prod_both_tr.get(r_chk, c_chk) - exp).abs() < 1e-9,
+                "clean_room_tiled_dgemm_finite matches reference across all transpose & remainder tiles",
+            )?;
+        }
+    }
+
+    let ext_blas = rook_rt::ExternalCblasProvider::new(mock_cblas_dgemm_entry);
+    let ext_direct = ext_blas.gemm_finite(&a, false, &a, false);
+    let ext_both_t = ext_blas.gemm_finite(&a, true, &a, true);
+    ensure(
+        ext_direct.rows == 2 && ext_both_t.cols == 2 && (ext_direct.get(0, 0) - 18.0).abs() < 1e-12,
+        "ExternalCblasProvider gemm_finite",
+    )
+}
+
+/// Pure-Rust `extern "C"` `cblas_dgemm` test shim exercising [`rook_rt::ExternalCblasProvider`].
+///
+/// # Arguments
+/// * `_order` - `CBLAS` storage order (`102`).
+/// * `trans_a` - `112` when `A` is transposed, `111` otherwise.
+/// * `trans_b` - `112` when `B` is transposed, `111` otherwise.
+/// * `rows_m` - Output row count.
+/// * `cols_n` - Output column count.
+/// * `inner_k` - Shared inner dimension.
+/// * `alpha` - Product scalar multiplier.
+/// * `lhs_ptr` - Column-major `A` buffer pointer.
+/// * `lda` - Leading dimension of `A`.
+/// * `rhs_ptr` - Column-major `B` buffer pointer.
+/// * `ldb` - Leading dimension of `B`.
+/// * `beta` - Accumulator scalar multiplier.
+/// * `out_ptr` - Column-major output `C` buffer pointer.
+/// * `ldc` - Leading dimension of `C`.
+///
+/// # Safety
+/// Caller guarantees `lhs_ptr`, `rhs_ptr`, and `out_ptr` reference valid column-major buffers.
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn mock_cblas_dgemm_entry(
+    _order: i32,
+    trans_a: i32,
+    trans_b: i32,
+    rows_m: i32,
+    cols_n: i32,
+    inner_k: i32,
+    alpha: f64,
+    lhs_ptr: *const f64,
+    lda: i32,
+    rhs_ptr: *const f64,
+    ldb: i32,
+    beta: f64,
+    out_ptr: *mut f64,
+    ldc: i32,
+) {
+    let row_cnt = usize::try_from(rows_m).unwrap_or(0);
+    let col_cnt = usize::try_from(cols_n).unwrap_or(0);
+    let shared_cnt = usize::try_from(inner_k).unwrap_or(0);
+    let stride_lhs = usize::try_from(lda).unwrap_or(1);
+    let stride_rhs = usize::try_from(ldb).unwrap_or(1);
+    let stride_out = usize::try_from(ldc).unwrap_or(1);
+    for col in 0..col_cnt {
+        for row in 0..row_cnt {
+            let mut sum = 0.0_f64;
+            for step in 0..shared_cnt {
+                let lhs_off = if trans_a == 112 {
+                    row.saturating_mul(stride_lhs).saturating_add(step)
+                } else {
+                    step.saturating_mul(stride_lhs).saturating_add(row)
+                };
+                let rhs_off = if trans_b == 112 {
+                    step.saturating_mul(stride_rhs).saturating_add(col)
+                } else {
+                    col.saturating_mul(stride_rhs).saturating_add(step)
+                };
+                // SAFETY: `lhs_off` lies within caller-validated `A` extent.
+                let av = unsafe { *lhs_ptr.add(lhs_off) };
+                // SAFETY: `rhs_off` lies within caller-validated `B` extent.
+                let bv = unsafe { *rhs_ptr.add(rhs_off) };
+                sum = av.mul_add(bv, sum);
+            }
+            let out_off = col.saturating_mul(stride_out).saturating_add(row);
+            // SAFETY: `out_off` lies within caller-validated mutable `C` extent.
+            unsafe {
+                let prev = *out_ptr.add(out_off);
+                *out_ptr.add(out_off) = alpha.mul_add(sum, beta * prev);
+            }
+        }
+    }
 }
 
 /// Tests `chol`, `qr`, `eigen_symmetric`, and `svd` matrix decompositions and error paths.

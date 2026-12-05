@@ -23,6 +23,7 @@ rook-rir.workspace = true
 rook-rt.workspace = true
 rook-sema.workspace = true
 rook-source.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 rook-lit = { path = "../tools/rook-lit", version = "0.1.0" }

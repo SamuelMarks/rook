@@ -1,0 +1,94 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception -->
+<AutoVisualizer xmlns="http://schemas.microsoft.com/vstudio/debugger/natvis/2010">
+
+  <Type Name="rook_core::scalars::RDouble">
+    <DisplayString Condition="__0 == 0x7ff80000000007a2ULL">NA_real_</DisplayString>
+    <DisplayString Condition="(__0 &amp; 0x7ff0000000000000ULL) == 0x7ff0000000000000ULL &amp;&amp; (__0 &amp; 0x000fffffffffffffULL) != 0ULL">NaN</DisplayString>
+    <DisplayString>{*(double*)&amp;__0}</DisplayString>
+    <Expand>
+      <Item Name="[bits]">__0,x</Item>
+      <Item Name="[f64]">*(double*)&amp;__0</Item>
+    </Expand>
+  </Type>
+
+  <Type Name="rook_core::scalars::RInteger">
+    <DisplayString Condition="__0 == -2147483648">NA_integer_</DisplayString>
+    <DisplayString>{__0}L</DisplayString>
+    <Expand>
+      <Item Name="[raw]">__0</Item>
+    </Expand>
+  </Type>
+
+  <Type Name="rook_core::scalars::RLogical">
+    <DisplayString Condition="(int)*this == 0">FALSE</DisplayString>
+    <DisplayString Condition="(int)*this == 1">TRUE</DisplayString>
+    <DisplayString>NA</DisplayString>
+  </Type>
+
+  <Type Name="rook_rt::abi::RefCountWord">
+    <DisplayString Condition="__0 == 1">UNIQUE (1)</DisplayString>
+    <DisplayString Condition="__0 == 4294967295">IMMORTAL</DisplayString>
+    <DisplayString>SHARED ({__0})</DisplayString>
+  </Type>
+
+  <Type Name="rook_rt::abi::VecFlags">
+    <DisplayString Condition="__0 == 0">NONE</DisplayString>
+    <DisplayString Condition="__0 == 1">NO_NA</DisplayString>
+    <DisplayString Condition="__0 == 2">IS_OBJECT</DisplayString>
+    <DisplayString>NO_NA | IS_OBJECT</DisplayString>
+  </Type>
+
+  <Type Name="rook_rt::abi::VecHeader">
+    <DisplayString>VecHeader {{ kind={elem_kind}, len={len}, rank={(unsigned)rank}, rc={refcount}, flags={flags} }}</DisplayString>
+    <Expand>
+      <Item Name="elem_kind">elem_kind</Item>
+      <Item Name="flags">flags</Item>
+      <Item Name="rank">(unsigned)rank</Item>
+      <Item Name="refcount">refcount</Item>
+      <Item Name="len">len</Item>
+      <Item Name="data_addr">(void*)data_addr</Item>
+      <Item Name="attr_handle">attr_handle</Item>
+    </Expand>
+  </Type>
+
+  <Type Name="rook_rt::abi::Sexp">
+    <DisplayString Condition="(unsigned char)tag == 0">NULL</DisplayString>
+    <DisplayString Condition="(unsigned char)tag == 1 &amp;&amp; lo == 0">FALSE</DisplayString>
+    <DisplayString Condition="(unsigned char)tag == 1 &amp;&amp; lo == 1">TRUE</DisplayString>
+    <DisplayString Condition="(unsigned char)tag == 1">NA (logical)</DisplayString>
+    <DisplayString Condition="(unsigned char)tag == 2 &amp;&amp; (int)lo == -2147483648">NA_integer_</DisplayString>
+    <DisplayString Condition="(unsigned char)tag == 2">{(int)lo}L</DisplayString>
+    <DisplayString Condition="(unsigned char)tag == 3 &amp;&amp; lo == 0x7ff80000000007a2ULL">NA_real_</DisplayString>
+    <DisplayString Condition="(unsigned char)tag == 3">{*(double*)&amp;lo}</DisplayString>
+    <DisplayString Condition="(unsigned char)tag == 4">raw({(unsigned char)lo,x})</DisplayString>
+    <DisplayString Condition="(unsigned char)tag == 5 &amp;&amp; aux == 0">NA_character_</DisplayString>
+    <DisplayString Condition="(unsigned char)tag == 5">sym#{lo}</DisplayString>
+    <DisplayString>{tag} #{lo} [{flags}]</DisplayString>
+    <Expand>
+      <Item Name="tag">tag</Item>
+      <Item Name="flags">flags</Item>
+      <Item Name="aux">aux</Item>
+      <Item Name="hi">hi</Item>
+      <Item Name="lo">lo</Item>
+    </Expand>
+  </Type>
+
+  <Type Name="rook_error::span_types::FileId">
+    <DisplayString>file#{__0}</DisplayString>
+  </Type>
+
+  <Type Name="rook_error::span_types::BytePos">
+    <DisplayString>{__0}</DisplayString>
+  </Type>
+
+  <Type Name="rook_error::span_types::Span">
+    <DisplayString>{file}: {start}..{end}</DisplayString>
+    <Expand>
+      <Item Name="file">file</Item>
+      <Item Name="start">start</Item>
+      <Item Name="end">end</Item>
+    </Expand>
+  </Type>
+
+</AutoVisualizer>

@@ -466,6 +466,100 @@ pub fn render_lit_test(case: &HarvestedCase, meta: &PackageMetadata) -> String {
     }
 }
 
+/// Hexagonal filesystem port for [`record_notice_attribution_with_fs`].
+pub trait NoticeFs {
+    /// Reads UTF-8 text from `path`.
+    ///
+    /// # Arguments
+    /// * `path` - File path to read.
+    ///
+    /// # Returns
+    /// Owned UTF-8 file contents.
+    ///
+    /// # Errors
+    /// Returns [`RookError::Io`] on read failure.
+    fn read_to_string(&self, path: &Path) -> RookResult<String>;
+
+    /// Writes `contents` to `path`.
+    ///
+    /// # Arguments
+    /// * `path` - Destination file path.
+    /// * `contents` - UTF-8 text to write.
+    ///
+    /// # Returns
+    /// `Ok(())` on write completion.
+    ///
+    /// # Errors
+    /// Returns [`RookError::Io`] on write failure.
+    fn write_str(&self, path: &Path, contents: &str) -> RookResult<()>;
+}
+
+/// Production [`NoticeFs`] backed by `std::fs`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StdNoticeFs;
+
+impl NoticeFs for StdNoticeFs {
+    /// Reads `path` via `std::fs::read_to_string`.
+    ///
+    /// # Arguments
+    /// * `path` - File path to read.
+    ///
+    /// # Returns
+    /// Owned UTF-8 string.
+    ///
+    /// # Errors
+    /// Returns [`RookError::Io`] annotated with `path` on failure.
+    fn read_to_string(&self, path: &Path) -> RookResult<String> {
+        fs::read_to_string(path).map_err(|e| RookError::io_with_path(path, e))
+    }
+
+    /// Writes `contents` to `path` via `std::fs::write`.
+    ///
+    /// # Arguments
+    /// * `path` - Destination file path.
+    /// * `contents` - UTF-8 payload.
+    ///
+    /// # Returns
+    /// `Ok(())` on write completion.
+    ///
+    /// # Errors
+    /// Returns [`RookError::Io`] annotated with `path` on failure.
+    fn write_str(&self, path: &Path, contents: &str) -> RookResult<()> {
+        fs::write(path, contents).map_err(|e| RookError::io_with_path(path, e))
+    }
+}
+
+/// Idempotently appends an attribution entry for `meta` into `notice_path` via `fs_port`.
+///
+/// # Arguments
+/// * `notice_path` - Path to `third_party/NOTICE`.
+/// * `meta` - Verified upstream package metadata.
+/// * `fs_port` - [`NoticeFs`] filesystem implementation.
+///
+/// # Returns
+/// `Ok(true)` if a new attribution line was appended, or `Ok(false)` if already present.
+///
+/// # Errors
+/// Returns [`RookError::Io`] if reading or writing `notice_path` fails.
+pub fn record_notice_attribution_with_fs(
+    notice_path: &Path,
+    meta: &PackageMetadata,
+    fs_port: &dyn NoticeFs,
+) -> RookResult<bool> {
+    let existing = fs_port.read_to_string(notice_path)?;
+    let entry = format!(
+        "- {} {} ({}) — Copyright / Authors: {}",
+        meta.package_name, meta.version, meta.license, meta.attribution
+    );
+    if existing.contains(&entry) {
+        return Ok(false);
+    }
+    let lf = char::from(0x0A);
+    let updated = format!("{existing}{lf}{entry}{lf}");
+    fs_port.write_str(notice_path, &updated)?;
+    Ok(true)
+}
+
 /// Idempotently appends an attribution entry for `meta` into `third_party/NOTICE`.
 ///
 /// # Arguments
@@ -478,17 +572,5 @@ pub fn render_lit_test(case: &HarvestedCase, meta: &PackageMetadata) -> String {
 /// # Errors
 /// Returns [`RookError::Io`] if reading or writing `notice_path` fails.
 pub fn record_notice_attribution(notice_path: &Path, meta: &PackageMetadata) -> RookResult<bool> {
-    let existing =
-        fs::read_to_string(notice_path).map_err(|e| RookError::io_with_path(notice_path, e))?;
-    let entry = format!(
-        "- {} {} ({}) — Copyright / Authors: {}",
-        meta.package_name, meta.version, meta.license, meta.attribution
-    );
-    if existing.contains(&entry) {
-        return Ok(false);
-    }
-    let lf = char::from(0x0A);
-    let updated = format!("{existing}{lf}{entry}{lf}");
-    fs::write(notice_path, updated).map_err(|e| RookError::io_with_path(notice_path, e))?;
-    Ok(true)
+    record_notice_attribution_with_fs(notice_path, meta, &StdNoticeFs)
 }

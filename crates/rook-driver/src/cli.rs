@@ -4,9 +4,37 @@
 //! Mirrors LLVM Flang's `flang` user driver vs `flang -fc1` developer frontend split, parsing raw
 //! `argv` slices into validated [`RookCommand`] and [`Fc1Options`] values without panics.
 
-use rook_codegen::OptLevel;
+use rook_codegen::{CrtLinkage, OptLevel, TargetConfig};
 use rook_error::{RookError, RookResult};
 use std::path::PathBuf;
+
+/// Optional CLI target triple, microarchitecture CPU, and MSVC CRT linkage overrides.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TargetOverrides {
+    /// Optional `--target <triple>` override (`None` selects [`TargetConfig::host`]).
+    pub triple: Option<String>,
+    /// Optional `--target-cpu <cpu>` override (`"native"`, `"x86-64-v2"`, `"x86-64-v3"`, `"x86-64-v4"`, `"oryon-1"`, etc.).
+    pub cpu: Option<String>,
+    /// Windows `MSVC` CRT linkage mode (`--msvc-crt <md|mt>`, defaults to [`CrtLinkage::DynamicMd`]).
+    pub crt_linkage: CrtLinkage,
+}
+
+impl TargetOverrides {
+    /// Resolves these CLI overrides into a validated [`TargetConfig`].
+    ///
+    /// # Returns
+    /// Resolved [`TargetConfig`].
+    ///
+    /// # Errors
+    /// Returns [`RookError::UnsupportedTargetSpec`] (`E0803`) if `self.triple` or `self.cpu` is unrecognized.
+    pub fn resolve(&self) -> RookResult<TargetConfig> {
+        TargetConfig::from_cli_overrides(
+            self.triple.as_deref(),
+            self.cpu.as_deref(),
+            self.crt_linkage,
+        )
+    }
+}
 
 /// Optimization stage selector for `rook-fc1` IR emission (`--emit-hlrir` vs `--opt-hlrir`,
 /// `--emit-rir` vs `--opt-rir`).
@@ -46,19 +74,23 @@ pub enum Fc1Action {
     EmitMlir,
     /// `--emit-llvm`: Target-configured opaque-pointer LLVM IR (`.ll`).
     EmitLlvm,
-    /// `--emit-asm`: Native target assembly (`.s`).
+    /// `--emit-asm`: Native target assembly (`.s` / `.asm`).
     EmitAsm,
 }
 
 /// Validated `rook-fc1` developer frontend invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fc1Options {
+    /// When `true` (`--version` / `-V`), prints compiler version & target metadata and exits.
+    pub version_only: bool,
     /// Pipeline inspection action to perform.
     pub action: Fc1Action,
-    /// Input `.R`, `.hlrir`, or `.rir` file path.
+    /// Input `.R`, `.hlrir`, or `.rir` file path (empty when `version_only` is `true`).
     pub input: PathBuf,
     /// Optimization tier (`-O0`..`-O3`, defaults to `OptLevel::O3`).
     pub opt_level: OptLevel,
+    /// Optional `--target`, `--target-cpu`, and `--msvc-crt` overrides.
+    pub target: TargetOverrides,
 }
 
 /// Output mode for `rook fmt`.
@@ -75,7 +107,9 @@ pub enum FmtMode {
 /// Validated user-facing `rook` CLI subcommand.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RookCommand {
-    /// `rook build <file.R> -o <bin> [-O0|-O1|-O2|-O3]`: Ahead-of-Time native executable compilation.
+    /// `rook --version` / `rook -V`: Print version, host triple, and default SIMD microarchitecture.
+    Version,
+    /// `rook build <file.R> -o <bin> [-O0|-O1|-O2|-O3] [--target <t>] [--target-cpu <c>] [--msvc-crt <md|mt>]`: Ahead-of-Time native executable compilation.
     Build {
         /// Input `.R` script path.
         input: PathBuf,
@@ -83,13 +117,17 @@ pub enum RookCommand {
         output: PathBuf,
         /// Optimization level (`-O0`..`-O3`).
         opt_level: OptLevel,
+        /// Target triple, CPU, and MSVC CRT overrides.
+        target: TargetOverrides,
     },
-    /// `rook run <file.R> [-O0|-O1|-O2|-O3] [-- args...]`: ORC JIT compile and execute in-process.
+    /// `rook run <file.R> [-O0|-O1|-O2|-O3] [--target <t>] [--target-cpu <c>] [-- args...]`: ORC JIT compile and execute in-process.
     Run {
         /// Input `.R` script path.
         input: PathBuf,
         /// Optimization level (`-O0`..`-O3`).
         opt_level: OptLevel,
+        /// Target triple and CPU overrides for JIT preparation.
+        target: TargetOverrides,
         /// Trailing script arguments following `--` (`commandArgs()`).
         trailing_args: Vec<String>,
     },
@@ -153,6 +191,45 @@ fn match_opt_flag(tok: &str) -> Option<OptLevel> {
     }
 }
 
+/// Consumes a `--target`, `--target-cpu`, or `--msvc-crt` two-token flag pair from `tokens` at `idx`.
+///
+/// # Arguments
+/// * `tool` - CLI driver name (`"rook"` or `"rook-fc1"`).
+/// * `tok` - Current flag token (`tokens[idx]`).
+/// * `tokens` - Full slice of CLI tokens.
+/// * `idx` - Current token index.
+/// * `overrides` - Mutable [`TargetOverrides`] accumulator.
+///
+/// # Returns
+/// `Ok(Some(next_idx))` when `tok` was a target flag, `Ok(None)` when unrelated.
+///
+/// # Errors
+/// Returns [`RookError`] on missing flag argument or invalid `--msvc-crt` value.
+fn try_parse_target_flag(
+    tool: &'static str,
+    tok: &str,
+    tokens: &[String],
+    idx: usize,
+    overrides: &mut TargetOverrides,
+) -> RookResult<Option<usize>> {
+    let flag_kind = match tok {
+        "--target" => 1_u8,
+        "--target-cpu" => 2_u8,
+        "--msvc-crt" => 3_u8,
+        _ => return Ok(None),
+    };
+    let val_idx = idx.saturating_add(1);
+    let Some(val) = tokens.get(val_idx) else {
+        return Err(driver_err(tool, format!("flag '{tok}' requires a value")));
+    };
+    match flag_kind {
+        1 => overrides.triple = Some(val.clone()),
+        2 => overrides.cpu = Some(val.clone()),
+        _ => overrides.crt_linkage = CrtLinkage::from_cli_str(val)?,
+    }
+    Ok(Some(idx.saturating_add(2)))
+}
+
 /// Parses `rook-fc1` arguments (including `argv[0]`) into a strongly-typed [`Fc1Options`].
 ///
 /// # Arguments
@@ -162,17 +239,33 @@ fn match_opt_flag(tok: &str) -> Option<OptLevel> {
 /// Validated [`Fc1Options`].
 ///
 /// # Errors
-/// Returns [`RookError::ToolQualityGate`] on unknown, conflicting, or missing flags/inputs.
+/// Returns [`RookError::ToolQualityGate`] or [`RookError::UnsupportedTargetSpec`] on unknown, conflicting, or missing flags/inputs.
 pub fn parse_fc1_args(args: &[String]) -> RookResult<Fc1Options> {
     let rest = args.get(1..).unwrap_or_default();
     let mut action: Option<Fc1Action> = None;
     let mut lossless = false;
     let mut opt_level = OptLevel::O3;
+    let mut target = TargetOverrides::default();
     let mut input: Option<PathBuf> = None;
+    let mut idx: usize = 0;
 
-    for arg in rest {
+    while let Some(arg) = rest.get(idx) {
+        if matches!(arg.as_str(), "--version" | "-V") {
+            return Ok(Fc1Options {
+                version_only: true,
+                action: Fc1Action::EmitTokens,
+                input: PathBuf::new(),
+                opt_level,
+                target,
+            });
+        }
+        if let Some(next_idx) = try_parse_target_flag("rook-fc1", arg, rest, idx, &mut target)? {
+            idx = next_idx;
+            continue;
+        }
         if let Some(ol) = match_opt_flag(arg) {
             opt_level = ol;
+            idx = idx.saturating_add(1);
             continue;
         }
         let parsed_act = match arg.as_str() {
@@ -202,6 +295,7 @@ pub fn parse_fc1_args(args: &[String]) -> RookResult<Fc1Options> {
                 return Err(driver_err("rook-fc1", "multiple emit actions supplied"));
             }
             action = Some(next_act);
+            idx = idx.saturating_add(1);
             continue;
         }
         match arg.as_str() {
@@ -222,6 +316,7 @@ pub fn parse_fc1_args(args: &[String]) -> RookResult<Fc1Options> {
                 input = Some(PathBuf::from(path_str));
             }
         }
+        idx = idx.saturating_add(1);
     }
 
     let Some(mut resolved_action) = action else {
@@ -241,9 +336,11 @@ pub fn parse_fc1_args(args: &[String]) -> RookResult<Fc1Options> {
     }
 
     Ok(Fc1Options {
+        version_only: false,
         action: resolved_action,
         input: input_path,
         opt_level,
+        target,
     })
 }
 
@@ -256,16 +353,17 @@ pub fn parse_fc1_args(args: &[String]) -> RookResult<Fc1Options> {
 /// Validated [`RookCommand`].
 ///
 /// # Errors
-/// Returns [`RookError::ToolQualityGate`] on missing subcommands, invalid flags, or missing paths.
+/// Returns [`RookError::ToolQualityGate`] or [`RookError::UnsupportedTargetSpec`] on missing subcommands, invalid flags, or missing paths.
 pub fn parse_rook_args(args: &[String]) -> RookResult<RookCommand> {
     let Some(sub) = args.get(1).map(String::as_str) else {
         return Err(driver_err(
             "rook",
-            "usage: rook <build|run|check|fmt|repl> [options] [file.R]",
+            "usage: rook <build|run|check|fmt|repl|--version> [options] [file.R]",
         ));
     };
     let rest = args.get(2..).unwrap_or_default();
     match sub {
+        "--version" | "-V" | "version" => Ok(RookCommand::Version),
         "build" => parse_build_subcommand(rest),
         "run" => parse_run_subcommand(rest),
         "check" => parse_check_subcommand(rest),
@@ -274,12 +372,14 @@ pub fn parse_rook_args(args: &[String]) -> RookResult<RookCommand> {
         "exec-bundle" => parse_exec_bundle_subcommand(rest),
         other => Err(driver_err(
             "rook",
-            format!("unknown rook subcommand '{other}' (expected build, run, check, fmt, or repl)"),
+            format!(
+                "unknown rook subcommand '{other}' (expected build, run, check, fmt, repl, or --version)"
+            ),
         )),
     }
 }
 
-/// Parses `rook build <file.R> -o <bin> [-O0|-O1|-O2|-O3]`.
+/// Parses `rook build <file.R> -o <bin> [-O0|-O1|-O2|-O3] [--target <t>] [--target-cpu <c>] [--msvc-crt <md|mt>]`.
 ///
 /// # Arguments
 /// * `rest` - Arguments following `rook build`.
@@ -288,14 +388,19 @@ pub fn parse_rook_args(args: &[String]) -> RookResult<RookCommand> {
 /// [`RookCommand::Build`].
 ///
 /// # Errors
-/// Returns [`RookError::ToolQualityGate`] on missing `<file.R>`, missing `-o <bin>`, or unknown flags.
+/// Returns [`RookError`] on missing `<file.R>`, missing `-o <bin>`, or unknown flags.
 fn parse_build_subcommand(rest: &[String]) -> RookResult<RookCommand> {
     let mut input: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
     let mut opt_level = OptLevel::O2;
+    let mut target = TargetOverrides::default();
     let mut idx: usize = 0;
 
     while let Some(tok) = rest.get(idx) {
+        if let Some(next_idx) = try_parse_target_flag("rook", tok, rest, idx, &mut target)? {
+            idx = next_idx;
+            continue;
+        }
         if let Some(ol) = match_opt_flag(tok) {
             opt_level = ol;
             idx = idx.saturating_add(1);
@@ -346,10 +451,11 @@ fn parse_build_subcommand(rest: &[String]) -> RookResult<RookCommand> {
         input: in_path,
         output: out_path,
         opt_level,
+        target,
     })
 }
 
-/// Parses `rook run <file.R> [-O0|-O1|-O2|-O3] [-- args...]`.
+/// Parses `rook run <file.R> [-O0|-O1|-O2|-O3] [--target <t>] [--target-cpu <c>] [-- args...]`.
 ///
 /// # Arguments
 /// * `rest` - Arguments following `rook run`.
@@ -358,20 +464,27 @@ fn parse_build_subcommand(rest: &[String]) -> RookResult<RookCommand> {
 /// [`RookCommand::Run`].
 ///
 /// # Errors
-/// Returns [`RookError::ToolQualityGate`] on missing `<file.R>` or unknown flags before `--`.
+/// Returns [`RookError`] on missing `<file.R>` or unknown flags before `--`.
 fn parse_run_subcommand(rest: &[String]) -> RookResult<RookCommand> {
     let mut input: Option<PathBuf> = None;
     let mut opt_level = OptLevel::O2;
+    let mut target = TargetOverrides::default();
     let mut trailing_args = Vec::new();
+    let mut idx: usize = 0;
 
-    for (idx, tok) in rest.iter().enumerate() {
+    while let Some(tok) = rest.get(idx) {
         if tok == "--" {
             let tail_start = idx.saturating_add(1);
             trailing_args.extend(rest.get(tail_start..).unwrap_or_default().iter().cloned());
             break;
         }
+        if let Some(next_idx) = try_parse_target_flag("rook", tok, rest, idx, &mut target)? {
+            idx = next_idx;
+            continue;
+        }
         if let Some(ol) = match_opt_flag(tok) {
             opt_level = ol;
+            idx = idx.saturating_add(1);
             continue;
         }
         if tok.starts_with('-') {
@@ -387,6 +500,7 @@ fn parse_run_subcommand(rest: &[String]) -> RookResult<RookCommand> {
             ));
         }
         input = Some(PathBuf::from(tok));
+        idx = idx.saturating_add(1);
     }
 
     let Some(in_path) = input else {
@@ -395,6 +509,7 @@ fn parse_run_subcommand(rest: &[String]) -> RookResult<RookCommand> {
     Ok(RookCommand::Run {
         input: in_path,
         opt_level,
+        target,
         trailing_args,
     })
 }

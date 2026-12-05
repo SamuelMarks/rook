@@ -8,7 +8,7 @@
 use crate::cli::{Fc1Action, Fc1Options, FmtMode, PassStage, RookCommand, driver_err};
 use rook_ast::format_ast_sexp;
 use rook_codegen::{
-    AotCompiler, CodegenContext, JitEngine, LlvmToolDriver, MlirModule, OptLevel,
+    AotCompiler, CodegenContext, JitEngine, LlvmToolDriver, MlirModule, OptLevel, TargetConfig,
     lower_rir_to_mlir, print_mlir, run_mlir_passes,
 };
 use rook_core::{Unresolved, Verified};
@@ -219,11 +219,20 @@ fn require_r_source(fmt: InputFormat) -> RookResult<()> {
 /// * `llvm_driver` - Toolchain backend used for `--emit-llvm` and `--emit-asm`.
 ///
 /// # Returns
-/// Emitted stage text (`tokens`, `AST`, unparsed `R`, `sema`, `HLRIR`, `RIR`, `MLIR`, `LLVM IR`, or `.s`).
+/// Emitted stage text (`tokens`, `AST`, unparsed `R`, `sema`, `HLRIR`, `RIR`, `MLIR`, `LLVM IR`, `.s`, or version banner).
 ///
 /// # Errors
-/// Propagates file I/O, lexical, syntax, semantic, IR verification, or codegen errors.
+/// Propagates file I/O, target-spec, lexical, syntax, semantic, IR verification, or codegen errors.
 pub fn execute_fc1(opts: &Fc1Options, llvm_driver: &dyn LlvmToolDriver) -> RookResult<String> {
+    let ctx = CodegenContext::from_validated_target(opts.target.resolve()?, opts.opt_level);
+    if opts.version_only {
+        return Ok(format!(
+            "rook-fc1 {} (target={}, cpu={})\n",
+            env!("CARGO_PKG_VERSION"),
+            ctx.target.triple,
+            ctx.target.cpu
+        ));
+    }
     let (file_id, src) = load_disk_source(&opts.input)?;
     let fmt = InputFormat::from_path(&opts.input);
 
@@ -268,17 +277,14 @@ pub fn execute_fc1(opts: &Fc1Options, llvm_driver: &dyn LlvmToolDriver) -> RookR
             print_rir(rir.inner(), &interner)
         }
         Fc1Action::EmitMlir => {
-            let ctx = CodegenContext::host(opts.opt_level);
             let opt_mlir = lower_to_optimized_mlir(fmt, file_id, &src, &ctx)?;
             Ok(print_mlir(&opt_mlir))
         }
         Fc1Action::EmitLlvm => {
-            let ctx = CodegenContext::host(opts.opt_level);
             let opt_mlir = lower_to_optimized_mlir(fmt, file_id, &src, &ctx)?;
             AotCompiler::new(&ctx, llvm_driver).emit_llvm_ir(&opt_mlir)
         }
         Fc1Action::EmitAsm => {
-            let ctx = CodegenContext::host(opts.opt_level);
             let opt_mlir = lower_to_optimized_mlir(fmt, file_id, &src, &ctx)?;
             AotCompiler::new(&ctx, llvm_driver).emit_assembly(&opt_mlir)
         }
@@ -389,13 +395,25 @@ pub fn execute_rook_command(
     out_writer: &mut dyn Write,
 ) -> RookResult<()> {
     match cmd {
+        RookCommand::Version => {
+            let host = TargetConfig::host();
+            writeln!(
+                out_writer,
+                "rook {} (target={}, cpu={})",
+                env!("CARGO_PKG_VERSION"),
+                host.triple,
+                host.cpu
+            )
+            .map_err(RookError::from)
+        }
         RookCommand::Build {
             input,
             output,
             opt_level,
+            target,
         } => {
+            let ctx = CodegenContext::from_validated_target(target.resolve()?, *opt_level);
             let (file_id, src) = load_disk_source(input)?;
-            let ctx = CodegenContext::host(*opt_level);
             let (bundle_bytes, opt_mlir) = compile_aot_bundle_and_mlir(file_id, &src, &ctx)?;
             AotCompiler::new(&ctx, llvm_driver).emit_standalone_executable(
                 &opt_mlir,
@@ -407,10 +425,11 @@ pub fn execute_rook_command(
         RookCommand::Run {
             input,
             opt_level,
+            target,
             trailing_args,
         } => {
+            let ctx = CodegenContext::from_validated_target(target.resolve()?, *opt_level);
             let (file_id, src) = load_disk_source(input)?;
-            let ctx = CodegenContext::host(*opt_level);
             let mut jit = JitEngine::new(ctx);
             let heap = RtHeap::default();
             jit_prepare_r_module(file_id, &src, &mut jit, &heap)?;

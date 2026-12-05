@@ -224,6 +224,11 @@ Rook bans `anyhow`, `thiserror`, `eyre`, `color-eyre`, `snafu`, and `failure` wo
 | `E0700` | `ToolQualityGateFailed` | `ToolQualityGate { tool, message }` | Tooling | — |
 | `E0701` | `LitDirectiveError` | `LitDirective { path, line, message }` | `rook-lit` | — |
 | `E0702` | `LitCheckFailed` | `LitCheckFailure { path, message }` | `rook-lit` | — |
+| `E0801` | `MsvcToolchainNotFound` | `MsvcToolchainNotFound { searched_locations, reason }` | Windows / MSVC | Actionable VS Build Tools / `--clang-bin` hint |
+| `E0802` | `WindowsSdkIncomplete` | `WindowsSdkIncomplete { component, detail }` | Windows SDK / UCRT | Actionable Windows 10/11 SDK installer hint |
+| `E0803` | `UnsupportedTargetSpec` | `UnsupportedTargetSpec { flag, value, supported }` | Target / CLI | Lists supported triples, CPUs, and CRT modes |
+| `E0804` | `PeLinkerFailed` | `PeLinkerFailed { linker, exit_code, stderr }` | PE/COFF Linker | Actionable `lld-link` / `link.exe` remediation |
+| `E0805` | `PgoWorkflowFailed` | `PgoWorkflowFailed { stage, detail }` | LLVM PGO | `llvm-tools-preview` / `.profraw` hint |
 
 - **Pure-Rust Multi-Span Renderer (`render.rs`)**: `RookError::render(&dyn SourceProvider)` formats `error[E0XXX]: <message>`, resolves every `SpanLabel` through `SourceProvider::resolve_line(file, start)`, computes UTF-8 character underline width clamped to the line end (`^` for primary, `~` for secondary, minimum width 1), appends `= help: <hint>` when present, and degrades cleanly to `--> file#<id>:start..end (<msg>)` when using `EmptySourceProvider`.
 - **Panic-Free Assertion Helper**: `rook_error::ensure(condition, message)` returns `Err(RookError::ToolQualityGate { tool: "ensure", .. })` when false, letting tests and invariants stay 100% panic-free.
@@ -795,9 +800,9 @@ sequenceDiagram
 | Tool Crate | Targets | Internal Architecture & Guarantees |
 | :--- | :---: | :--- |
 | **`rook-quality`** | **Bin + Lib** | Fail-fast 6-gate runner using dependency-injected `StepExecutor` (`OsStepExecutor` in production, `StubExecutor` in tests), achieving 100% branch coverage even across `src/main.rs`. |
-| **`rook-doc-check`** | Lib | Sorted recursive directory walk skipping `.git`/`target`; enforces line-1 SPDX headers on `.rs`, `.toml`, `.R`, `.hlrir`, `.rir`, `.spec`; parses `.rs` via `syn::parse_file` requiring `//!`, `///` on all modules/types/variants/fields/traits/consts/statics/callables, `# Arguments` with backticked parameter names, and `# Returns` + `# Errors` on non-`#[test]` `Result`/`RookResult` callables. |
-| **`rook-cov-check`** | Lib | Parses `data[0].totals` from `cargo +nightly llvm-cov --workspace --doctests --branch --json`; rejects zero-function builds and enforces exact `covered == count` (`0` missed) on `functions`, `lines`, `regions`, and `branches`. |
-| **`rook-lit`** | Lib | Supports `#` and `//` directives (`RUN`, `XFAIL`, `CHECK`, `CHECK-LABEL`, `CHECK-NEXT`, `CHECK-SAME`, `CHECK-NOT`, `CHECK-DAG`), regex captures `[[VAR:regex]]` & backreferences `[[VAR]]`, substitutions (`%rook_fc1`, `%rook`, `%s`, `%t`), and `rayon` parallel sandboxed execution with dual pipe-draining threads (preventing 64 KiB pipe deadlocks) and 2 ms timeout polling. |
+| **`rook-doc-check`** | Lib | Sorted recursive directory walk via hexagonal `DocFs` (`StdDocFs`) skipping `.git`/`target`; rejects leading UTF-8 BOMs (`\u{FEFF}`) and enforces line-1 SPDX headers on `.rs`, `.toml`, `.R`, `.hlrir`, `.rir`, `.spec`; parses `.rs` via `syn::parse_file` requiring `//!`, `///` on all modules/types/variants/fields/traits/consts/statics/callables, `# Arguments` with backticked parameter names, and `# Returns` + `# Errors` on non-`#[test]` `Result`/`RookResult` callables. |
+| **`rook-cov-check`** | Lib | Parses `data[0].totals` from `cargo +nightly llvm-cov --workspace --all-features --doctests --branch --json`; rejects zero-function builds and enforces exact `covered == count` (`0` missed) on `functions`, `lines`, `regions`, and `branches`. |
+| **`rook-lit`** | Lib | Pure-Rust cross-platform `InternalCrossPlatform` runner (`&&` chaining, quoted Windows paths with spaces & backslashes, token-level `%rook_fc1`/`%rook`/`%s`/`%t` expansion, built-ins, CRLF->LF normalization) + `ExternalShell` mode, `[[VAR:regex]]` captures, and `rayon` parallel sandboxing across Linux, macOS, and Windows MSVC. |
 | **`rook-cran-harvest`** | Lib | Debian Control Format `DESCRIPTION` parser hard-blocking any license string containing `GPL` (including `LGPL`/`AGPL`), `GFDL`, or `\|` (dual-license expressions); accepts solely `MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `CC0-1.0`; extracts `tree-sitter-r` corpora & base-R `testthat` assertions (filtering out `.Call`/`.C`/`.External`/`::`/`library`); idempotently updates [`third_party/NOTICE`](third_party/NOTICE). |
 | **`rook-oracle`** | Lib | Deterministic `SplitMix64` R expression synthesizer + pluggable `OracleBackend` (`RscriptOracle` invokes `Rscript --vanilla -e ...` offline only during test authoring); freezes black-box `(typeof, dput)` or error observations into standalone `Apache-2.0 WITH LLVM-exception` `.R` `rook-lit` tests so CI never requires GNU R. |
 | **`rook-spec-gen`** | Lib | Validates Room-1 `.spec` cards (`id`, `domain` in `1..=12`, `title`, `contract`, `case = name \| expr => expected`, e.g. [`specs/domain_03/na_real_payload.spec`](specs/domain_03/na_real_payload.spec)) and synthesizes deterministic `rook-lit` `.R` test files. |
@@ -857,7 +862,30 @@ flowchart TD
 - **Phase 7 (`rook-rir`)** *(manifest staged in `crates/rook-rir/Cargo.toml`)*: Lowers whole-vector value-typed `HLRIR` into explicit memory descriptors (`!rir.vec_box<ElemTy, Rank>`, `!rir.sexp`, `!rir.seq_box`, `!rir.env_ref`, `!rir.promise_ref`, `!rir.closure_ref`), emits Flang-style contiguous-box **fast/slow loop versions** guarded by a single cheap loop-header check, and inserts/elides `rir.retain`, `rir.release`, and `rir.ensure_unique`.
 - **Phase 8 (`rook-rt`)** *(early scaffolding in `crates/rook-rt/`)*: Provides `#[repr(C)]` `extern "C"` ABI structures (`Sexp`, `VecHeader`) directly callable from LLVM-generated code, saturating COW refcounting (`RefState`) backed by a cycle-collecting arena for recursive closures/environments (zero stop-the-world GC pauses on numerical vector workloads), `O(1)` compact ranges (`1:n`), cross-platform `NA_real_` (`1954`) and checked `i32` kernels, unwind-safe `tryCatch`/`withCallingHandlers`/`on.exit` condition stacks returning structured `RookError` transfers without C `longjmp` undefined behavior across Rust frames, S3/S4 dispatch, and audited platform BLAS/LAPACK wrappers (`Accelerate` on macOS, OpenBLAS/Netlib on Linux).
 - **Phase 9 (`rook-codegen`)** *(planned)*: Encapsulates `melior`/MLIR behind a feature-gated, panic-free Rust builder layer, lowering fast paths to `linalg`/`scf`/`arith`/`math`/`vector` dialects and compiling via LLVM AOT (`-O0`..`-O3`) and LLVM **ORC JIT** with speculative base-binding epoch invalidation and on-stack dynamic fallback.
-- **Phase 10 (`rook-driver`)** *(planned)*: Exposes the user-facing `rook` CLI (`build`, `run`, `check`, `fmt`, `repl`) and developer `rook-fc1` stage emitter (`--emit-tokens`, `--emit-ast`, `--unparse`, `--emit-sema`, `--emit-hlrir`, `--opt-hlrir`, `--emit-rir`, `--emit-mlir`, `--emit-llvm`, `--emit-asm`).
+- **Phase 10 (`rook-driver`)**: Exposes the user-facing `rook` CLI (`build`, `run`, `check`, `fmt`, `repl`, `--target`, `--target-cpu`, `--msvc-crt`, `--version`) and developer `rook-fc1` stage emitter (`--emit-tokens`, `--emit-ast`, `--unparse`, `--emit-sema`, `--emit-hlrir`, `--opt-hlrir`, `--emit-rir`, `--emit-mlir`, `--emit-llvm`, `--emit-asm`).
+
+### 10.1 Windows `MSVC` Backend, `CallingConvAbi` Matrix, Fused `rook_driver.dll` AOT, & Cache-Blocked `DGEMM`
+
+Rook provides first-class, zero-`vcvarsall.bat` native compilation and optimization on `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`, and `arm64ec-pc-windows-msvc`:
+
+| `CallingConvAbi` | Target Triples | `Sexp` / `F64KernelResult` (16 B) Return & Params | `AbiReleaseResult` / `CheckedI32Result` (8 B) | Vector & Unwind Conventions |
+| :--- | :--- | :--- | :--- | :--- |
+| **`Win64Msvc`** | `x86_64-pc-windows-msvc`, `arm64ec-pc-windows-msvc` | Hidden `sret(%rook.sexp)` pointer in `RCX`; 16 B params passed indirectly via `ptr align 8` | Single 64-bit integer register (`RAX`) | `XMM6`–`XMM15` non-volatile; 32 B shadow space; mandatory `uwtable` (`.pdata`/`.xdata` SEH) |
+| **`Aapcs64`** | `aarch64-pc-windows-msvc`, `aarch64-apple-darwin`, `aarch64-unknown-linux-gnu` | Direct two-register aggregate in `X0`+`X1` (`X8` indirect result reg) | Single 64-bit register (`X0`) | 128-bit `NEON` (`v8`–`v15` low 64 bits callee-saved); `.pdata`/`.xdata` SEH on PE/COFF |
+| **`SysVAmd64`** | `x86_64-unknown-linux-gnu`, `x86_64-apple-darwin` | Direct two-register aggregate in `RAX`+`RDX` | Single 64-bit register (`RAX`) | `XMM0`–`XMM15`/`YMM` volatile; `x86-64-v2`/`v3`/`v4` (`2`/`4`/`8`-lane `f64` SIMD) |
+
+```mermaid
+flowchart LR
+    Probe["MsvcProbePort\n(vswhere.exe JSON + Env + Registry-Free FS)"] --> Sdk["MsvcSdkLayout\nVC\\Tools\\MSVC + Windows Kits\\10 (ucrt/um/shared)\nNumeric (major,minor,build,rev) SDK Sort"]
+    Sdk --> Env["Synthesized INCLUDE & LIB\n(Works from Bare PowerShell / cmd / GUI)"]
+    Env --> Driver{"Toolchain Selector\n(resolve_windows_toolchain)"}
+    Driver -->|"clang / clang-cl + lld-link"| LldPe["Single-Step IR->PE\n-fuse-ld=lld /OPT:REF,ICF /BREPRO /CETCOMPAT"]
+    Driver -->|"Visual Studio cl.exe + link.exe"| ClPe["cl.exe /O2 /Ob3 /GL /Gw /Gy /Zc:inline\n+ link.exe /LTCG /OPT:REF,ICF"]
+    LldPe --> Exe["Fused PE .exe\nLoadLibraryExW(rook_driver.dll) -> 0-Spawn In-Process\n(Fallback: CreatePipe + CreateProcessA 64 KiB Chunked)"]
+    ClPe --> Exe
+```
+
+- **Clean-Room Cache-Blocked `DGEMM` (`crates/rook-rt/src/linalg.rs`)**: On Windows `MSVC` and Linux hosts (where macOS `Accelerate` is absent), `clean_room_tiled_dgemm_finite` executes an L1/L2 cache-blocked (`MC = 96`, `KC = 256`, `NC = 128`), zero-transpose-clone `DGEMM` with a `4 x 4` `[f64; 4]` `f64::mul_add` (`vfmadd213pd` / `fmla`) register microkernel, alongside `ExternalCblasProvider` for dynamic `OpenBLAS` / Intel `oneMKL` / `BLIS` registration.
 
 ---
 

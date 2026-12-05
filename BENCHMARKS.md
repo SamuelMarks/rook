@@ -24,6 +24,9 @@ Re-running the differential suite requires official GNU R `4.x` (`Rscript` on `P
 # Customize warmup/sample counts or filter to a single workload substring:
 ./benches/run_benchmarks.sh --warmup 3 --runs 10
 ./benches/run_benchmarks.sh --warmup 1 --runs 5 --filter 01_mandelbrot
+
+# On Windows PowerShell (auto-discovers Rscript.exe on PATH or under C:\Program Files\R):
+.\benches\run_benchmarks.ps1 --warmup 3 --runs 10
 ```
 
 > [!NOTE]
@@ -117,7 +120,7 @@ Inspecting [`crates/rook-codegen/src/aot.rs`](crates/rook-codegen/src/aot.rs), [
 
 ---
 
-## Completed Optimization Roadmap Summary (`P0` – `P4`)
+## Completed Optimization Roadmap Summary (`P0` – `P5`)
 
 ```mermaid
 flowchart TD
@@ -125,6 +128,7 @@ flowchart TD
     P1 --> P2["P2 (DONE): Unboxed Scalar i32/f64 Loop Promotion,\nVecLen Hoisting, & Fast Gather/Scalar Indexing"]
     P2 --> P3["P3 (DONE): S3DispatchEpoch Inline Caches &\nZero-Promise Eager Argument Binding"]
     P3 --> P4["P4 (DONE): Single-Invocation clang Compile+Link,\nIn-Process librook_driver Entry, & Dead-Stripping"]
+    P4 --> P5["P5 (DONE): Windows MSVC 2-Stage PGO + Fat-LTO,\nPE /OPT:REF,ICF + lld-link + rook_driver.dll,\n& Cache-Blocked 4x4 FMA DGEMM Microkernel"]
 ```
 
 | Phase | Subsystems | Key Delivered Result |
@@ -134,3 +138,4 @@ flowchart TD
 | **`P2`** | `rook-hlrir::passes`, `rook-rir::cow_opt`, `rook-eval::subset` | Unboxed `!rir.f64`/`!rir.i32` loop accumulators, hoisted `rir.vec_len`, and fast scalar/gather indexing |
 | **`P3`** | `rook-eval::oop`, `rook-eval::vm` | `S3DispatchEpoch`-guarded `UseMethod`/`Ops` caches and zero-promise `VarSlot::Eager` binding |
 | **`P4`** | `rook-codegen::aot`, `rook-driver` | Single-invocation `clang` + `LinkerStripPolicy` (`-Wl,-dead_strip` / `-Wl,--gc-sections`) -> `<= 510 ms` warm compile & `33 KiB` binaries |
+| **`P5`** | `rook-codegen::{msvc,aot,llvm_ir}`, `rook-rt::linalg`, `rook-bench::pgo` | Windows `Win64Msvc`/`Aapcs64` ABI + `uwtable`, `/OPT:REF,ICF` + `lld-link`, zero-spawn `rook_driver.dll` PE execution, `96x256x128` `4x4` FMA `DGEMM`, & 2-stage LLVM PGO |

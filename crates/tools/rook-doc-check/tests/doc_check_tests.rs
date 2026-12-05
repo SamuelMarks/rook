@@ -1,10 +1,57 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //! Integration and branch-coverage tests for `rook-doc-check`.
 
-use rook_doc_check::{FileCheckKind, check_directory, check_file_content, classify_path};
+use rook_doc_check::{
+    DocFs, FileCheckKind, check_directory, check_directory_with_fs, check_file_content,
+    classify_path,
+};
 use rook_error::{RookError, RookResult, ensure};
 use std::fs;
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// Cross-platform fault-injecting [`DocFs`] mock testing unreadable nested directories.
+struct LockedSubdirDocFs;
+
+impl DocFs for LockedSubdirDocFs {
+    /// Returns a nested directory at root and fails with `PermissionDenied` on the child directory.
+    ///
+    /// # Arguments
+    /// * `dir` - Directory requested by traversal.
+    ///
+    /// # Returns
+    /// Root child list or simulated `Io` error.
+    ///
+    /// # Errors
+    /// Returns [`RookError::Io`] on any nested directory.
+    fn read_dir_sorted(&self, dir: &Path) -> RookResult<Vec<(PathBuf, bool)>> {
+        if dir == Path::new("/root") {
+            Ok(vec![(PathBuf::from("/root/locked"), true)])
+        } else {
+            Err(RookError::io_with_path(
+                dir,
+                io::Error::new(io::ErrorKind::PermissionDenied, "simulated locked dir"),
+            ))
+        }
+    }
+
+    /// Unused file reader in `LockedSubdirDocFs`.
+    ///
+    /// # Arguments
+    /// * `path` - File path.
+    ///
+    /// # Returns
+    /// Never succeeds.
+    ///
+    /// # Errors
+    /// Always returns [`RookError::Io`].
+    fn read_to_string(&self, path: &Path) -> RookResult<String> {
+        Err(RookError::io_with_path(
+            path,
+            io::Error::other("unreachable in LockedSubdirDocFs"),
+        ))
+    }
+}
 
 /// Verifies that the entire live `rook` workspace satisfies 100% SPDX and AST doc coverage!
 #[test]
@@ -81,7 +128,25 @@ fn classify_and_spdx_header_checks_cover_all_kinds() -> RookResult<()> {
 
     let mut syntax_err = Vec::new();
     check_file_content("broken.rs", FileCheckKind::Rust, "fn ???", &mut syntax_err);
-    ensure(syntax_err.len() == 2, "missing spdx + syntax error")
+    ensure(syntax_err.len() == 2, "missing spdx + syntax error")?;
+
+    let mut bom_violations = Vec::new();
+    check_file_content(
+        "bom.rs",
+        FileCheckKind::Rust,
+        "\u{feff}// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n//! Doc.\n",
+        &mut bom_violations,
+    );
+    check_file_content(
+        "bom.toml",
+        FileCheckKind::HashSpdx,
+        "\u{feff}# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n",
+        &mut bom_violations,
+    );
+    ensure(
+        bom_violations.len() == 2 && bom_violations.iter().all(|v| v.contains("UTF-8 BOM")),
+        "UTF-8 BOM rejected on .rs and .toml",
+    )
 }
 
 /// Verifies AST checks on documented vs undocumented modules, types, traits, consts, statics, and impls.
@@ -183,11 +248,9 @@ fn rust_ast_item_and_callable_checks_cover_all_branches() -> RookResult<()> {
     )
 }
 
-/// Verifies directory traversal skipping `.git` / `target` and reporting errors cleanly.
+/// Verifies directory traversal skipping `.git` / `target` and reporting errors cleanly on all OSes.
 #[test]
 fn directory_traversal_skips_ignored_dirs_and_reports_errors() -> RookResult<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let base = std::env::temp_dir().join("rook_doc_check_temp_tree");
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(base.join(".git"))?;
@@ -212,17 +275,16 @@ fn directory_traversal_skips_ignored_dirs_and_reports_errors() -> RookResult<()>
         matches!(check_directory(&base), Err(RookError::Io(_))),
         "non-UTF-8 file must return RookError::Io",
     )?;
-    fs::remove_file(base.join("sub/invalid_utf8.rs"))?;
-
-    let locked = base.join("sub/locked");
-    fs::create_dir_all(&locked)?;
-    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000))?;
-    let locked_res = check_directory(&base);
-    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755))?;
     let _ = fs::remove_dir_all(&base);
+
+    let locked_res = check_directory_with_fs(Path::new("/root"), &LockedSubdirDocFs);
     ensure(
         matches!(locked_res, Err(RookError::Io(_))),
         "locked nested dir must return RookError::Io",
+    )?;
+    ensure(
+        LockedSubdirDocFs.read_to_string(Path::new("/x")).is_err(),
+        "LockedSubdirDocFs read_to_string",
     )?;
 
     let missing_dir = std::env::temp_dir().join("rook_doc_check_nonexistent_987654");

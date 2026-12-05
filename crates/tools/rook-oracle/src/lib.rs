@@ -263,6 +263,51 @@ pub trait OracleBackend {
     fn observe(&self, r_expr: &str) -> RookResult<OracleObservation>;
 }
 
+/// Subprocess boundary port decoupling [`RscriptOracle`] from OS shell scripts in unit tests.
+pub trait RscriptRunner {
+    /// Invokes `binary` with `args` and returns `(exit_ok, stdout, stderr)`.
+    ///
+    /// # Arguments
+    /// * `binary` - Executable path to spawn.
+    /// * `args` - Command-line arguments.
+    ///
+    /// # Returns
+    /// Tuple `(succeeded, stdout_utf8, stderr_utf8)`.
+    ///
+    /// # Errors
+    /// Returns [`RookError::Io`] if process spawning fails.
+    fn run(&self, binary: &Path, args: &[&str]) -> RookResult<(bool, String, String)>;
+}
+
+/// Production [`RscriptRunner`] backed by [`std::process::Command`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OsRscriptRunner;
+
+impl RscriptRunner for OsRscriptRunner {
+    /// Spawns `binary` with `args` via [`std::process::Command`].
+    ///
+    /// # Arguments
+    /// * `binary` - Executable path to spawn.
+    /// * `args` - Command-line arguments.
+    ///
+    /// # Returns
+    /// Tuple `(succeeded, stdout_utf8, stderr_utf8)`.
+    ///
+    /// # Errors
+    /// Returns [`RookError::Io`] annotated with `binary` if spawning fails.
+    fn run(&self, binary: &Path, args: &[&str]) -> RookResult<(bool, String, String)> {
+        let out = Command::new(binary)
+            .args(args)
+            .output()
+            .map_err(|e| RookError::io_with_path(binary, e))?;
+        Ok((
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        ))
+    }
+}
+
 /// External subprocess [`OracleBackend`] invoking `Rscript --vanilla` strictly as a black box.
 #[derive(Debug, Clone)]
 pub struct RscriptOracle {
@@ -282,6 +327,36 @@ impl RscriptOracle {
     pub const fn new(rscript_bin: PathBuf) -> Self {
         Self { rscript_bin }
     }
+
+    /// Evaluates `r_expr` through `runner` and parses the `OK|<typeof>|<dput>` or `ERR` wire line.
+    ///
+    /// # Arguments
+    /// * `r_expr` - Clean-room R expression to evaluate.
+    /// * `runner` - [`RscriptRunner`] subprocess port.
+    ///
+    /// # Returns
+    /// Parsed [`OracleObservation`].
+    ///
+    /// # Errors
+    /// Returns [`RookError::Io`] on spawn failure or [`RookError::ToolQualityGate`] on non-zero exit
+    /// or malformed wire output.
+    pub fn observe_with_runner(
+        &self,
+        r_expr: &str,
+        runner: &dyn RscriptRunner,
+    ) -> RookResult<OracleObservation> {
+        let script = format!(
+            "tryCatch({{ v <- ({r_expr}); cat('OK|', typeof(v), '|', paste(deparse(v, control = c('keepNA', 'keepInteger', 'niceNames')), collapse = ' '), sep = '') }}, error = function(e) cat('ERR'))"
+        );
+        let (ok, stdout, stderr) = runner.run(&self.rscript_bin, &["--vanilla", "-e", &script])?;
+        if !ok {
+            return Err(RookError::ToolQualityGate {
+                tool: "rook-oracle",
+                message: stderr,
+            });
+        }
+        parse_oracle_wire(&stdout)
+    }
 }
 
 impl OracleBackend for RscriptOracle {
@@ -297,24 +372,7 @@ impl OracleBackend for RscriptOracle {
     /// Returns [`RookError::Io`] if spawning `Rscript` fails, or [`RookError::ToolQualityGate`]
     /// if `Rscript` exits non-zero or emits unexpected protocol output.
     fn observe(&self, r_expr: &str) -> RookResult<OracleObservation> {
-        let script = format!(
-            "tryCatch({{ v <- ({r_expr}); cat('OK|', typeof(v), '|', paste(deparse(v, control = c('keepNA', 'keepInteger', 'niceNames')), collapse = ' '), sep = '') }}, error = function(e) cat('ERR'))"
-        );
-        let out = Command::new(&self.rscript_bin)
-            .arg("--vanilla")
-            .arg("-e")
-            .arg(&script)
-            .output()
-            .map_err(|e| RookError::io_with_path(&self.rscript_bin, e))?;
-
-        if !out.status.success() {
-            return Err(RookError::ToolQualityGate {
-                tool: "rook-oracle",
-                message: String::from_utf8_lossy(&out.stderr).into_owned(),
-            });
-        }
-
-        parse_oracle_wire(&String::from_utf8_lossy(&out.stdout))
+        self.observe_with_runner(r_expr, &OsRscriptRunner)
     }
 }
 

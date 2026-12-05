@@ -27,6 +27,7 @@ This guide covers everything you can build, run, embed, test, and verify with **
 6. [Working with Conformance & Lit Test Suites](#6-working-with-conformance--lit-test-suites)
 7. [Contributor Compliance Checklist & Troubleshooting](#7-contributor-compliance-checklist--troubleshooting)
 8. [User-Facing & Developer CLIs (`rook`, `rook-fc1`, & `rook-bench`)](#8-user-facing--developer-clis-rook-rook-fc1--rook-bench)
+9. [Windows & MSVC Guide (`x64` & `ARM64`, PGO, `.pdb`, & `.natvis`)](#9-windows--msvc-guide-x64--arm64-pgo-pdb--natvis)
 
 ---
 
@@ -47,7 +48,7 @@ This guide covers everything you can build, run, embed, test, and verify with **
 ### Optional Tools & Platform Notes
 
 - **GNU `Rscript` is NOT required** to build Rook or run `cargo test --workspace`—all conformance, lit, oracle, and unit tests execute 100% offline. External `Rscript --vanilla` is only needed if you explicitly instantiate `rook_oracle::RscriptOracle` offline to freeze new clean-room golden snapshots.
-- **Supported Test Platforms**: Linux and macOS (Unix-like systems). Three tooling integration test suites (`rook-doc-check`, `rook-cran-harvest`, `rook-oracle`) use `std::os::unix::fs::PermissionsExt` to test unreadable-directory I/O error branches, and `rook-lit` invokes POSIX `sh -c` by default.
+- **Supported Test & Build Platforms**: Linux (`x86_64`, `aarch64`), macOS (`aarch64`, `x86_64`), and Windows `MSVC` (`x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`). All 22 workspace crates and all 215+ `rook-lit` conformance & IR suites execute natively on Windows, Linux, and macOS with zero excluded crates and zero `/bin/sh` requirements.
 - **Git Safety Interlock**: The local `.git/hooks/pre-push` hook intentionally blocks `git push` with exit code `1`. Never push automatically from tooling scripts.
 
 ---
@@ -717,11 +718,12 @@ pub fn checked_add_offset(lhs: u32, rhs: u32) -> RookResult<u32> {
 
 | Command | Purpose |
 | :--- | :--- |
-| `rook build <file.R> -o <bin> [-O0\|-O1\|-O2\|-O3]` | AOT compile R source through MLIR/LLVM into a standalone native executable. |
-| `rook run <file.R> [-- args...]` | Compile and execute R source in-process via the JIT/evaluator pipeline. |
+| `rook build <file.R> -o <bin> [-O0..-O3] [--target <triple>] [--target-cpu <cpu>] [--msvc-crt <md\|mt>]` | AOT compile R source through MLIR/LLVM into a native executable (fused in-process `rook_driver.dll`/`.so`/`.dylib` or standalone). |
+| `rook run <file.R> [-O0..-O3] [--target <triple>] [--target-cpu <cpu>] [-- args...]` | Compile and execute R source in-process via the JIT/evaluator pipeline. |
 | `rook check <file.R>` | Fast static syntax, lexical scope, purity, and type/shape lattice diagnostics. |
-| `rook fmt [--write] <file.R>` | Canonical minimal-parenthesis R source formatting powered by `rook-unparser`. |
-| `rook repl` | Interactive REPL maintaining a persistent `.GlobalEnv` across inputs. |
+| `rook fmt [--write\|--check] <file.R>` | Canonical minimal-parenthesis R source formatting powered by `rook-unparser`. |
+| `rook repl [-O0..-O3]` | Interactive REPL maintaining a persistent `.GlobalEnv` across inputs. |
+| `rook --version` / `rook -V` | Print compiler version, host triple, and active SIMD vector lane configuration. |
 
 ### Developer Frontend Driver (`rook-fc1`)
 
@@ -744,6 +746,15 @@ cargo run --locked -p rook-bench -- run-all
 # Differential compile/run/RSS/size comparison against official GNU R 4.x (`compiler::cmpfile`)
 # via `hyperfine`, surgically updating the live table in `BENCHMARKS.md`:
 ./benches/run_benchmarks.sh [--warmup <N>] [--runs <N>] [--filter <substr>]
+# On Windows PowerShell:
+.\benches\run_benchmarks.ps1 [--warmup <N>] [--runs <N>] [--filter <substr>]
+
+# Multi-stage LLVM Profile-Guided Optimization (PGO) corpus training & profile merge:
+cargo run --release --locked -p rook-bench -- pgo-train \
+  --rook-bin target/x86_64-pc-windows-msvc/dist/rook.exe \
+  --rook-fc1-bin target/x86_64-pc-windows-msvc/dist/rook-fc1.exe \
+  --profraw-dir target/pgo-profiles \
+  --merged-out target/pgo-profiles/merged.profdata
 
 # Or invoke `rook-bench compare` directly with explicit paths:
 cargo run --release --locked -p rook-bench -- compare \
@@ -753,4 +764,41 @@ cargo run --release --locked -p rook-bench -- compare \
   --warmup 2 --runs 5
 ```
 
-`run-all` executes all 7 `.R` suites in [`benches/`](benches) via `rook-lit` `FileCheck` and verifies `-O0` vs `-O3` elemental kernel fusion, zero-allocation `CompactSeqDesc` ranges, zero-copy single-owner COW updates, and `<4 x double>` SIMD LLVM vectorization. `compare` (wrapped by [`benches/run_benchmarks.sh`](benches/run_benchmarks.sh)) verifies byte-exact `stdout` parity across official GNU R `4.x` (`compiler::cmpfile(..., options = list(optimize = 3L))` + `compiler::loadcmp(...)`), `rook build -O2`, and `rook build -O3` before measuring warm compile/run latencies and Peak `RSS` via `hyperfine` into [`BENCHMARKS.md`](BENCHMARKS.md).
+`run-all` executes all 7 `.R` suites in [`benches/`](benches) via `rook-lit` `FileCheck` and verifies `-O0` vs `-O3` elemental kernel fusion, zero-allocation `CompactSeqDesc` ranges, zero-copy single-owner COW updates, and `<4 x double>` SIMD LLVM vectorization. `compare` (wrapped by [`benches/run_benchmarks.sh`](benches/run_benchmarks.sh) and [`benches/run_benchmarks.ps1`](benches/run_benchmarks.ps1)) verifies byte-exact `stdout` parity across official GNU R `4.x` (`compiler::cmpfile(..., options = list(optimize = 3L))` + `compiler::loadcmp(...)`), `rook build -O2`, and `rook build -O3` before measuring warm compile/run latencies and Peak `RSS` via `hyperfine` into [`BENCHMARKS.md`](BENCHMARKS.md).
+
+---
+
+## 9. Windows & MSVC Guide (`x64` & `ARM64`, PGO, `.pdb`, & `.natvis`)
+
+### Installing from GitHub Releases (PowerShell)
+
+```powershell
+$Tag = "v0.1.0"
+$Target = "x86_64-pc-windows-msvc" # or "aarch64-pc-windows-msvc"
+Invoke-WebRequest -Uri "https://github.com/SamuelMarks/rook/releases/download/$Tag/rook-$Tag-$Target.zip" -OutFile "rook.zip"
+Invoke-WebRequest -Uri "https://github.com/SamuelMarks/rook/releases/download/$Tag/SHA256SUMS.txt" -OutFile "SHA256SUMS.txt"
+
+# Verify SHA-256 checksum and cryptographic SLSA build provenance
+Get-FileHash -Algorithm SHA256 .\rook.zip
+gh attestation verify .\rook.zip --repo SamuelMarks/rook
+
+Expand-Archive -Path .\rook.zip -DestinationPath C:\Tools\rook
+$env:PATH = "C:\Tools\rook\rook-$Tag-$Target\bin;$env:PATH"
+rook.exe --version
+```
+
+### Visual Studio, LLVM/`clang-cl`/`lld-link`, & Target/CRT Selection
+
+- **Zero-`vcvarsall.bat` Discovery**: `rook-codegen::msvc` automatically queries `vswhere.exe` and scans Visual Studio 2022/2026 (`VC\Tools\MSVC` + bundled `VC\Tools\Llvm\{x64,ARM64}\bin`), standalone `C:\Program Files\LLVM\bin`, and `Windows Kits\10` (`ucrt`, `um`, `shared`), synthesizing `INCLUDE` and `LIB` automatically from any plain PowerShell or `cmd.exe` terminal. Override the C/IR compiler driver explicitly with `ROOK_CC=clang-cl` or `ROOK_CC=C:\Path\To\clang.exe`.
+- **Microarchitecture & CRT Flags**:
+  ```powershell
+  # Emit AVX2 + FMA 4-lane f64 SIMD (x86-64-v3) with dynamic UCRT (/MD, default):
+  rook.exe build -O3 --target x86_64-pc-windows-msvc --target-cpu x86-64-v3 app.R -o app.exe
+
+  # Emit AVX-512 8-lane f64 SIMD (x86-64-v4) with static CRT (/MT):
+  rook.exe build -O3 --target x86_64-pc-windows-msvc --target-cpu x86-64-v4 --msvc-crt mt app.R -o app_static.exe
+
+  # Target Windows 11 on ARM (Snapdragon X / Oryon NEON):
+  rook.exe build -O3 --target aarch64-pc-windows-msvc --target-cpu oryon-1 app.R -o app_arm64.exe
+  ```
+- **Visual Studio & WinDbg Debugging (`.pdb` + `rook.natvis`)**: Extract `rook-<tag>-<target>-pdb.zip` alongside `bin\rook.exe` and `bin\rook_driver.dll`. Both embedded `#![debugger_visualizer]` directives and [`share/natvis/rook.natvis`](share/natvis/rook.natvis) render `RDouble` (`NA_real_` vs `NaN` vs `f64`), `RInteger` (`NA_integer_`), `RLogical`, `Sexp`, `VecHeader`, `RefCountWord`, and `Span` directly in Visual Studio Watch windows and WinDbg (`dx`).

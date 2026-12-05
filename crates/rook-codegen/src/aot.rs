@@ -4,9 +4,14 @@
 //! Translates [`MlirModule`] to LLVM IR (`.ll`) and drives host `clang` / LLVM target code generation
 //! across `-O0`..`-O3` behind an injectable [`LlvmToolDriver`] trait for deterministic testing.
 
-use crate::context::{CodegenContext, OptLevel, TargetConfig, codegen_err};
+use crate::context::{CodegenContext, HostArch, HostOs, OptLevel, TargetConfig, codegen_err};
 use crate::llvm_ir::translate_mlir_to_llvm_ir;
 use crate::mlir::MlirModule;
+use crate::msvc::{
+    MsvcProbePort, OsMsvcProbe, PeLinkerKind, ResolvedWindowsToolchain, WindowsCompilerKind,
+    resolve_windows_toolchain,
+};
+use crate::target_spec::MsvcArch;
 use core::fmt::Write as _;
 use rook_error::RookResult;
 use std::fs;
@@ -24,7 +29,7 @@ pub enum LinkerStripPolicy {
     MachODeadStrip,
     /// Linux and BSD ELF targets (`*-linux-*` / `*-freebsd*` / `*-elf*`): `-Wl,--gc-sections` and `-lm`.
     ElfGcSections,
-    /// Windows PE/COFF or freestanding targets (`*-windows-*`): no `-Wl` dead-strip or `-lm` flag.
+    /// Windows `PE`/`COFF` `MSVC` targets (`*-windows-*`): `-Xlinker /OPT:REF,ICF,INCREMENTAL:NO,BREPRO` and no `-lm`.
     PeOrDefault,
 }
 
@@ -48,19 +53,46 @@ impl LinkerStripPolicy {
         }
     }
 
-    /// Returns platform dead-symbol stripping linker flags enabled when `opt >= OptLevel::O2`.
+    /// Returns platform dead-symbol stripping and identical-COMDAT-folding linker flags enabled when `opt >= OptLevel::O2`.
     ///
     /// # Arguments
     /// * `opt` - Optimization level (`-O0`..`-O3`).
     ///
     /// # Returns
-    /// `&["-Wl,-dead_strip"]` on Mach-O (`-O2`/`-O3`), `&["-Wl,--gc-sections"]` on ELF (`-O2`/`-O3`), or `&[]`.
+    /// Mach-O `-Wl,-dead_strip`, ELF `-Wl,--gc-sections`, or Windows `PE`/`COFF` `-Xlinker /OPT:REF /OPT:ICF /INCREMENTAL:NO /BREPRO` at `-O2`/`-O3`; `&[]` at `-O0`/`-O1`.
     #[must_use]
     pub const fn dead_strip_flags(self, opt: OptLevel) -> &'static [&'static str] {
         match (self, opt) {
             (Self::MachODeadStrip, OptLevel::O2 | OptLevel::O3) => &["-Wl,-dead_strip"],
             (Self::ElfGcSections, OptLevel::O2 | OptLevel::O3) => &["-Wl,--gc-sections"],
-            (Self::PeOrDefault, _) | (_, OptLevel::O0 | OptLevel::O1) => &[],
+            (Self::PeOrDefault, OptLevel::O2 | OptLevel::O3) => &[
+                "-Xlinker",
+                "/OPT:REF",
+                "-Xlinker",
+                "/OPT:ICF",
+                "-Xlinker",
+                "/INCREMENTAL:NO",
+                "-Xlinker",
+                "/BREPRO",
+            ],
+            (_, OptLevel::O0 | OptLevel::O1) => &[],
+        }
+    }
+
+    /// Returns frontend COMDAT / section-splitting flags enabling linker dead-stripping at `opt >= OptLevel::O2`.
+    ///
+    /// # Arguments
+    /// * `opt` - Optimization level (`-O0`..`-O3`).
+    ///
+    /// # Returns
+    /// `&["-ffunction-sections", "-fdata-sections"]` on `ELF` and `PE`/`COFF` at `-O2`/`-O3`, otherwise `&[]`.
+    #[must_use]
+    pub const fn section_split_flags(self, opt: OptLevel) -> &'static [&'static str] {
+        match (self, opt) {
+            (Self::ElfGcSections | Self::PeOrDefault, OptLevel::O2 | OptLevel::O3) => {
+                &["-ffunction-sections", "-fdata-sections"]
+            }
+            (Self::MachODeadStrip, _) | (_, OptLevel::O0 | OptLevel::O1) => &[],
         }
     }
 
@@ -136,16 +168,17 @@ pub fn resolve_clang_toolchain(
     (fallback_bin.to_path_buf(), Vec::new())
 }
 
-/// Locates `librook_driver` (`dylib` or `so`) beside `driver_bin` when present.
+/// Locates `rook-driver` shared library (`librook_driver.dylib`, `librook_driver.so`, or `rook_driver.dll`)
+/// beside `driver_bin` or in a sibling `../lib` release directory when present.
 ///
-/// Enables single-process AOT bundle execution without `pipe` or `execv`.
+/// Enables single-process fused AOT bundle execution without `pipe` or child process spawning.
 ///
 /// # Arguments
 /// * `driver_bin` - Optional path to the `rook` driver executable.
 /// * `policy` - Target [`LinkerStripPolicy`].
 ///
 /// # Returns
-/// `Some(shared_lib_dir)` when a matching `librook_driver` shared library exists next to `driver_bin`.
+/// `Some(shared_lib_dir)` when a matching `rook_driver` shared library exists next to `driver_bin` or in `../lib`.
 #[must_use]
 pub fn locate_driver_shared_lib_dir(
     driver_bin: Option<&Path>,
@@ -156,12 +189,16 @@ pub fn locate_driver_shared_lib_dir(
     let filename = match policy {
         LinkerStripPolicy::MachODeadStrip => "librook_driver.dylib",
         LinkerStripPolicy::ElfGcSections => "librook_driver.so",
-        LinkerStripPolicy::PeOrDefault => return None,
+        LinkerStripPolicy::PeOrDefault => "rook_driver.dll",
     };
-    parent
-        .join(filename)
-        .is_file()
-        .then(|| parent.to_path_buf())
+    if parent.join(filename).is_file() {
+        return Some(parent.to_path_buf());
+    }
+    let sibling_lib = parent
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|root| root.join("lib"))?;
+    sibling_lib.join(filename).is_file().then_some(sibling_lib)
 }
 
 /// Pluggable external LLVM/Clang toolchain runner used by [`AotCompiler`].
@@ -247,22 +284,27 @@ fn cleanup_temp_files(paths: &[PathBuf]) {
     }
 }
 
-/// Production [`LlvmToolDriver`] backed by host `clang`.
+/// Production [`LlvmToolDriver`] backed by host `clang` / `clang-cl` and `MSVC` SDK discovery.
 #[derive(Debug, Clone)]
 pub struct ClangToolDriver {
-    /// Executable name or path of `clang`.
+    /// Executable name or path of `clang` / `clang-cl`.
     pub clang_bin: PathBuf,
     /// Scratch directory for temporary `.ll` / `.c` translation units.
     pub temp_dir: PathBuf,
-    /// Additional driver arguments (e.g., `["-isysroot", "<sdk>"]` when bypassing `xcrun`).
+    /// Additional driver arguments (e.g., `["-isysroot", "<sdk>"]` on macOS or `["--driver-mode=gcc"]` for `clang-cl`).
     pub extra_args: Vec<String>,
+    /// Synthesized environment variable overrides (e.g., `INCLUDE` and `LIB` from [`crate::msvc::MsvcSdkLayout`]).
+    pub env_overrides: Vec<(String, String)>,
+    /// When `true`, passes `-fuse-ld=lld` on Windows `PE`/`COFF` link invocations.
+    pub prefer_lld_link: bool,
 }
 
 impl Default for ClangToolDriver {
-    /// Constructs a [`ClangToolDriver`] resolving direct Xcode/CLT `clang` when present or `"clang"` on `PATH`.
+    /// Constructs a [`ClangToolDriver`] resolving Xcode/CLT `clang` on macOS, Visual Studio / LLVM
+    /// `clang` + Windows SDK on Windows, or `"clang"` on `PATH`.
     ///
     /// # Returns
-    /// Default [`ClangToolDriver`].
+    /// Host-configured [`ClangToolDriver`].
     fn default() -> Self {
         let candidates = [
             (
@@ -278,12 +320,12 @@ impl Default for ClangToolDriver {
                 Path::new("/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"),
             ),
         ];
-        let (clang_bin, extra_args) = resolve_clang_toolchain(Path::new("clang"), &candidates);
-        Self {
-            clang_bin,
-            temp_dir: std::env::temp_dir(),
-            extra_args,
-        }
+        Self::for_host_platform(
+            HostOs::from_env_os(std::env::consts::OS),
+            HostArch::from_env_arch(std::env::consts::ARCH),
+            &OsMsvcProbe,
+            &candidates,
+        )
     }
 }
 
@@ -302,6 +344,70 @@ impl ClangToolDriver {
             clang_bin,
             temp_dir,
             extra_args: Vec::new(),
+            env_overrides: Vec::new(),
+            prefer_lld_link: false,
+        }
+    }
+
+    /// Resolves a [`ClangToolDriver`] for `(os, arch)` via `probe` with zero `#[cfg]` branches.
+    ///
+    /// # Arguments
+    /// * `os` - Target/host [`HostOs`].
+    /// * `arch` - Target/host [`HostArch`].
+    /// * `probe` - [`MsvcProbePort`] used when `os == HostOs::Windows`.
+    /// * `macos_candidates` - Ordered `(clang_bin, sdk_dir)` pairs probed on non-Windows hosts.
+    ///
+    /// # Returns
+    /// Configured [`ClangToolDriver`].
+    #[must_use]
+    pub fn for_host_platform(
+        os: HostOs,
+        arch: HostArch,
+        probe: &dyn MsvcProbePort,
+        macos_candidates: &[(&Path, &Path)],
+    ) -> Self {
+        if os == HostOs::Windows {
+            let msvc_arch = match arch {
+                HostArch::Aarch64 => MsvcArch::Arm64,
+                HostArch::X86_64 => MsvcArch::X64,
+            };
+            if let Ok(ResolvedWindowsToolchain {
+                kind,
+                compiler_bin,
+                linker_kind,
+                linker_bin: _,
+                sdk,
+            }) = resolve_windows_toolchain(msvc_arch, probe)
+                && kind != WindowsCompilerKind::MsvcClExe
+            {
+                let extra_args = if kind == WindowsCompilerKind::ClangClDriver {
+                    vec!["--driver-mode=gcc".to_owned()]
+                } else {
+                    Vec::new()
+                };
+                let env_overrides = sdk.map_or_else(Vec::new, |layout| {
+                    layout.synthesized_env(
+                        probe.read_env("INCLUDE").as_deref(),
+                        probe.read_env("LIB").as_deref(),
+                    )
+                });
+                return Self {
+                    clang_bin: compiler_bin,
+                    temp_dir: std::env::temp_dir(),
+                    extra_args,
+                    env_overrides,
+                    prefer_lld_link: linker_kind == PeLinkerKind::LldLink,
+                };
+            }
+            return Self::with_binary_and_temp(PathBuf::from("clang"), std::env::temp_dir());
+        }
+        let (clang_bin, extra_args) = resolve_clang_toolchain(Path::new("clang"), macos_candidates);
+        Self {
+            clang_bin,
+            temp_dir: std::env::temp_dir(),
+            extra_args,
+            env_overrides: Vec::new(),
+            prefer_lld_link: false,
         }
     }
 
@@ -335,7 +441,11 @@ impl ClangToolDriver {
                 return Err(rook_error::RookError::from(err));
             }
         }
-        let output_res = Command::new(&self.clang_bin)
+        let mut cmd = Command::new(&self.clang_bin);
+        for (k, v) in &self.env_overrides {
+            cmd.env(k, v);
+        }
+        let output_res = cmd
             .args(&self.extra_args)
             .args(prefix_args)
             .args(&tmp_paths)
@@ -456,10 +566,16 @@ impl LlvmToolDriver for ClangToolDriver {
         let triple = extract_triple_from_ir(llvm_ir).unwrap_or(&host_triple);
         let policy = LinkerStripPolicy::for_target_triple(triple);
         let mut prefix_args = vec![opt.as_clang_flag(), "-Wno-override-module"];
+        prefix_args.extend_from_slice(policy.section_split_flags(opt));
+        if policy == LinkerStripPolicy::PeOrDefault && self.prefer_lld_link {
+            prefix_args.push("-fuse-ld=lld");
+        }
         prefix_args.extend_from_slice(policy.dead_strip_flags(opt));
 
         let mut owned_link_flags: Vec<String> = Vec::new();
-        if let Some(link_dir) = extract_link_dir_from_ir(llvm_ir) {
+        if policy != LinkerStripPolicy::PeOrDefault
+            && let Some(link_dir) = extract_link_dir_from_ir(llvm_ir)
+        {
             owned_link_flags.push(format!("-L{link_dir}"));
             owned_link_flags.push(format!("-Wl,-rpath,{link_dir}"));
             owned_link_flags.push("-lrook_driver".to_owned());
@@ -577,7 +693,11 @@ impl<'a> AotCompiler<'a> {
         let ll = self.emit_llvm_ir(module)?;
         let policy = LinkerStripPolicy::for_target_triple(&self.ctx.target.triple);
         if let Some(link_dir) = locate_driver_shared_lib_dir(runtime_driver_bin, policy) {
-            let fused_ll = build_self_contained_driver_ll(&ll, bundle_bytes, &link_dir);
+            let fused_ll = if policy == LinkerStripPolicy::PeOrDefault {
+                build_pe_inproc_driver_ll(&ll, bundle_bytes, &link_dir)
+            } else {
+                build_self_contained_driver_ll(&ll, bundle_bytes, &link_dir)
+            };
             return self.driver.compile_ir_and_link_executable(
                 &fused_ll,
                 "",
@@ -597,23 +717,14 @@ impl<'a> AotCompiler<'a> {
     }
 }
 
-/// Builds a single-unit LLVM IR module embedding `@ROOK_BUNDLE` and in-process `@main`.
+/// Emits the internalized LLVM IR module body and `@ROOK_BUNDLE` byte constant shared by Unix
+/// and Windows `PE`/`COFF` fused in-process launchers.
 ///
 /// # Arguments
-/// * `llvm_ir` - Emitted `.ll` module text.
+/// * `out` - Destination `.ll` string buffer.
+/// * `llvm_ir` - Source `.ll` module text.
 /// * `bundle_bytes` - Serialized `ROOKAOT\x01` bundle bytes.
-/// * `link_dir` - Directory containing `librook_driver`.
-///
-/// # Returns
-/// Self-contained `.ll` module text with `@main`.
-#[must_use]
-pub fn build_self_contained_driver_ll(
-    llvm_ir: &str,
-    bundle_bytes: &[u8],
-    link_dir: &Path,
-) -> String {
-    let mut out = String::new();
-    let _ = writeln!(out, "; rook-link-dir: {}", link_dir.display());
+fn emit_internalized_bundle_ir(out: &mut String, llvm_ir: &str, bundle_bytes: &[u8]) {
     for line in llvm_ir.lines() {
         if let Some(rest) = line.strip_prefix("declare ") {
             let (ret_part, after_at) = rest.split_once('@').unwrap_or(("void", ""));
@@ -649,6 +760,26 @@ pub fn build_self_contained_driver_ll(
         "@ROOK_BUNDLE = private unnamed_addr constant [{arr_len} x i8] [{}], align 1",
         elems.join(", ")
     );
+}
+
+/// Builds a single-unit Unix (`Mach-O` / `ELF`) LLVM IR module embedding `@ROOK_BUNDLE` and in-process `@main`.
+///
+/// # Arguments
+/// * `llvm_ir` - Emitted `.ll` module text.
+/// * `bundle_bytes` - Serialized `ROOKAOT\x01` bundle bytes.
+/// * `link_dir` - Directory containing `librook_driver.{dylib,so}`.
+///
+/// # Returns
+/// Self-contained `.ll` module text with `@main`.
+#[must_use]
+pub fn build_self_contained_driver_ll(
+    llvm_ir: &str,
+    bundle_bytes: &[u8],
+    link_dir: &Path,
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "; rook-link-dir: {}", link_dir.display());
+    emit_internalized_bundle_ir(&mut out, llvm_ir, bundle_bytes);
     let _ = writeln!(
         out,
         "declare i32 @rook_driver_exec_bundle_c(ptr, i64, i32, ptr)"
@@ -662,6 +793,144 @@ pub fn build_self_contained_driver_ll(
     );
     let _ = writeln!(out, "  ret i32 %rc");
     let _ = writeln!(out, "}}");
+    out
+}
+
+/// Formats a UTF-16LE NUL-terminated `[N x i16]` LLVM IR constant array for Win32 wide APIs.
+///
+/// # Arguments
+/// * `sym` - Global constant symbol name (e.g., `"@ROOK_DLL_PATH_W"`).
+/// * `text` - UTF-8 text to encode as UTF-16LE + trailing `0`.
+///
+/// # Returns
+/// Tuple `(array_len, llvm_ir_global_decl)`.
+#[must_use]
+fn format_utf16_global_ir(sym: &str, text: &str) -> String {
+    let units: Vec<u16> = text.encode_utf16().chain(core::iter::once(0_u16)).collect();
+    let len = units.len();
+    let csv = units
+        .iter()
+        .map(|u| format!("i16 {u}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{sym} = private unnamed_addr constant [{len} x i16] [{csv}], align 2")
+}
+
+/// Builds a single-unit Windows `PE`/`COFF` LLVM IR module executing `@ROOK_BUNDLE` in-process via
+/// Win32 `LoadLibraryExW` + `GetProcAddress("rook_driver_exec_bundle_c")`.
+///
+/// Eliminates `CreateProcessW` and `_pipe` overhead on Windows without requiring `rook_driver.dll`
+/// to reside in the output `.exe`'s directory or global `PATH`.
+///
+/// # Arguments
+/// * `llvm_ir` - Emitted `.ll` module text.
+/// * `bundle_bytes` - Serialized `ROOKAOT\x01` bundle bytes.
+/// * `link_dir` - Directory containing `rook_driver.dll`.
+///
+/// # Returns
+/// Self-contained `PE`/`COFF` `.ll` module text with `@main`.
+#[must_use]
+pub fn build_pe_inproc_driver_ll(llvm_ir: &str, bundle_bytes: &[u8], link_dir: &Path) -> String {
+    let mut out = String::new();
+    let dll_full = link_dir.join("rook_driver.dll");
+    let _ = writeln!(out, "; rook-pe-dll: {}", dll_full.display());
+    emit_internalized_bundle_ir(&mut out, llvm_ir, bundle_bytes);
+    let _ = writeln!(
+        out,
+        "{}",
+        format_utf16_global_ir("@ROOK_DLL_PATH_W", &dll_full.to_string_lossy())
+    );
+    let _ = writeln!(
+        out,
+        "{}",
+        format_utf16_global_ir("@ROOK_DLL_LOCAL_W", "rook_driver.dll")
+    );
+    let _ = writeln!(
+        out,
+        "@ROOK_EXEC_SYM = private unnamed_addr constant [26 x i8] c\"rook_driver_exec_bundle_c\\00\", align 1"
+    );
+    let _ = writeln!(out, "declare dllimport ptr @LoadLibraryExW(ptr, ptr, i32)");
+    let _ = writeln!(out, "declare dllimport ptr @GetProcAddress(ptr, ptr)");
+    let _ = writeln!(out, "define i32 @main(i32 %argc, ptr %argv) {{");
+    let _ = writeln!(out, "entry:");
+    // 0x00001100 = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
+    let _ = writeln!(
+        out,
+        "  %h0 = call ptr @LoadLibraryExW(ptr @ROOK_DLL_PATH_W, ptr null, i32 4352)"
+    );
+    let _ = writeln!(out, "  %ok0 = icmp ne ptr %h0, null");
+    let _ = writeln!(out, "  br i1 %ok0, label %resolve_h0, label %try_local");
+    let _ = writeln!(out, "try_local:");
+    let _ = writeln!(
+        out,
+        "  %h1 = call ptr @LoadLibraryExW(ptr @ROOK_DLL_LOCAL_W, ptr null, i32 0)"
+    );
+    let _ = writeln!(out, "  %ok1 = icmp ne ptr %h1, null");
+    let _ = writeln!(out, "  br i1 %ok1, label %resolve_h1, label %dll_fail");
+    let _ = writeln!(out, "resolve_h0:");
+    let _ = writeln!(out, "  br label %resolve_sym");
+    let _ = writeln!(out, "resolve_h1:");
+    let _ = writeln!(out, "  br label %resolve_sym");
+    let _ = writeln!(out, "resolve_sym:");
+    let _ = writeln!(
+        out,
+        "  %hmod = phi ptr [ %h0, %resolve_h0 ], [ %h1, %resolve_h1 ]"
+    );
+    let _ = writeln!(
+        out,
+        "  %fn = call ptr @GetProcAddress(ptr %hmod, ptr @ROOK_EXEC_SYM)"
+    );
+    let _ = writeln!(out, "  %ok_fn = icmp ne ptr %fn, null");
+    let _ = writeln!(out, "  br i1 %ok_fn, label %run_inproc, label %dll_fail");
+    let _ = writeln!(out, "run_inproc:");
+    let _ = writeln!(
+        out,
+        "  %rc = call i32 %fn(ptr @ROOK_BUNDLE, i64 {}, i32 %argc, ptr %argv)",
+        bundle_bytes.len()
+    );
+    let _ = writeln!(out, "  ret i32 %rc");
+    let _ = writeln!(out, "dll_fail:");
+    let _ = writeln!(out, "  ret i32 127");
+    let _ = writeln!(out, "}}");
+    out
+}
+
+/// Quotes a single command-line argument according to Microsoft `CommandLineToArgvW` / `MSVCRT` rules.
+///
+/// # Arguments
+/// * `arg` - Raw command-line argument string.
+///
+/// # Returns
+/// Properly escaped argument token safe for Win32 `CreateProcessW` / `CreateProcessA` command lines.
+#[must_use]
+pub fn escape_win32_cmdline_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '\n', '\x0b', '"']) {
+        return arg.to_owned();
+    }
+    let mut out = String::with_capacity(arg.len().saturating_add(4));
+    out.push('"');
+    let mut backslashes: usize = 0;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes = backslashes.saturating_add(1);
+        } else if ch == '"' {
+            for _ in 0..backslashes.saturating_mul(2).saturating_add(1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..backslashes.saturating_mul(2) {
+        out.push('\\');
+    }
+    out.push('"');
     out
 }
 
@@ -702,14 +971,34 @@ fn generate_c_runtime_stub(
     c.push_str("#include <windows.h>\n");
     c.push_str("#include <stdint.h>\n");
     c.push_str("#include <stdlib.h>\n");
-    c.push_str("#include <fcntl.h>\n");
-    c.push_str("#include <io.h>\n");
-    c.push_str("#include <process.h>\n");
+    c.push_str("#include <string.h>\n");
+    c.push_str(
+        "static size_t rook_win32_quote_len(const char *s) { size_t n = strlen(s); return n * 2 + 4; }\n",
+    );
+    c.push_str("static char *rook_win32_append_arg(char *dst, const char *s) {\n");
+    c.push_str("  int need_q = (*s == '\\0');\n");
+    c.push_str(
+        "  for (const char *p = s; *p && !need_q; ++p) { if (*p == ' ' || *p == '\\t' || *p == '\\n' || *p == '\\v' || *p == '\"') need_q = 1; }\n",
+    );
+    c.push_str("  if (!need_q) { while (*s) *dst++ = *s++; return dst; }\n");
+    c.push_str("  *dst++ = '\"'; size_t bs = 0;\n");
+    c.push_str("  for (const char *p = s; *p; ++p) {\n");
+    c.push_str("    if (*p == '\\\\') { ++bs; }\n");
+    c.push_str(
+        "    else if (*p == '\"') { for (size_t k = 0; k < bs * 2 + 1; ++k) *dst++ = '\\\\'; *dst++ = '\"'; bs = 0; }\n",
+    );
+    c.push_str(
+        "    else { for (size_t k = 0; k < bs; ++k) *dst++ = '\\\\'; bs = 0; *dst++ = *p; }\n",
+    );
+    c.push_str("  }\n");
+    c.push_str("  for (size_t k = 0; k < bs * 2; ++k) *dst++ = '\\\\';\n");
+    c.push_str("  *dst++ = '\"'; return dst;\n");
+    c.push_str("}\n");
     c.push_str("#else\n");
     c.push_str("typedef __INT32_TYPE__ int32_t;\n");
     c.push_str("typedef __INT64_TYPE__ int64_t;\n");
     c.push_str("typedef __SIZE_TYPE__ size_t;\n");
-    c.push_str("typedef long ssize_t;\n");
+    c.push_str("typedef __INTPTR_TYPE__ ssize_t;\n");
     c.push_str("typedef int pid_t;\n");
     c.push_str("#define NULL ((void *)0)\n");
     c.push_str("extern void *calloc(size_t, size_t);\n");
@@ -802,32 +1091,53 @@ fn generate_c_runtime_stub(
         let opt_flag = opt.as_clang_flag();
         c.push_str("int main(int argc, char **argv) {\n");
         c.push_str("#ifdef _WIN32\n");
-        c.push_str("  int pfd[2];\n");
+        c.push_str("  SECURITY_ATTRIBUTES sa; sa.nLength = sizeof(sa); sa.lpSecurityDescriptor = NULL; sa.bInheritHandle = TRUE;\n");
+        c.push_str("  HANDLE hRead = NULL, hWrite = NULL;\n");
+        c.push_str("  if (!CreatePipe(&hRead, &hWrite, &sa, 0)) return 1;\n");
+        c.push_str("  SetHandleInformation(hWrite, HANDLE_FLAG_INHERIT, 0);\n");
+        let _ = writeln!(c, "  const char *drv_path = \"{escaped_drv}\";");
+        c.push_str("  size_t cmd_cap = rook_win32_quote_len(drv_path) + 64;\n");
         c.push_str(
-            "  if (_pipe(pfd, (unsigned int)(ROOK_BUNDLE_LEN + 256), _O_BINARY) != 0) return 1;\n",
+            "  for (int i = 1; i < argc; ++i) cmd_cap += rook_win32_quote_len(argv[i]) + 2;\n",
         );
-        c.push_str(
-            "  if (ROOK_BUNDLE_LEN > 0 && _write(pfd[1], ROOK_BUNDLE, (unsigned int)ROOK_BUNDLE_LEN) < 0) { _close(pfd[0]); _close(pfd[1]); return 1; }\n",
-        );
-        c.push_str("  _close(pfd[1]);\n");
-        c.push_str("  if (_dup2(pfd[0], 0) < 0) { _close(pfd[0]); return 1; }\n");
-        c.push_str("  _close(pfd[0]);\n");
-        c.push_str("  SetStdHandle(STD_INPUT_HANDLE, (HANDLE)_get_osfhandle(0));\n");
-        let _ = writeln!(c, "  char qdrv[] = \"\\\"{escaped_drv}\\\"\";");
-        c.push_str(
-            "  const char **nargv = (const char **)calloc((size_t)argc + 4, sizeof(const char *));\n",
-        );
-        c.push_str("  nargv[0] = qdrv;\n");
-        c.push_str("  nargv[1] = \"exec-bundle\";\n");
-        let _ = writeln!(c, "  nargv[2] = \"{opt_flag}\";");
-        c.push_str(
-            "  if (argc > 1) { nargv[3] = \"--\"; for (int i = 1; i < argc; ++i) nargv[i + 3] = argv[i]; }\n",
-        );
+        c.push_str("  char *cmdline = (char *)calloc(cmd_cap, 1);\n");
+        c.push_str("  if (!cmdline) { CloseHandle(hRead); CloseHandle(hWrite); return 1; }\n");
+        c.push_str("  char *cur = rook_win32_append_arg(cmdline, drv_path);\n");
         let _ = writeln!(
             c,
-            "  intptr_t rc = _spawnv(_P_WAIT, \"{escaped_drv}\", (const char *const *)nargv);"
+            "  const char *fixed_tail = \" exec-bundle {opt_flag}\"; memcpy(cur, fixed_tail, strlen(fixed_tail)); cur += strlen(fixed_tail);"
         );
-        c.push_str("  free((void *)nargv); return rc < 0 ? 127 : (int)rc;\n");
+        c.push_str("  if (argc > 1) {\n");
+        c.push_str("    memcpy(cur, \" --\", 3); cur += 3;\n");
+        c.push_str("    for (int i = 1; i < argc; ++i) { *cur++ = ' '; cur = rook_win32_append_arg(cur, argv[i]); }\n");
+        c.push_str("  }\n");
+        c.push_str("  *cur = '\\0';\n");
+        c.push_str("  STARTUPINFOA si; ZeroMemory(&si, sizeof(si)); si.cb = sizeof(si);\n");
+        c.push_str("  si.dwFlags = STARTF_USESTDHANDLES;\n");
+        c.push_str("  si.hStdInput = hRead;\n");
+        c.push_str("  si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);\n");
+        c.push_str("  si.hStdError = GetStdHandle(STD_ERROR_HANDLE);\n");
+        c.push_str("  PROCESS_INFORMATION pi; ZeroMemory(&pi, sizeof(pi));\n");
+        c.push_str("  BOOL ok = CreateProcessA(drv_path, cmdline, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);\n");
+        c.push_str("  free(cmdline);\n");
+        c.push_str("  CloseHandle(hRead);\n");
+        c.push_str("  if (!ok) { CloseHandle(hWrite); return 127; }\n");
+        c.push_str("  size_t off = 0;\n");
+        c.push_str("  while (off < ROOK_BUNDLE_LEN) {\n");
+        c.push_str("    size_t rem = ROOK_BUNDLE_LEN - off;\n");
+        c.push_str("    DWORD chunk = (DWORD)(rem > 65536u ? 65536u : rem);\n");
+        c.push_str("    DWORD nw = 0;\n");
+        c.push_str(
+            "    if (!WriteFile(hWrite, ROOK_BUNDLE + off, chunk, &nw, NULL) || nw == 0) break;\n",
+        );
+        c.push_str("    off += (size_t)nw;\n");
+        c.push_str("  }\n");
+        c.push_str("  CloseHandle(hWrite);\n");
+        c.push_str("  WaitForSingleObject(pi.hProcess, INFINITE);\n");
+        c.push_str("  DWORD exit_code = 1;\n");
+        c.push_str("  GetExitCodeProcess(pi.hProcess, &exit_code);\n");
+        c.push_str("  CloseHandle(pi.hProcess); CloseHandle(pi.hThread);\n");
+        c.push_str("  return (int)exit_code;\n");
         c.push_str("#else\n");
         c.push_str("  int pfd[2];\n");
         c.push_str("  if (pipe(pfd) != 0) return 1;\n");

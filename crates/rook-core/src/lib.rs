@@ -8,6 +8,8 @@
 //! - Compiler pipeline typestate markers (`Unresolved`/`Resolved`, `Unverified`/`Verified`) and
 //!   Copy-On-Modify reference-count ownership state machine (`RefState`) ([`typestate`]).
 
+#![debugger_visualizer(natvis_file = "../../../share/natvis/rook.natvis")]
+
 /// Strongly-typed compiler identifiers, array ranks, and dimension extents.
 pub mod ids;
 /// Strongly-typed clean-room R scalar domains and checked operations.

@@ -3,11 +3,32 @@
 
 use rook_error::{RookError, RookResult, ensure};
 use rook_oracle::{
-    GeneratedExpr, OracleBackend, OracleObservation, RBinOp, RscriptOracle, SplitMix64,
-    freeze_golden_lit_test, generate_golden_batch, parse_oracle_wire, synthesize_expr,
+    GeneratedExpr, OracleBackend, OracleObservation, OsRscriptRunner, RBinOp, RscriptOracle,
+    RscriptRunner, SplitMix64, freeze_golden_lit_test, generate_golden_batch, parse_oracle_wire,
+    synthesize_expr,
 };
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// Cross-platform [`RscriptRunner`] stub returning canned wire output.
+struct CannedRscriptRunner;
+
+impl RscriptRunner for CannedRscriptRunner {
+    /// Returns a valid `OK|double|3.5` wire frame.
+    ///
+    /// # Arguments
+    /// * `_binary` - Ignored executable path.
+    /// * `_args` - Ignored CLI arguments.
+    ///
+    /// # Returns
+    /// Canned `(true, "OK|double|3.5", "")` tuple.
+    ///
+    /// # Errors
+    /// Never fails.
+    fn run(&self, _binary: &Path, _args: &[&str]) -> RookResult<(bool, String, String)> {
+        Ok((true, "OK|double|3.5".to_owned(), String::new()))
+    }
+}
 
 /// Deterministic in-memory [`OracleBackend`] used for fast, offline coverage tests.
 struct MockOracle {
@@ -154,25 +175,23 @@ fn wire_parser_batch_freezer_and_rscript_subprocess() -> RookResult<()> {
         "dir-at-target-file Io error",
     )?;
 
-    // Exercise `RscriptOracle` subprocess paths using portable POSIX scripts + missing binary.
-    let fake_ok = base.join("fake_rscript_ok.sh");
-    let lf = char::from(0x0A);
-    fs::write(&fake_ok, format!("#!/bin/sh{lf}printf 'OK|double|3.5'{lf}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(&fake_ok, fs::Permissions::from_mode(0o755))?;
-    }
-    let oracle_ok = RscriptOracle::new(fake_ok);
+    // Exercise `OsRscriptRunner` and `RscriptOracle` across Windows, Linux, and macOS without `/bin/sh`.
+    let (rustc_ok, rustc_ver, _) = OsRscriptRunner.run(Path::new("rustc"), &["--version"])?;
     ensure(
-        matches!(
-            oracle_ok.observe("1.5 + 2.0")?,
-            OracleObservation::Value { .. }
-        ),
-        "fake Rscript ok",
+        rustc_ok && rustc_ver.contains("rustc"),
+        "OsRscriptRunner ok",
     )?;
 
-    let fake_fail = RscriptOracle::new(PathBuf::from("false"));
+    let oracle_ok = RscriptOracle::new(PathBuf::from("Rscript"));
+    ensure(
+        matches!(
+            oracle_ok.observe_with_runner("1.5 + 2.0", &CannedRscriptRunner)?,
+            OracleObservation::Value { .. }
+        ),
+        "RscriptOracle observe_with_runner ok",
+    )?;
+
+    let fake_fail = RscriptOracle::new(PathBuf::from("rustc"));
     ensure(
         matches!(
             fake_fail.observe("1"),

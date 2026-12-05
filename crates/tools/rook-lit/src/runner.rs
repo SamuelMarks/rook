@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //! Parallel sandboxed `lit` test runner with `%rook`, `%rook_fc1`, `%s`, and `%t` substitutions.
 //!
-//! Mirrors `llvm-project/flang/test/lit.cfg.py`, running `RUN:` shell lines inside
-//! isolated per-test temporary sandboxes with deterministic `rayon` parallelism.
+//! Provides a pure-Rust cross-platform `InternalCrossPlatform` `RUN:` command parser and executor
+//! (handling `&&` chaining, quoted paths with spaces, Windows backslashes, built-ins, timeouts, and
+//! `CRLF` -> `LF` output normalization) alongside optional `ExternalShell` execution.
 
 use crate::directives::parse_lit_directives;
 use crate::filecheck::verify_filecheck;
@@ -14,7 +15,32 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Configuration governing binary substitutions, sandboxes, shell, and timeouts for `rook-lit`.
+/// Execution backend mode for `RUN:` directives in [`LitConfig`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LitRunnerMode {
+    /// Pure-Rust cross-platform command tokenizer, built-in evaluator, and direct process spawner.
+    InternalCrossPlatform,
+    /// External shell executable invoked as `<program> <flag> <expanded_cmd>`.
+    ExternalShell {
+        /// Shell binary path or name (e.g., `"sh"` or `"cmd"`).
+        program: String,
+        /// Command-string switch passed before the expanded command (e.g., `"-c"` or `"/C"`).
+        flag: String,
+    },
+}
+
+/// Lexer quote state used by [`tokenize_lit_argv`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuoteState {
+    /// Outside quotes.
+    Unquoted,
+    /// Inside `'...'` single quotes.
+    Single,
+    /// Inside `"..."` double quotes.
+    Double,
+}
+
+/// Configuration governing binary substitutions, sandboxes, runner mode, and timeouts for `rook-lit`.
 #[derive(Debug, Clone)]
 pub struct LitConfig {
     /// Path substituted for `%rook`.
@@ -23,14 +49,14 @@ pub struct LitConfig {
     pub rook_fc1_bin: PathBuf,
     /// Parent directory under which isolated `%t` sandboxes are created.
     pub sandbox_root: PathBuf,
-    /// Shell executable invoked with `-c` for `RUN:` commands (typically `"sh"`).
-    pub shell_bin: String,
+    /// Execution backend mode (`InternalCrossPlatform` by default).
+    pub runner_mode: LitRunnerMode,
     /// Maximum wall-clock duration permitted for each `RUN:` command.
     pub timeout: Duration,
 }
 
 impl LitConfig {
-    /// Constructs a [`LitConfig`] using POSIX `"sh"` as the command runner.
+    /// Constructs a [`LitConfig`] using [`LitRunnerMode::InternalCrossPlatform`].
     ///
     /// # Arguments
     /// * `rook_bin` - Path substituted for `%rook`.
@@ -41,7 +67,7 @@ impl LitConfig {
     /// # Returns
     /// Configured [`LitConfig`].
     #[must_use]
-    pub fn new(
+    pub const fn new(
         rook_bin: PathBuf,
         rook_fc1_bin: PathBuf,
         sandbox_root: PathBuf,
@@ -51,9 +77,25 @@ impl LitConfig {
             rook_bin,
             rook_fc1_bin,
             sandbox_root,
-            shell_bin: "sh".to_owned(),
+            runner_mode: LitRunnerMode::InternalCrossPlatform,
             timeout,
         }
+    }
+
+    /// Returns a copy of `self` configured to execute commands via `shell_bin -c`.
+    ///
+    /// # Arguments
+    /// * `shell_bin` - External shell program path or name.
+    ///
+    /// # Returns
+    /// Updated [`LitConfig`].
+    #[must_use]
+    pub fn with_external_shell(mut self, shell_bin: impl Into<String>) -> Self {
+        self.runner_mode = LitRunnerMode::ExternalShell {
+            program: shell_bin.into(),
+            flag: "-c".to_owned(),
+        };
+        self
     }
 }
 
@@ -84,18 +126,30 @@ pub struct LitSuiteReport {
     pub failures: Vec<(PathBuf, String)>,
 }
 
-/// Expands `%rook_fc1`, `%rook`, `%s`, and `%t` substitutions in a `RUN:` command string.
+/// Normalizes Windows `\r\n` (`CRLF`) sequences to `\n` (`LF`) before `FileCheck` verification.
+///
+/// # Arguments
+/// * `raw` - Raw captured child stdout/stderr text.
+///
+/// # Returns
+/// `LF`-normalized `String`.
+#[must_use]
+pub fn normalize_lit_output(raw: &str) -> String {
+    raw.replace("\r\n", "\n")
+}
+
+/// Expands `%rook_fc1`, `%rook`, `%s`, and `%t` substitutions in a string or single token.
 ///
 /// Note: `%rook_fc1` is expanded before `%rook` so `%rook` never corrupts `%rook_fc1`.
 ///
 /// # Arguments
-/// * `raw_cmd` - Unexpanded `RUN:` command string.
+/// * `raw_cmd` - Unexpanded `RUN:` command or token string.
 /// * `config` - Suite [`LitConfig`] supplying `%rook` and `%rook_fc1` paths.
 /// * `source_file` - Path of the test file (`%s`).
 /// * `temp_prefix` - Isolated temporary path stem (`%t`).
 ///
 /// # Returns
-/// Expanded shell command string.
+/// Expanded string.
 #[must_use]
 pub fn expand_substitutions(
     raw_cmd: &str,
@@ -111,6 +165,135 @@ pub fn expand_substitutions(
         .replace("%t", &temp_prefix.to_string_lossy())
         .trim()
         .to_owned()
+}
+
+/// Splits a `RUN:` command line on top-level `&&` operators outside single or double quotes.
+///
+/// # Arguments
+/// * `raw_line` - Raw `RUN:` command line.
+///
+/// # Returns
+/// Ordered non-empty subcommand segments.
+#[must_use]
+pub fn split_and_chained_commands(raw_line: &str) -> Vec<String> {
+    let cleaned = raw_line.replace("| FileCheck %s", "");
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut state = QuoteState::Unquoted;
+    let mut chars = cleaned.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match state {
+            QuoteState::Unquoted => {
+                if ch == '\'' {
+                    state = QuoteState::Single;
+                    current.push(ch);
+                } else if ch == '"' {
+                    state = QuoteState::Double;
+                    current.push(ch);
+                } else if ch == '&' && chars.peek() == Some(&'&') {
+                    let _ = chars.next();
+                    let trimmed = current.trim();
+                    if !trimmed.is_empty() {
+                        segments.push(trimmed.to_owned());
+                    }
+                    current.clear();
+                } else {
+                    current.push(ch);
+                }
+            }
+            QuoteState::Single => {
+                if ch == '\'' {
+                    state = QuoteState::Unquoted;
+                }
+                current.push(ch);
+            }
+            QuoteState::Double => {
+                if ch == '\\' && chars.next_if_eq(&'"').is_some() {
+                    current.push('\\');
+                    current.push('"');
+                } else {
+                    if ch == '"' {
+                        state = QuoteState::Unquoted;
+                    }
+                    current.push(ch);
+                }
+            }
+        }
+    }
+    let tail = current.trim();
+    if !tail.is_empty() {
+        segments.push(tail.to_owned());
+    }
+    segments
+}
+
+/// Tokenizes a single command segment into `argv` words, preserving quoted spaces and Windows `\` paths.
+///
+/// # Arguments
+/// * `test_path` - Originating test path for error diagnostics.
+/// * `segment` - Unchained single command string.
+///
+/// # Returns
+/// Non-empty vector of unquoted tokens.
+///
+/// # Errors
+/// Returns [`RookError::LitCheckFailure`] if quotes are unterminated.
+pub fn tokenize_lit_argv(test_path: &Path, segment: &str) -> RookResult<Vec<String>> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut state = QuoteState::Unquoted;
+    let mut chars = segment.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match state {
+            QuoteState::Unquoted => {
+                if ch.is_whitespace() {
+                    if in_token {
+                        tokens.push(core::mem::take(&mut cur));
+                        in_token = false;
+                    }
+                } else if ch == '\'' {
+                    state = QuoteState::Single;
+                    in_token = true;
+                } else if ch == '"' {
+                    state = QuoteState::Double;
+                    in_token = true;
+                } else {
+                    cur.push(ch);
+                    in_token = true;
+                }
+            }
+            QuoteState::Single => {
+                if ch == '\'' {
+                    state = QuoteState::Unquoted;
+                } else {
+                    cur.push(ch);
+                }
+            }
+            QuoteState::Double => {
+                if ch == '"' {
+                    state = QuoteState::Unquoted;
+                } else if ch == '\\' && chars.next_if_eq(&'"').is_some() {
+                    cur.push('"');
+                } else {
+                    cur.push(ch);
+                }
+            }
+        }
+    }
+
+    if state != QuoteState::Unquoted {
+        return Err(RookError::LitCheckFailure {
+            path: test_path.to_path_buf(),
+            message: format!("unterminated quote in RUN command `{segment}`"),
+        });
+    }
+    if in_token {
+        tokens.push(cur);
+    }
+    Ok(tokens)
 }
 
 /// Parses and executes a single `rook-lit` test file inside its isolated sandbox `sandbox_dir`.
@@ -149,7 +332,7 @@ pub fn run_lit_file(
     })
 }
 
-/// Runs all `RUN:` commands in `spec` and verifies `spec.checks` against combined output.
+/// Runs all `RUN:` commands in `spec` and verifies `spec.checks` against `LF`-normalized output.
 ///
 /// # Arguments
 /// * `test_path` - Originating test file path.
@@ -173,41 +356,137 @@ fn execute_spec(
 ) -> RookResult<()> {
     let mut combined_output = String::new();
     for raw_cmd in &spec.run_commands {
-        let expanded = expand_substitutions(raw_cmd, config, test_path, temp_stem);
-        let out = run_shell_with_timeout(test_path, &expanded, sandbox_dir, config)?;
-        combined_output.push_str(&out);
+        match &config.runner_mode {
+            LitRunnerMode::InternalCrossPlatform => {
+                for seg in split_and_chained_commands(raw_cmd) {
+                    let raw_tokens = tokenize_lit_argv(test_path, &seg)?;
+                    let tokens: Vec<String> = raw_tokens
+                        .iter()
+                        .map(|tok| expand_substitutions(tok, config, test_path, temp_stem))
+                        .collect();
+                    let out =
+                        run_internal_tokens(test_path, &seg, &tokens, sandbox_dir, config.timeout)?;
+                    combined_output.push_str(&out);
+                }
+            }
+            LitRunnerMode::ExternalShell { program, flag } => {
+                let expanded = expand_substitutions(raw_cmd, config, test_path, temp_stem);
+                let mut cmd = Command::new(program);
+                cmd.arg(flag).arg(&expanded);
+                let out = spawn_and_wait_with_timeout(
+                    test_path,
+                    &expanded,
+                    &mut cmd,
+                    sandbox_dir,
+                    config.timeout,
+                )?;
+                combined_output.push_str(&out);
+            }
+        }
     }
+    let normalized = normalize_lit_output(&combined_output);
     if !spec.checks.is_empty() {
-        verify_filecheck(test_path, &spec.checks, &combined_output)?;
+        verify_filecheck(test_path, &spec.checks, &normalized)?;
     }
     Ok(())
 }
 
-/// Spawns `<shell_bin> -c <cmd_str>` in `cwd`, draining pipes on background threads to prevent
-/// 64 `KiB` pipe deadlocks and enforcing `config.timeout` via non-blocking polling.
+/// Evaluates built-in `lit` commands (`true`, `false`, `echo`, `exit`, `sleep`) or spawns an OS binary.
 ///
 /// # Arguments
 /// * `test_path` - Test file path for diagnostics.
-/// * `cmd_str` - Expanded shell command line.
+/// * `display_cmd` - Original command segment for diagnostics.
+/// * `tokens` - Substituted `argv` tokens.
 /// * `cwd` - Sandbox working directory.
-/// * `config` - Suite configuration providing `shell_bin` and `timeout`.
+/// * `timeout` - Maximum permitted execution time.
 ///
 /// # Returns
-/// Combined stdout + stderr UTF-8 text when the command exits with status `0`.
+/// Captured UTF-8 command output.
 ///
 /// # Errors
-/// Returns [`RookError::Io`] if spawning `shell_bin` fails, or [`RookError::LitCheckFailure`]
-/// if the command times out or exits with a non-zero status.
-fn run_shell_with_timeout(
+/// Returns [`RookError::Io`] on spawn failure or [`RookError::LitCheckFailure`] on non-zero exit/timeout.
+pub fn run_internal_tokens(
     test_path: &Path,
-    cmd_str: &str,
+    display_cmd: &str,
+    tokens: &[String],
     cwd: &Path,
-    config: &LitConfig,
+    timeout: Duration,
 ) -> RookResult<String> {
-    let mut child = Command::new(&config.shell_bin)
-        .arg("-c")
-        .arg(cmd_str)
+    let Some((prog, rest)) = tokens.split_first() else {
+        return Ok(String::new());
+    };
+    match prog.as_str() {
+        "true" => Ok(String::new()),
+        "false" => Err(RookError::LitCheckFailure {
+            path: test_path.to_path_buf(),
+            message: format!("RUN command `{display_cmd}` failed with status 1"),
+        }),
+        "echo" => Ok(format!("{}\n", rest.join(" "))),
+        "exit" => {
+            let code = rest
+                .first()
+                .and_then(|s| s.parse::<i32>().ok())
+                .unwrap_or(0);
+            if code == 0 {
+                Ok(String::new())
+            } else {
+                Err(RookError::LitCheckFailure {
+                    path: test_path.to_path_buf(),
+                    message: format!("RUN command `{display_cmd}` exited with status {code}"),
+                })
+            }
+        }
+        "sleep" => {
+            let secs = rest
+                .first()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let target_dur = Duration::from_secs(secs);
+            let start = Instant::now();
+            while start.elapsed() < target_dur {
+                if start.elapsed() >= timeout {
+                    return Err(RookError::LitCheckFailure {
+                        path: test_path.to_path_buf(),
+                        message: format!("RUN command `{display_cmd}` timed out after {timeout:?}"),
+                    });
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            Ok(String::new())
+        }
+        _ => {
+            let mut cmd = Command::new(prog);
+            cmd.args(rest);
+            spawn_and_wait_with_timeout(test_path, display_cmd, &mut cmd, cwd, timeout)
+        }
+    }
+}
+
+/// Spawns `cmd` in `cwd`, draining pipes on background threads to prevent 64 `KiB` pipe deadlocks
+/// and enforcing `timeout` via non-blocking polling.
+///
+/// # Arguments
+/// * `test_path` - Test file path for diagnostics.
+/// * `display_cmd` - Human-readable command label.
+/// * `cmd` - Configured [`Command`] ready to spawn.
+/// * `cwd` - Sandbox working directory.
+/// * `timeout` - Per-command wall-clock timeout.
+///
+/// # Returns
+/// Combined stdout + stderr UTF-8 text when the child exits with status `0`.
+///
+/// # Errors
+/// Returns [`RookError::Io`] if spawning fails, or [`RookError::LitCheckFailure`] on timeout or non-zero exit.
+fn spawn_and_wait_with_timeout(
+    test_path: &Path,
+    display_cmd: &str,
+    cmd: &mut Command,
+    cwd: &Path,
+    timeout: Duration,
+) -> RookResult<String> {
+    let mut child = cmd
         .current_dir(cwd)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -228,21 +507,18 @@ fn run_shell_with_timeout(
             }
             return Err(RookError::LitCheckFailure {
                 path: test_path.to_path_buf(),
-                message: format!("RUN command `{cmd_str}` failed: {text}"),
+                message: format!("RUN command `{display_cmd}` failed: {text}"),
             });
         }
 
-        if start.elapsed() >= config.timeout {
+        if start.elapsed() >= timeout {
             let _ = child.kill();
             let _ = child.wait();
             let _ = out_handle.join();
             let _ = err_handle.join();
             return Err(RookError::LitCheckFailure {
                 path: test_path.to_path_buf(),
-                message: format!(
-                    "RUN command `{cmd_str}` timed out after {:?}",
-                    config.timeout
-                ),
+                message: format!("RUN command `{display_cmd}` timed out after {timeout:?}"),
             });
         }
 

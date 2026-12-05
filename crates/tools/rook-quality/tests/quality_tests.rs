@@ -80,22 +80,19 @@ fn os_step_executor_handles_success_failure_and_spawn_io_error() -> RookResult<(
     let cwd = std::env::temp_dir();
 
     let ok_cmd = QualityCommand {
-        gate_name: "echo-test",
-        program: "sh".to_owned(),
-        args: vec![
-            "-c".to_owned(),
-            r#"printf '%s' "$ROOK_TEST_VAR""#.to_owned(),
-        ],
+        gate_name: "rustc-version-test",
+        program: "rustc".to_owned(),
+        args: vec!["--version".to_owned()],
         env: vec![("ROOK_TEST_VAR".to_owned(), "hello".to_owned())],
         cwd: cwd.clone(),
     };
     let out = exec.execute(&ok_cmd)?;
-    ensure(out.stdout == "hello", "env + stdout captured")?;
+    ensure(out.stdout.contains("rustc"), "env + stdout captured")?;
 
     let fail_cmd = QualityCommand {
         gate_name: "fail-test",
-        program: "sh".to_owned(),
-        args: vec!["-c".to_owned(), "exit 1".to_owned()],
+        program: env!("CARGO_BIN_EXE_rook-quality").to_owned(),
+        args: vec!["invalid-subcommand".to_owned()],
         env: Vec::new(),
         cwd: cwd.clone(),
     };

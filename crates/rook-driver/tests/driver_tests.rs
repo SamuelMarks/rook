@@ -3,20 +3,18 @@
 //! conformance tests for `rook-driver` (`rook` and `rook-fc1`).
 #![allow(clippy::too_many_lines)]
 
-use rook_codegen::{ClangToolDriver, OptLevel};
+use rook_codegen::{ClangToolDriver, CrtLinkage, OptLevel};
 use rook_driver::{
-    Fc1Action, FmtMode, InputFormat, PassStage, RookCommand, exec_bundle_status, fc1_exit_code,
-    parse_fc1_args, parse_rook_args, rook_driver_exec_bundle_c, rook_exit_code, run_fc1_cli,
-    run_repl, run_rook_cli,
+    Fc1Action, FmtMode, InputFormat, PassStage, RookCommand, TargetOverrides, exec_bundle_status,
+    fc1_exit_code, parse_fc1_args, parse_rook_args, rook_driver_exec_bundle_c, rook_exit_code,
+    run_fc1_cli, run_repl, run_rook_cli,
 };
 use rook_error::{RookError, RookResult, ensure};
-#[cfg(unix)]
 use rook_lit::{LitConfig, run_lit_suite};
 use std::fs;
 use std::io::{self, BufRead, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-#[cfg(unix)]
 use std::time::Duration;
 
 /// Converts string slices into owned `Vec<String>` CLI argv vectors.
@@ -235,6 +233,8 @@ fn cli_parsers_cover_all_flags_opt_levels_and_error_branches() -> RookResult<()>
         &["rook-fc1", "--unknown-flag", "a.R"][..],
         &["rook-fc1", "--emit-tokens", "--emit-ast", "a.R"][..],
         &["rook-fc1", "--emit-ast", "a.R", "b.R"][..],
+        &["rook-fc1", "--target"][..],
+        &["rook-fc1", "--msvc-crt", "invalid", "--emit-llvm", "a.R"][..],
     ] {
         ensure(
             parse_fc1_args(&argv(bad_fc1)).is_err(),
@@ -242,25 +242,65 @@ fn cli_parsers_cover_all_flags_opt_levels_and_error_branches() -> RookResult<()>
         )?;
     }
 
-    // 2. `rook` subcommands (`build`, `run`, `check`, `fmt`, `repl`) & error branches
-    let b_cmd = parse_rook_args(&argv(&["rook", "build", "in.R", "-o", "out.bin", "-O3"]))?;
+    // 2. `rook` subcommands (`--version`, `build`, `run`, `check`, `fmt`, `repl`) & error branches
+    ensure(
+        parse_rook_args(&argv(&["rook", "--version"]))? == RookCommand::Version
+            && parse_rook_args(&argv(&["rook", "-V"]))? == RookCommand::Version
+            && parse_rook_args(&argv(&["rook", "version"]))? == RookCommand::Version,
+        "rook --version",
+    )?;
+    let fc1_ver = parse_fc1_args(&argv(&["rook-fc1", "--version"]))?;
+    ensure(fc1_ver.version_only, "rook-fc1 --version")?;
+
+    let b_cmd = parse_rook_args(&argv(&[
+        "rook",
+        "build",
+        "in.R",
+        "-o",
+        "out.bin",
+        "-O3",
+        "--target",
+        "x86_64-pc-windows-msvc",
+        "--target-cpu",
+        "x86-64-v3",
+        "--msvc-crt",
+        "mt",
+    ]))?;
     ensure(
         b_cmd
             == RookCommand::Build {
                 input: PathBuf::from("in.R"),
                 output: PathBuf::from("out.bin"),
                 opt_level: OptLevel::O3,
+                target: TargetOverrides {
+                    triple: Some("x86_64-pc-windows-msvc".to_owned()),
+                    cpu: Some("x86-64-v3".to_owned()),
+                    crt_linkage: CrtLinkage::StaticMt,
+                },
             },
-        "build command",
+        "build command with MSVC target overrides",
     )?;
     let r_cmd = parse_rook_args(&argv(&[
-        "rook", "run", "-O1", "in.R", "--", "--flag", "val",
+        "rook",
+        "run",
+        "-O1",
+        "--target-cpu",
+        "native",
+        "in.R",
+        "--",
+        "--flag",
+        "val",
     ]))?;
     ensure(
         r_cmd
             == RookCommand::Run {
                 input: PathBuf::from("in.R"),
                 opt_level: OptLevel::O1,
+                target: TargetOverrides {
+                    triple: None,
+                    cpu: Some("native".to_owned()),
+                    crt_linkage: CrtLinkage::DynamicMd,
+                },
                 trailing_args: vec!["--flag".to_owned(), "val".to_owned()],
             },
         "run command",
@@ -331,6 +371,9 @@ fn cli_parsers_cover_all_flags_opt_levels_and_error_branches() -> RookResult<()>
         &["rook", "fmt", "a.R", "b.R"][..],
         &["rook", "repl", "extra"][..],
         &["rook", "exec-bundle", "--bad"][..],
+        &["rook", "build", "in.R", "-o", "out", "--target"][..],
+        &["rook", "build", "in.R", "-o", "out", "--msvc-crt", "bogus"][..],
+        &["rook", "run", "in.R", "--target-cpu"][..],
     ] {
         ensure(
             parse_rook_args(&argv(bad_rook)).is_err(),
@@ -382,7 +425,19 @@ fn fc1_and_rook_pipelines_aot_jit_fmt_repl_and_binaries_succeed() -> RookResult<
 
     // 1. Run all `rook-fc1` inspection stages on `.R`, `.hlrir`, `.rir`, and `.mlir`
     for fc1_case in [
+        vec!["rook-fc1", "--version"],
         vec!["rook-fc1", "--emit-tokens", &r_str],
+        vec![
+            "rook-fc1",
+            "--emit-llvm",
+            "--target",
+            "x86_64-pc-windows-msvc",
+            "--target-cpu",
+            "x86-64-v4",
+            "--msvc-crt",
+            "md",
+            &r_str,
+        ],
         vec!["rook-fc1", "--emit-ast", &r_str],
         vec!["rook-fc1", "--unparse", &r_str],
         vec!["rook-fc1", "--unparse", "--lossless", &r_str],
@@ -436,6 +491,13 @@ fn fc1_and_rook_pipelines_aot_jit_fmt_repl_and_binaries_succeed() -> RookResult<
         vec!["rook-fc1", "--emit-mlir", &bad_r_str],
         vec!["rook-fc1", "--emit-llvm", &bad_r_str],
         vec!["rook-fc1", "--emit-asm", &bad_r_str],
+        vec![
+            "rook-fc1",
+            "--target",
+            "invalid-triple",
+            "--emit-llvm",
+            &r_str,
+        ],
     ] {
         let mut out = Vec::new();
         let mut err = Vec::new();
@@ -468,10 +530,57 @@ fn fc1_and_rook_pipelines_aot_jit_fmt_repl_and_binaries_succeed() -> RookResult<
     let rook_exe = PathBuf::from(env!("CARGO_BIN_EXE_rook"));
     let fc1_exe = PathBuf::from(env!("CARGO_BIN_EXE_rook-fc1"));
 
-    // `rook check`
+    // `rook --version` & `rook check`
     let mut chk_out = Vec::new();
     let mut chk_err = Vec::new();
     let mut empty_in = Cursor::new(Vec::<u8>::new());
+    let mut ver_out = Vec::new();
+    run_rook_cli(
+        &argv(&["rook", "--version"]),
+        &clang,
+        None,
+        &mut empty_in,
+        &mut ver_out,
+    )?;
+    ensure(
+        String::from_utf8_lossy(&ver_out).starts_with("rook "),
+        "rook --version banner",
+    )?;
+    ensure(
+        run_rook_cli(
+            &argv(&["rook", "--version"]),
+            &clang,
+            None,
+            &mut empty_in,
+            &mut FailingWriter { remaining_ok: 0 },
+        )
+        .is_err(),
+        "rook --version writer fail",
+    )?;
+    ensure(
+        run_rook_cli(
+            &argv(&["rook", "run", "--target", "bad-triple", &r_str]),
+            &clang,
+            None,
+            &mut empty_in,
+            &mut Vec::new(),
+        )
+        .is_err(),
+        "rook run bad --target",
+    )?;
+    ensure(
+        run_rook_cli(
+            &argv(&["rook", "build", "--target", "bad-triple", &r_str, "-o", "x"]),
+            &clang,
+            None,
+            &mut empty_in,
+            &mut Vec::new(),
+        )
+        .is_err(),
+        "rook build bad --target",
+    )?;
+
+    // `rook check`
     ensure(
         rook_exit_code(
             &argv(&["rook", "check", &r_str]),
@@ -905,23 +1014,20 @@ fn all_twelve_conformance_and_lit_domains_pass_end_to_end() -> RookResult<()> {
         "expected >= 215 lit files across all 12 domains",
     )?;
 
-    #[cfg(unix)]
-    {
-        let sb_root = std::env::temp_dir().join(format!("rook_e2e_lit_sb_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&sb_root);
-        let cfg = LitConfig::new(
-            PathBuf::from(env!("CARGO_BIN_EXE_rook")),
-            PathBuf::from(env!("CARGO_BIN_EXE_rook-fc1")),
-            sb_root.clone(),
-            Duration::from_secs(120),
-        );
-        let report = run_lit_suite(&suite_files, &cfg)?;
-        let _ = fs::remove_dir_all(&sb_root);
-        ensure(
-            report.passed == suite_files.len() && report.failures.is_empty(),
-            "100% pass rate across all 12 conformance domains",
-        )?;
-    }
+    let sb_root = std::env::temp_dir().join(format!("rook_e2e_lit_sb_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&sb_root);
+    let cfg = LitConfig::new(
+        PathBuf::from(env!("CARGO_BIN_EXE_rook")),
+        PathBuf::from(env!("CARGO_BIN_EXE_rook-fc1")),
+        sb_root.clone(),
+        Duration::from_secs(120),
+    );
+    let report = run_lit_suite(&suite_files, &cfg)?;
+    let _ = fs::remove_dir_all(&sb_root);
+    ensure(
+        report.passed == suite_files.len() && report.failures.is_empty(),
+        "100% pass rate across all 12 conformance domains",
+    )?;
 
     // Also verify all 45 `02_parser/negative_syntax/*.R` files are strictly rejected by `rook check`!
     let neg_dir = ws_root.join("tests/conformance/02_parser/negative_syntax");

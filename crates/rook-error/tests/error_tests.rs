@@ -459,3 +459,68 @@ fn benchmark_error_variants_cover_all_arms() -> RookResult<()> {
     ];
     verify_error_batch(&batch, &mock)
 }
+
+/// Verifies Windows MSVC, SDK, target-spec, PE linker, and PGO variants (`E0801`..`E0805`) of [`RookError`].
+#[test]
+fn msvc_and_pgo_error_variants_cover_all_arms() -> RookResult<()> {
+    let mock = MockSource {
+        file: FileId::MIN,
+        name: "msvc.R",
+        text: "x <- 42L",
+    };
+    let batch = vec![
+        (
+            RookError::MsvcToolchainNotFound {
+                searched_locations: "PATH, vswhere".into(),
+                reason: "no compiler".into(),
+            },
+            "E0801",
+            false,
+        ),
+        (
+            RookError::WindowsSdkIncomplete {
+                component: "ucrt",
+                detail: "ucrt.lib missing".into(),
+            },
+            "E0802",
+            false,
+        ),
+        (
+            RookError::UnsupportedTargetSpec {
+                flag: "--target-cpu",
+                value: "pentium2".into(),
+                supported: "x86-64-v2, x86-64-v3, x86-64-v4, native",
+            },
+            "E0803",
+            false,
+        ),
+        (
+            RookError::PeLinkerFailed {
+                linker: PathBuf::from("lld-link.exe"),
+                exit_code: 1181,
+                stderr: "LNK1181: cannot open input file".into(),
+            },
+            "E0804",
+            false,
+        ),
+        (
+            RookError::PgoWorkflowFailed {
+                stage: "merge",
+                detail: "no profraw files".into(),
+            },
+            "E0805",
+            false,
+        ),
+    ];
+    for (err, _, _) in &batch {
+        ensure(
+            err.hint().is_some(),
+            "E08xx variants provide remediation hints",
+        )?;
+        ensure(
+            err.labels().is_empty(),
+            "E08xx variants have empty span labels",
+        )?;
+    }
+    verify_error_batch(&batch, &mock)
+}

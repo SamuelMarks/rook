@@ -404,6 +404,36 @@ pub struct BenchmarkCliArgs {
     pub hyperfine_bin: Option<PathBuf>,
 }
 
+/// Strongly typed CLI configuration for `rook-bench pgo-train`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgoTrainArgs {
+    /// Instrumented `rook` driver binary to train.
+    pub rook_bin: PathBuf,
+    /// Optional instrumented `rook-fc1` frontend/backend binary to train.
+    pub rook_fc1_bin: Option<PathBuf>,
+    /// Benchmark `.R` suite directory (`benches/`).
+    pub suite_dir: PathBuf,
+    /// Optional conformance root directory (`tests/conformance/`) for Domain `01`–`11` samples.
+    pub conformance_dir: Option<PathBuf>,
+    /// Output directory receiving `.profraw` profile shards (`LLVM_PROFILE_FILE`).
+    pub profraw_dir: PathBuf,
+    /// Optional output `.profdata` path to automatically merge into after training.
+    pub merged_out: Option<PathBuf>,
+    /// Optional explicit `llvm-profdata` binary override.
+    pub llvm_profdata_bin: Option<PathBuf>,
+}
+
+/// Strongly typed CLI configuration for `rook-bench pgo-merge`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgoMergeArgs {
+    /// Directory containing generated `.profraw` profile shards.
+    pub profraw_dir: PathBuf,
+    /// Destination `.profdata` file path.
+    pub merged_out: PathBuf,
+    /// Optional explicit `llvm-profdata` binary override.
+    pub llvm_profdata_bin: Option<PathBuf>,
+}
+
 /// Top-level parsed subcommand for the `rook-bench` binary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BenchSubcommand {
@@ -416,5 +446,15 @@ pub enum BenchSubcommand {
     Compare(
         /// Validated comparative benchmark options.
         BenchmarkCliArgs,
+    ),
+    /// Multi-workload `LLVM` `PGO` training run (`rook-bench pgo-train`).
+    PgoTrain(
+        /// Validated `PGO` training options.
+        PgoTrainArgs,
+    ),
+    /// `.profraw` -> `.profdata` profile merge (`rook-bench pgo-merge`).
+    PgoMerge(
+        /// Validated `PGO` profile merge options.
+        PgoMergeArgs,
     ),
 }

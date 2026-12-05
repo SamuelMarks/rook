@@ -14,10 +14,13 @@
 use rook_error::{RookError, RookResult};
 use std::ffi::OsStr;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use syn::{
     Attribute, Field, FnArg, ImplItem, Item, Lit, Meta, Pat, ReturnType, Signature, TraitItem, Type,
 };
+
+/// UTF-8 byte-order mark (`U+FEFF`) forbidden before line-1 SPDX headers.
+const UTF8_BOM: char = '\u{feff}';
 
 /// Expected line-1 SPDX header prefix for Rust `.rs` files.
 const RUST_SPDX_HEADER: &str = "// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception";
@@ -52,6 +55,105 @@ pub fn classify_path(path: &Path) -> FileCheckKind {
     }
 }
 
+/// Hexagonal filesystem port enabling deterministic cross-platform fault injection in tests.
+pub trait DocFs {
+    /// Lists sorted `(entry_path, is_dir)` pairs inside `dir`.
+    ///
+    /// # Arguments
+    /// * `dir` - Directory path to scan.
+    ///
+    /// # Returns
+    /// Sorted list of `(PathBuf, bool)` child entries.
+    ///
+    /// # Errors
+    /// Returns [`RookError::Io`] if reading `dir` fails.
+    fn read_dir_sorted(&self, dir: &Path) -> RookResult<Vec<(PathBuf, bool)>>;
+
+    /// Reads the UTF-8 contents of `path`.
+    ///
+    /// # Arguments
+    /// * `path` - File path to read.
+    ///
+    /// # Returns
+    /// Owned UTF-8 string.
+    ///
+    /// # Errors
+    /// Returns [`RookError::Io`] if reading or UTF-8 decoding fails.
+    fn read_to_string(&self, path: &Path) -> RookResult<String>;
+}
+
+/// Production [`DocFs`] backed by portable `std::fs` operations.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StdDocFs;
+
+impl DocFs for StdDocFs {
+    /// Lists sorted `(entry_path, is_dir)` pairs inside `dir` via `std::fs::read_dir`.
+    ///
+    /// # Arguments
+    /// * `dir` - Directory path to scan.
+    ///
+    /// # Returns
+    /// Sorted list of `(PathBuf, bool)` child entries.
+    ///
+    /// # Errors
+    /// Returns [`RookError::Io`] annotated with `dir` on failure.
+    fn read_dir_sorted(&self, dir: &Path) -> RookResult<Vec<(PathBuf, bool)>> {
+        let mut paths: Vec<PathBuf> = fs::read_dir(dir)
+            .map_err(|e| RookError::io_with_path(dir, e))?
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .collect();
+        paths.sort();
+        Ok(paths
+            .into_iter()
+            .map(|path| {
+                let is_dir = path.is_dir();
+                (path, is_dir)
+            })
+            .collect())
+    }
+
+    /// Reads UTF-8 text from `path` via `std::fs::read_to_string`.
+    ///
+    /// # Arguments
+    /// * `path` - File path to read.
+    ///
+    /// # Returns
+    /// Owned UTF-8 string.
+    ///
+    /// # Errors
+    /// Returns [`RookError::Io`] annotated with `path` on failure.
+    fn read_to_string(&self, path: &Path) -> RookResult<String> {
+        fs::read_to_string(path).map_err(|e| RookError::io_with_path(path, e))
+    }
+}
+
+/// Recursively verifies SPDX headers and 100% documentation coverage under `root` via `fs`.
+///
+/// # Arguments
+/// * `root` - Root workspace or crate directory to scan.
+/// * `fs` - [`DocFs`] filesystem implementation.
+///
+/// # Returns
+/// `Ok(usize)` with the count of checked non-ignored files when zero violations are found.
+///
+/// # Errors
+/// Returns [`RookError::Io`] if reading directories/files fails, or
+/// [`RookError::ToolQualityGate`] listing all violations if any check fails.
+pub fn check_directory_with_fs(root: &Path, fs: &dyn DocFs) -> RookResult<usize> {
+    let mut violations = Vec::new();
+    let checked_count = walk_dir_recursive(root, fs, &mut violations)?;
+    if violations.is_empty() {
+        Ok(checked_count)
+    } else {
+        let joined = violations.join("; ");
+        Err(RookError::ToolQualityGate {
+            tool: "rook-doc-check",
+            message: format!("{} violation(s): {joined}", violations.len()),
+        })
+    }
+}
+
 /// Recursively verifies SPDX headers and 100% documentation coverage under `root`.
 ///
 /// # Arguments
@@ -64,23 +166,14 @@ pub fn classify_path(path: &Path) -> FileCheckKind {
 /// Returns [`RookError::Io`] if reading directories/files fails, or
 /// [`RookError::ToolQualityGate`] listing all violations if any check fails.
 pub fn check_directory(root: &Path) -> RookResult<usize> {
-    let mut violations = Vec::new();
-    let checked_count = walk_dir_recursive(root, &mut violations)?;
-    if violations.is_empty() {
-        Ok(checked_count)
-    } else {
-        let joined = violations.join("; ");
-        Err(RookError::ToolQualityGate {
-            tool: "rook-doc-check",
-            message: format!("{} violation(s): {joined}", violations.len()),
-        })
-    }
+    check_directory_with_fs(root, &StdDocFs)
 }
 
 /// Recursively walks `dir`, skipping `.git` and `target`, collecting violations into `violations`.
 ///
 /// # Arguments
 /// * `dir` - Directory to traverse.
+/// * `fs` - [`DocFs`] filesystem implementation.
 /// * `violations` - Mutable accumulator for human-readable violation strings.
 ///
 /// # Returns
@@ -88,25 +181,23 @@ pub fn check_directory(root: &Path) -> RookResult<usize> {
 ///
 /// # Errors
 /// Returns [`RookError::Io`] if directory listing or file reading fails.
-fn walk_dir_recursive(dir: &Path, violations: &mut Vec<String>) -> RookResult<usize> {
-    let mut entries: Vec<_> = fs::read_dir(dir)
-        .map_err(|e| RookError::io_with_path(dir, e))?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .collect();
-    entries.sort();
+fn walk_dir_recursive(
+    dir: &Path,
+    fs: &dyn DocFs,
+    violations: &mut Vec<String>,
+) -> RookResult<usize> {
+    let entries = fs.read_dir_sorted(dir)?;
 
     let mut count: usize = 0;
-    for path in entries {
-        if path.is_dir() {
+    for (path, is_dir) in entries {
+        if is_dir {
             if !is_skipped_dir(&path) {
-                count = count.saturating_add(walk_dir_recursive(&path, violations)?);
+                count = count.saturating_add(walk_dir_recursive(&path, fs, violations)?);
             }
         } else {
             let kind = classify_path(&path);
             if kind != FileCheckKind::Ignored {
-                let content =
-                    fs::read_to_string(&path).map_err(|e| RookError::io_with_path(&path, e))?;
+                let content = fs.read_to_string(&path)?;
                 let display = path.to_string_lossy();
                 check_file_content(&display, kind, &content, violations);
                 count = count.saturating_add(1);
@@ -145,15 +236,27 @@ pub fn check_file_content(
 ) {
     match kind {
         FileCheckKind::Rust => {
-            if !content.starts_with(RUST_SPDX_HEADER) {
+            let clean = content.strip_prefix(UTF8_BOM).map_or(content, |stripped| {
+                violations.push(format!(
+                    "{display_path}: unexpected UTF-8 BOM before line-1 SPDX header"
+                ));
+                stripped
+            });
+            if !clean.starts_with(RUST_SPDX_HEADER) {
                 violations.push(format!(
                     "{display_path}: missing line-1 `{RUST_SPDX_HEADER}`"
                 ));
             }
-            check_rust_ast(display_path, content, violations);
+            check_rust_ast(display_path, clean, violations);
         }
         FileCheckKind::HashSpdx => {
-            if !content.starts_with(HASH_SPDX_HEADER) {
+            let clean = content.strip_prefix(UTF8_BOM).map_or(content, |stripped| {
+                violations.push(format!(
+                    "{display_path}: unexpected UTF-8 BOM before line-1 SPDX header"
+                ));
+                stripped
+            });
+            if !clean.starts_with(HASH_SPDX_HEADER) {
                 violations.push(format!(
                     "{display_path}: missing line-1 `{HASH_SPDX_HEADER}`"
                 ));

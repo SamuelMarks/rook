@@ -18,5 +18,7 @@ pub use directives::{CheckDirective, CheckKind, LitTestSpec, parse_lit_directive
 pub use filecheck::verify_filecheck;
 pub use pattern::{CompiledPattern, compile_pattern};
 pub use runner::{
-    LitConfig, LitOutcome, LitSuiteReport, expand_substitutions, run_lit_file, run_lit_suite,
+    LitConfig, LitOutcome, LitRunnerMode, LitSuiteReport, expand_substitutions,
+    normalize_lit_output, run_internal_tokens, run_lit_file, run_lit_suite,
+    split_and_chained_commands, tokenize_lit_argv,
 };

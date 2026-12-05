@@ -13,6 +13,8 @@
 //! - [`primitives`]: Clean-room base primitives (`c`, `list`, `unlist`, `match`, `sort`, `paste`, `sprintf`, `gsub`, `print`, `str`, `dput`, etc.).
 //! - [`linalg`]: Audited platform `BLAS`/`LAPACK` (`Accelerate`) and numerical matrix decompositions.
 
+#![debugger_visualizer(natvis_file = "../../../share/natvis/rook.natvis")]
+
 /// Stable `#[repr(C)]` `Sexp` / `VecHeader` / `RefCountWord` layout and `extern "C"` ABI helpers.
 pub mod abi;
 /// Unwind-safe structured condition, restart, and `on.exit` control-transfer stack.
@@ -45,7 +47,10 @@ pub use conditions::{
 pub use env::{EnvArena, EnvBindings, EnvFrame, INLINE_ENV_CAP};
 pub use heap::{AttrTable, ClosureSlot, HeapVecSlot, RtHeap, S4ObjSlot, VecData};
 pub use kernels::{CheckedI32Result, F64KernelResult, RtMathOp, VectorKernelWarnings};
-pub use linalg::{DenseMatrix, EigenSymmetric, QrDecomposition, SvdDecomposition};
+pub use linalg::{
+    CblasDgemmFn, DenseMatrix, EigenSymmetric, ExternalCblasProvider, QrDecomposition,
+    SvdDecomposition, clean_room_tiled_dgemm_finite,
+};
 pub use oop::{OpsDoubleDispatch, S3CallContext, S3Group, S3Registry, S4Registry};
 pub use promise::{PromiseArena, PromiseForceStep, PromiseSlot, PromiseState};
 pub use seq::CompactSeqDesc;

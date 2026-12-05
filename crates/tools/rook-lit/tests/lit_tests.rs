@@ -3,8 +3,9 @@
 
 use rook_error::{RookError, RookResult, ensure};
 use rook_lit::{
-    CheckDirective, CheckKind, LitConfig, LitOutcome, compile_pattern, expand_substitutions,
-    parse_lit_directives, run_lit_file, run_lit_suite, verify_filecheck,
+    CheckDirective, CheckKind, LitConfig, LitOutcome, LitRunnerMode, compile_pattern,
+    expand_substitutions, normalize_lit_output, parse_lit_directives, run_internal_tokens,
+    run_lit_file, run_lit_suite, split_and_chained_commands, tokenize_lit_argv, verify_filecheck,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -335,6 +336,131 @@ fn filecheck_engine_rejects_not_violations_and_bad_patterns() -> RookResult<()> 
     Ok(())
 }
 
+/// Verifies cross-platform `&&` splitting, quote/backslash tokenization, CRLF normalization, and built-ins.
+#[test]
+fn internal_shell_tokenizer_chaining_and_builtins_cover_all_branches() -> RookResult<()> {
+    ensure(
+        normalize_lit_output("a\r\nb\r\n") == "a\nb\n",
+        "CRLF normalized to LF",
+    )?;
+    let chained = split_and_chained_commands(
+        r#" && echo 'a && b' && echo "C:\Temp\x \" && d" && echo a & b && %rook run %s | FileCheck %s &&   "#,
+    );
+    ensure(
+        chained.len() == 4,
+        "&& split outside quotes + single & + leading/trailing &&",
+    )?;
+
+    let p = Path::new("tok.R");
+    ensure(
+        run_internal_tokens(p, "", &[], Path::new("."), Duration::from_secs(1))?.is_empty(),
+        "empty tokens return empty output",
+    )?;
+    let toks = tokenize_lit_argv(
+        p,
+        r#"  %rook "C:\Program Files\Rook\a \"b\".R" 'single arg' C:\Temp\plain  "#,
+    )?;
+    ensure(
+        toks.len() == 4
+            && toks.get(1).map(String::as_str) == Some(r#"C:\Program Files\Rook\a "b".R"#)
+            && toks.get(2).map(String::as_str) == Some("single arg")
+            && toks.get(3).map(String::as_str) == Some(r"C:\Temp\plain"),
+        "Windows paths, escaped double quotes, and single quotes preserved",
+    )?;
+    ensure(tokenize_lit_argv(p, "   ")?.is_empty(), "whitespace-only")?;
+    ensure(
+        tokenize_lit_argv(p, "'unterminated").is_err()
+            && tokenize_lit_argv(p, "\"unterminated").is_err(),
+        "unterminated quotes rejected",
+    )
+}
+
+/// Verifies built-ins, `rustc` child outcomes, OS timeout killing, and `ExternalShell` execution.
+#[test]
+fn internal_builtins_process_timeouts_and_external_shell_pass() -> RookResult<()> {
+    let base = std::env::temp_dir().join("rook_lit_builtins_dir");
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base)?;
+    let cfg = LitConfig::new(
+        PathBuf::from("rustc"),
+        PathBuf::from("rustc"),
+        base.join("sb"),
+        Duration::from_secs(10),
+    );
+    let lf = char::from(0x0A);
+
+    let t_builtins = base.join("builtins.R");
+    fs::write(
+        &t_builtins,
+        format!("# RUN: true && sleep 0 && exit 0 && %rook --version{lf}# CHECK: rustc{lf}"),
+    )?;
+    ensure(
+        run_lit_file(&t_builtins, &base.join("sb_ok"), &cfg)? == LitOutcome::Passed,
+        "built-ins + real rustc child pass",
+    )?;
+
+    let t_false = base.join("false_cmd.R");
+    fs::write(&t_false, format!("# RUN: false{lf}"))?;
+    ensure(
+        matches!(
+            run_lit_file(&t_false, &base.join("sb_false"), &cfg)?,
+            LitOutcome::Failed(_)
+        ),
+        "built-in false fails",
+    )?;
+
+    let t_bad_quote = base.join("bad_quote.R");
+    fs::write(&t_bad_quote, format!("# RUN: echo 'unclosed{lf}"))?;
+    ensure(
+        matches!(
+            run_lit_file(&t_bad_quote, &base.join("sb_bq"), &cfg)?,
+            LitOutcome::Failed(_)
+        ),
+        "unclosed quote in RUN fails",
+    )?;
+
+    let t_rustc_fail = base.join("rustc_fail.R");
+    fs::write(
+        &t_rustc_fail,
+        format!("# RUN: %rook --invalid-flag-xyz-999{lf}"),
+    )?;
+    ensure(
+        matches!(
+            run_lit_file(&t_rustc_fail, &base.join("sb_rf"), &cfg)?,
+            LitOutcome::Failed(_)
+        ),
+        "non-zero external binary fails",
+    )?;
+
+    // Exercise real OS child timeout (`Duration::ZERO` on `rustc --version`) and ExternalShell success!
+    let mut zero_to_cfg = cfg.clone();
+    zero_to_cfg.timeout = Duration::ZERO;
+    let t_proc_slow = base.join("proc_slow.R");
+    fs::write(&t_proc_slow, format!("# RUN: %rook --version{lf}"))?;
+    ensure(
+        matches!(
+            run_lit_file(&t_proc_slow, &base.join("sb_pto"), &zero_to_cfg)?,
+            LitOutcome::Failed(msg) if msg.contains("timed out")
+        ),
+        "OS child timeout",
+    )?;
+
+    let mut ext_ok_cfg = cfg;
+    ext_ok_cfg.runner_mode = LitRunnerMode::ExternalShell {
+        program: "rustc".to_owned(),
+        flag: "--print".to_owned(),
+    };
+    let t_ext = base.join("ext_ok.R");
+    fs::write(&t_ext, format!("# RUN: cfg{lf}# CHECK: target_arch{lf}"))?;
+    ensure(
+        run_lit_file(&t_ext, &base.join("sb_ext"), &ext_ok_cfg)? == LitOutcome::Passed,
+        "ExternalShell mode passes",
+    )?;
+
+    let _ = fs::remove_dir_all(&base);
+    Ok(())
+}
+
 /// Verifies substitutions, single-file outcomes, timeouts, spawn errors, and parallel suite runs.
 #[test]
 fn lit_runner_substitutions_timeouts_and_parallel_suite() -> RookResult<()> {
@@ -407,8 +533,9 @@ fn lit_runner_substitutions_timeouts_and_parallel_suite() -> RookResult<()> {
     )?;
 
     // Invalid shell binary triggers Io spawn error inside `execute_spec`, reported as `Failed`.
-    let mut bad_shell_cfg = cfg.clone();
-    bad_shell_cfg.shell_bin = "/nonexistent_rook_shell_99999".to_owned();
+    let bad_shell_cfg = cfg
+        .clone()
+        .with_external_shell("/nonexistent_rook_shell_99999");
     let bad_shell_outcome = run_lit_file(&t_pass, &base.join("sb_shell"), &bad_shell_cfg)?;
     ensure(
         matches!(bad_shell_outcome, LitOutcome::Failed(_)),

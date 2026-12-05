@@ -181,6 +181,43 @@ fn corpus_and_testthat_extractors_render_and_update_notice() -> RookResult<()> {
     Ok(())
 }
 
+/// Read-only [`rook_cran_harvest::NoticeFs`] mock exercising write-failure branches on all OSes.
+struct ReadOnlyNoticeFs;
+
+impl rook_cran_harvest::NoticeFs for ReadOnlyNoticeFs {
+    /// Returns a canned `# Header` string.
+    ///
+    /// # Arguments
+    /// * `_path` - Ignored notice path.
+    ///
+    /// # Returns
+    /// Canned header string.
+    ///
+    /// # Errors
+    /// Never fails.
+    fn read_to_string(&self, _path: &std::path::Path) -> RookResult<String> {
+        Ok("# Header".to_owned())
+    }
+
+    /// Always fails with a simulated permission-denied `Io` error.
+    ///
+    /// # Arguments
+    /// * `path` - Notice path.
+    /// * `_contents` - Ignored text.
+    ///
+    /// # Returns
+    /// Never succeeds.
+    ///
+    /// # Errors
+    /// Always returns [`RookError::Io`].
+    fn write_str(&self, path: &std::path::Path, _contents: &str) -> RookResult<()> {
+        Err(RookError::io_with_path(
+            path,
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "read-only"),
+        ))
+    }
+}
+
 /// Verifies idempotent `third_party/NOTICE` attribution recording and filesystem error handling.
 #[test]
 fn notice_attribution_updates_and_io_errors() -> RookResult<()> {
@@ -193,19 +230,22 @@ fn notice_attribution_updates_and_io_errors() -> RookResult<()> {
     fs::create_dir_all(&tmp_dir)?;
     let notice = tmp_dir.join("NOTICE");
     fs::write(&notice, "# Header")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(&notice, fs::Permissions::from_mode(0o444))?;
-        ensure(
-            matches!(
-                record_notice_attribution(&notice, &meta),
-                Err(RookError::Io(_))
-            ),
-            "read-only notice write error",
-        )?;
-        fs::set_permissions(&notice, fs::Permissions::from_mode(0o644))?;
-    }
+    ensure(
+        matches!(
+            rook_cran_harvest::record_notice_attribution_with_fs(&notice, &meta, &ReadOnlyNoticeFs,),
+            Err(RookError::Io(_))
+        ),
+        "read-only notice write error",
+    )?;
+    ensure(
+        rook_cran_harvest::NoticeFs::write_str(
+            &rook_cran_harvest::StdNoticeFs,
+            &tmp_dir,
+            "cannot write to dir",
+        )
+        .is_err(),
+        "StdNoticeFs write error on directory",
+    )?;
     ensure(record_notice_attribution(&notice, &meta)?, "first insert")?;
     ensure(!record_notice_attribution(&notice, &meta)?, "idempotent")?;
 

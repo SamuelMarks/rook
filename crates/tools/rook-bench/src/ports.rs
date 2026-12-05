@@ -87,6 +87,31 @@ pub trait BenchFsPort {
     /// Returns [`RookError::Io`] if directory creation fails.
     fn create_dir_all(&self, dir: &Path) -> RookResult<()>;
 
+    /// Lists all files with extension `ext` directly inside `dir` in deterministic sorted order.
+    ///
+    /// # Arguments
+    /// * `dir` - Directory to scan.
+    /// * `ext` - File extension without leading dot (e.g., `"R"` or `"profraw"`).
+    ///
+    /// # Returns
+    /// Sorted list of matching file paths (may be empty).
+    ///
+    /// # Errors
+    /// Returns [`RookError::Io`] if reading `dir` fails.
+    fn list_files_with_ext(&self, dir: &Path, ext: &str) -> RookResult<Vec<PathBuf>>;
+
+    /// Lists all immediate subdirectories inside `dir` in deterministic sorted order.
+    ///
+    /// # Arguments
+    /// * `dir` - Parent directory to scan.
+    ///
+    /// # Returns
+    /// Sorted list of immediate subdirectory paths.
+    ///
+    /// # Errors
+    /// Returns [`RookError::Io`] if reading `dir` fails.
+    fn list_subdirs(&self, dir: &Path) -> RookResult<Vec<PathBuf>>;
+
     /// Lists all `.R` files directly inside `dir` in deterministic sorted order.
     ///
     /// # Arguments
@@ -97,7 +122,9 @@ pub trait BenchFsPort {
     ///
     /// # Errors
     /// Returns [`RookError::Io`] if reading `dir` fails.
-    fn list_r_files(&self, dir: &Path) -> RookResult<Vec<PathBuf>>;
+    fn list_r_files(&self, dir: &Path) -> RookResult<Vec<PathBuf>> {
+        self.list_files_with_ext(dir, "R")
+    }
 
     /// Checks whether `path` exists as a regular file.
     ///
@@ -171,17 +198,18 @@ impl BenchFsPort for StdBenchFs {
         fs::create_dir_all(dir).map_err(|err| RookError::io_with_path(dir, err))
     }
 
-    /// Lists sorted `.R` files inside `dir`.
+    /// Lists sorted files matching `ext` inside `dir`.
     ///
     /// # Arguments
-    /// * `dir` - Suite directory path.
+    /// * `dir` - Directory path to scan.
+    /// * `ext` - Extension without leading dot.
     ///
     /// # Returns
-    /// Sorted vector of `.R` file paths.
+    /// Sorted vector of matching file paths.
     ///
     /// # Errors
     /// Returns [`RookError::Io`] annotated with `dir` if `read_dir` fails.
-    fn list_r_files(&self, dir: &Path) -> RookResult<Vec<PathBuf>> {
+    fn list_files_with_ext(&self, dir: &Path, ext: &str) -> RookResult<Vec<PathBuf>> {
         let mut entries: Vec<PathBuf> = fs::read_dir(dir)
             .map_err(|err| RookError::io_with_path(dir, err))?
             .filter_map(Result::ok)
@@ -189,13 +217,34 @@ impl BenchFsPort for StdBenchFs {
             .collect();
         entries.sort();
 
-        let mut r_files = Vec::new();
+        let mut matched = Vec::new();
         for path in entries {
-            if path.extension().and_then(|ext| ext.to_str()) == Some("R") {
-                r_files.push(path);
+            if path.extension().and_then(|item| item.to_str()) == Some(ext) {
+                matched.push(path);
             }
         }
-        Ok(r_files)
+        Ok(matched)
+    }
+
+    /// Lists sorted immediate subdirectories inside `dir`.
+    ///
+    /// # Arguments
+    /// * `dir` - Parent directory path.
+    ///
+    /// # Returns
+    /// Sorted vector of immediate subdirectory paths.
+    ///
+    /// # Errors
+    /// Returns [`RookError::Io`] annotated with `dir` if `read_dir` fails.
+    fn list_subdirs(&self, dir: &Path) -> RookResult<Vec<PathBuf>> {
+        let mut subdirs: Vec<PathBuf> = fs::read_dir(dir)
+            .map_err(|err| RookError::io_with_path(dir, err))?
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect();
+        subdirs.sort();
+        Ok(subdirs)
     }
 
     /// Checks `path.is_file()` on the host filesystem.

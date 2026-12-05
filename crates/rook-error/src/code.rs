@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-//! Strongly-typed stable diagnostic error codes (`E0001`..`E0799`) for `rook`.
+//! Strongly-typed stable diagnostic error codes (`E0001`..`E0899`) for `rook`.
 //!
 //! Every [`crate::RookError`] maps deterministically to a [`DiagnosticCode`] so tests,
 //! IDE integrations, and `rook-lit` `FileCheck` assertions can match stable codes.
@@ -67,6 +67,16 @@ pub enum DiagnosticCode {
     BenchmarkProcessFailed,
     /// `E0706`: Output mismatch or version check failure against official GNU R.
     BenchmarkParityMismatch,
+    /// `E0801`: Neither LLVM (`clang`/`clang-cl`) nor Visual Studio `cl.exe`/`link.exe` was found.
+    MsvcToolchainNotFound,
+    /// `E0802`: Discovered MSVC or Windows 10/11 SDK layout is missing required include/lib directories.
+    WindowsSdkIncomplete,
+    /// `E0803`: Unrecognized `--target`, `--target-cpu`, or `--msvc-crt` specification.
+    UnsupportedTargetSpec,
+    /// `E0804`: PE/COFF linker (`lld-link.exe` or `link.exe`) exited with a non-zero status.
+    PeLinkerFailed,
+    /// `E0805`: Multi-stage LLVM PGO instrumentation, training, or `llvm-profdata` merge failed.
+    PgoWorkflowFailed,
 }
 
 impl DiagnosticCode {
@@ -106,6 +116,11 @@ impl DiagnosticCode {
             Self::BenchmarkJsonParse => "E0704",
             Self::BenchmarkProcessFailed => "E0705",
             Self::BenchmarkParityMismatch => "E0706",
+            Self::MsvcToolchainNotFound => "E0801",
+            Self::WindowsSdkIncomplete => "E0802",
+            Self::UnsupportedTargetSpec => "E0803",
+            Self::PeLinkerFailed => "E0804",
+            Self::PgoWorkflowFailed => "E0805",
         }
     }
 }

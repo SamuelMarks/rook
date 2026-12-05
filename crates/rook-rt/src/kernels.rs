@@ -519,3 +519,11 @@ pub fn vec_i32_add_recycled(
         },
     )
 }
+
+/// Compile-time C-ABI size and alignment verification for kernel return aggregates (`SysV`, `Win64`, `AAPCS64`).
+const _: () = {
+    assert!(core::mem::size_of::<CheckedI32Result>() == 8);
+    assert!(core::mem::align_of::<CheckedI32Result>() == 4);
+    assert!(core::mem::size_of::<F64KernelResult>() == 16);
+    assert!(core::mem::align_of::<F64KernelResult>() == 8);
+};

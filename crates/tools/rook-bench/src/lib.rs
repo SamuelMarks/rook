@@ -18,6 +18,8 @@ pub mod compare;
 pub mod json;
 /// `GitHub`-Flavored Markdown comparison table formatter and surgical `BENCHMARKS.md` splicer.
 pub mod markdown;
+/// Pure-Rust `LLVM` `PGO` training and `.profraw` -> `.profdata` merge orchestrator.
+pub mod pgo;
 /// Hexagonal filesystem, subprocess, and `PATH` discovery ports.
 pub mod ports;
 /// Strongly typed benchmark domain primitives and measurement records.
@@ -26,7 +28,7 @@ pub mod types;
 pub use cli::parse_bench_cli;
 pub use compare::{
     benchmark_subprocess_env, collect_filtered_workloads, probe_official_r_version,
-    run_comparative_benchmarks,
+    quote_hyperfine_path, run_comparative_benchmarks,
 };
 pub use json::{parse_hyperfine_json, parse_scaled_u64};
 pub use markdown::{
@@ -34,14 +36,18 @@ pub use markdown::{
     format_speed_ratio, render_benchmark_table, splice_benchmark_table,
     split_benchmark_table_markers, upsert_benchmark_table_in_markdown,
 };
+pub use pgo::{
+    PgoTrainReport, collect_conformance_samples, discover_llvm_profdata, merge_pgo_profiles,
+    run_pgo_training_corpus,
+};
 pub use ports::{
     BenchCommandOutput, BenchCommandSpec, BenchFsPort, BenchProcessPort, OsBenchProcessRunner,
     StdBenchFs, ToolDiscoveryEnv,
 };
 pub use types::{
     BenchSubcommand, BenchmarkCliArgs, BenchmarkWorkloadRow, ByteCount, CompilerModeMetrics,
-    DurationMicros, MeasuredRuns, ProcessExitStatus, RCompilerVersion, SampleStats, WarmupRuns,
-    WorkloadStem,
+    DurationMicros, MeasuredRuns, PgoMergeArgs, PgoTrainArgs, ProcessExitStatus, RCompilerVersion,
+    SampleStats, WarmupRuns, WorkloadStem,
 };
 
 use rook_codegen::{
@@ -521,6 +527,24 @@ pub fn run_bench_cli_with_ports(
         }
         BenchSubcommand::Compare(cmp_args) => {
             run_comparative_benchmarks(&cmp_args, env, fs, runner)
+        }
+        BenchSubcommand::PgoTrain(train_args) => {
+            let report = run_pgo_training_corpus(&train_args, Path::new("rustc"), env, fs, runner)?;
+            Ok(format!(
+                "rook-bench pgo-train ok: {} bench workloads, {} conformance samples, {} commands, {} .profraw shards",
+                report.bench_workloads,
+                report.conformance_workloads,
+                report.commands_executed,
+                report.profraw_count,
+            ))
+        }
+        BenchSubcommand::PgoMerge(merge_args) => {
+            let size = merge_pgo_profiles(&merge_args, Path::new("rustc"), env, fs, runner)?;
+            Ok(format!(
+                "rook-bench pgo-merge ok: wrote {} bytes to '{}'",
+                size.bytes(),
+                merge_args.merged_out.display(),
+            ))
         }
     }
 }

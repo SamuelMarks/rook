@@ -5,6 +5,8 @@
 //! **one** unified error enum [`RookError`] powered by `derive_more` (`Display`, `Error`,
 //! `From`), completely eliminating `anyhow`, `thiserror`, `eyre`, and trait-object errors.
 
+#![debugger_visualizer(natvis_file = "../../../share/natvis/rook.natvis")]
+
 /// Stable diagnostic error codes (`E0001`..).
 pub mod code;
 /// Multi-span pure-Rust diagnostic snippet rendering.
@@ -321,6 +323,58 @@ pub enum RookError {
         /// Detailed mismatch report comparing official R, `rook -O2`, and `rook -O3`.
         details: String,
     },
+
+    /// Neither LLVM (`clang` / `clang-cl`) nor Visual Studio `cl.exe` / `link.exe` could be located.
+    #[display("Windows MSVC/LLVM toolchain not found (searched: {searched_locations}): {reason}")]
+    MsvcToolchainNotFound {
+        /// Summary of candidate directories, `vswhere.exe`, and `PATH` locations probed.
+        searched_locations: String,
+        /// Detailed reason why resolution failed.
+        reason: String,
+    },
+
+    /// Visual Studio MSVC or Windows 10/11 SDK installation is missing required headers or libraries.
+    #[display("incomplete Windows SDK / MSVC installation ({component}): {detail}")]
+    WindowsSdkIncomplete {
+        /// Missing component name (e.g., `"VC\\Tools\\MSVC"`, `"ucrt"`, or `"um"`).
+        component: &'static str,
+        /// Detailed path or version explanation.
+        detail: String,
+    },
+
+    /// Unrecognized `--target`, `--target-cpu`, or `--msvc-crt` specification supplied to CLI/codegen.
+    #[display("unsupported {flag} value '{value}' (expected one of: {supported})")]
+    UnsupportedTargetSpec {
+        /// CLI flag or configuration field name (`"--target"`, `"--target-cpu"`, or `"--msvc-crt"`).
+        flag: &'static str,
+        /// Invalid user-supplied specification value.
+        value: String,
+        /// Comma-separated list of supported canonical values.
+        supported: &'static str,
+    },
+
+    /// PE/COFF linker (`lld-link.exe` or `link.exe`) exited with a non-zero status code.
+    #[display(
+        "PE/COFF linker '{}' failed with exit status {exit_code}: {stderr}",
+        linker.display()
+    )]
+    PeLinkerFailed {
+        /// Linker executable path (`lld-link.exe` or `link.exe`).
+        linker: PathBuf,
+        /// Observed non-zero exit code.
+        exit_code: i32,
+        /// Captured standard error / `LNKxxxx` diagnostic text.
+        stderr: String,
+    },
+
+    /// Multi-stage LLVM PGO instrumentation, training corpus execution, or `llvm-profdata` merge failed.
+    #[display("PGO workflow stage '{stage}' failed: {detail}")]
+    PgoWorkflowFailed {
+        /// PGO pipeline stage (`"llvm-profdata-discovery"`, `"train"`, or `"merge"`).
+        stage: &'static str,
+        /// Detailed failure message.
+        detail: String,
+    },
 }
 
 impl From<std::io::Error> for RookError {
@@ -356,7 +410,7 @@ impl RookError {
     /// Returns the deterministic [`DiagnosticCode`] corresponding to this error variant.
     ///
     /// # Returns
-    /// Stable [`DiagnosticCode`] (`E0001`..`E0702`).
+    /// Stable [`DiagnosticCode`] (`E0001`..`E0805`).
     #[must_use]
     pub const fn code(&self) -> DiagnosticCode {
         match self {
@@ -391,6 +445,11 @@ impl RookError {
             Self::BenchmarkJsonParse { .. } => DiagnosticCode::BenchmarkJsonParse,
             Self::BenchmarkProcessFailed { .. } => DiagnosticCode::BenchmarkProcessFailed,
             Self::BenchmarkParityMismatch { .. } => DiagnosticCode::BenchmarkParityMismatch,
+            Self::MsvcToolchainNotFound { .. } => DiagnosticCode::MsvcToolchainNotFound,
+            Self::WindowsSdkIncomplete { .. } => DiagnosticCode::WindowsSdkIncomplete,
+            Self::UnsupportedTargetSpec { .. } => DiagnosticCode::UnsupportedTargetSpec,
+            Self::PeLinkerFailed { .. } => DiagnosticCode::PeLinkerFailed,
+            Self::PgoWorkflowFailed { .. } => DiagnosticCode::PgoWorkflowFailed,
         }
     }
 
@@ -448,7 +507,12 @@ impl RookError {
             | Self::BenchmarkCliUsage { .. }
             | Self::BenchmarkJsonParse { .. }
             | Self::BenchmarkProcessFailed { .. }
-            | Self::BenchmarkParityMismatch { .. } => Vec::new(),
+            | Self::BenchmarkParityMismatch { .. }
+            | Self::MsvcToolchainNotFound { .. }
+            | Self::WindowsSdkIncomplete { .. }
+            | Self::UnsupportedTargetSpec { .. }
+            | Self::PeLinkerFailed { .. }
+            | Self::PgoWorkflowFailed { .. } => Vec::new(),
         }
     }
 
@@ -467,6 +531,21 @@ impl RookError {
             }
             Self::ParserInvalidAssignmentTarget { .. } => Some(
                 "assign to a symbol, string name, or valid replacement call such as `x[i] <- v`",
+            ),
+            Self::MsvcToolchainNotFound { .. } => Some(
+                "install Visual Studio Build Tools ('Desktop development with C++') or LLVM ('clang' / 'clang-cl'), or set ROOK_CC",
+            ),
+            Self::WindowsSdkIncomplete { .. } => Some(
+                "install the Windows 10/11 SDK and MSVC v143+ x64/ARM64 C++ tools via Visual Studio Installer",
+            ),
+            Self::UnsupportedTargetSpec { .. } => Some(
+                "pass a supported target triple (e.g., x86_64-pc-windows-msvc, aarch64-pc-windows-msvc), CPU tier (x86-64-v2/v3/v4, native), or CRT mode (md, mt)",
+            ),
+            Self::PeLinkerFailed { .. } => Some(
+                "verify Windows SDK ucrt/um library paths and CRT linkage (--msvc-crt md vs mt)",
+            ),
+            Self::PgoWorkflowFailed { .. } => Some(
+                "install the rustup 'llvm-tools-preview' component so 'llvm-profdata' is available",
             ),
             Self::InvalidSpanBounds { .. }
             | Self::SpanFileMismatch { .. }

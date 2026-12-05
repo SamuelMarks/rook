@@ -4,7 +4,9 @@
 //! Parses raw `argv` slices into validated [`BenchSubcommand`] values without panics,
 //! `unwrap`, or primitive boolean flags.
 
-use crate::types::{BenchSubcommand, BenchmarkCliArgs, MeasuredRuns, WarmupRuns};
+use crate::types::{
+    BenchSubcommand, BenchmarkCliArgs, MeasuredRuns, PgoMergeArgs, PgoTrainArgs, WarmupRuns,
+};
 use rook_error::{RookError, RookResult};
 use std::path::{Path, PathBuf};
 
@@ -156,11 +158,163 @@ fn parse_compare_args(rest: &[String], default_root: &Path) -> RookResult<Benchm
     })
 }
 
+/// Value-bearing CLI flags accepted by `rook-bench pgo-train`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PgoTrainValueFlag {
+    /// `--rook-bin <path>`
+    RookBin,
+    /// `--rook-fc1-bin <path>`
+    RookFc1Bin,
+    /// `--suite-dir <dir>`
+    SuiteDir,
+    /// `--conformance-dir <dir>`
+    ConformanceDir,
+    /// `--profraw-dir <dir>`
+    ProfrawDir,
+    /// `--merged-out <file>`
+    MergedOut,
+    /// `--llvm-profdata-bin <path>`
+    LlvmProfdataBin,
+}
+
+/// Classifies a value-bearing CLI token into [`PgoTrainValueFlag`].
+///
+/// # Arguments
+/// * `token` - Raw flag string from `argv`.
+///
+/// # Returns
+/// Matching [`PgoTrainValueFlag`].
+///
+/// # Errors
+/// Returns [`RookError::BenchmarkCliUsage`] when `token` is unknown.
+fn parse_pgo_train_flag(token: &str) -> RookResult<PgoTrainValueFlag> {
+    match token {
+        "--rook-bin" => Ok(PgoTrainValueFlag::RookBin),
+        "--rook-fc1-bin" => Ok(PgoTrainValueFlag::RookFc1Bin),
+        "--suite-dir" => Ok(PgoTrainValueFlag::SuiteDir),
+        "--conformance-dir" => Ok(PgoTrainValueFlag::ConformanceDir),
+        "--profraw-dir" => Ok(PgoTrainValueFlag::ProfrawDir),
+        "--merged-out" => Ok(PgoTrainValueFlag::MergedOut),
+        "--llvm-profdata-bin" => Ok(PgoTrainValueFlag::LlvmProfdataBin),
+        other => Err(RookError::BenchmarkCliUsage {
+            message: format!("unknown 'rook-bench pgo-train' flag '{other}'"),
+        }),
+    }
+}
+
+/// Parses trailing tokens of `rook-bench pgo-train` into [`PgoTrainArgs`].
+///
+/// # Arguments
+/// * `rest` - Arguments following `pgo-train`.
+/// * `default_root` - Fallback workspace root used for `benches/` and `tests/conformance/`.
+///
+/// # Returns
+/// Validated [`PgoTrainArgs`].
+///
+/// # Errors
+/// Returns [`RookError::BenchmarkCliUsage`] on unknown flags, missing flag values, or missing
+/// required `--rook-bin` / `--profraw-dir` arguments.
+fn parse_pgo_train_args(rest: &[String], default_root: &Path) -> RookResult<PgoTrainArgs> {
+    let mut rook_bin: Option<PathBuf> = None;
+    let mut rook_fc1_bin: Option<PathBuf> = None;
+    let mut suite_dir = default_root.join("benches");
+    let mut conformance_dir: Option<PathBuf> = Some(default_root.join("tests").join("conformance"));
+    let mut profraw_dir: Option<PathBuf> = None;
+    let mut merged_out: Option<PathBuf> = None;
+    let mut llvm_profdata_bin: Option<PathBuf> = None;
+
+    let mut iter = rest.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--no-conformance" {
+            conformance_dir = None;
+            continue;
+        }
+        let kind = parse_pgo_train_flag(arg)?;
+        let val = PathBuf::from(take_flag_value(arg, &mut iter)?);
+        match kind {
+            PgoTrainValueFlag::RookBin => rook_bin = Some(val),
+            PgoTrainValueFlag::RookFc1Bin => rook_fc1_bin = Some(val),
+            PgoTrainValueFlag::SuiteDir => suite_dir = val,
+            PgoTrainValueFlag::ConformanceDir => conformance_dir = Some(val),
+            PgoTrainValueFlag::ProfrawDir => profraw_dir = Some(val),
+            PgoTrainValueFlag::MergedOut => merged_out = Some(val),
+            PgoTrainValueFlag::LlvmProfdataBin => llvm_profdata_bin = Some(val),
+        }
+    }
+
+    let rook_bin = rook_bin.ok_or_else(|| RookError::BenchmarkCliUsage {
+        message: "missing required '--rook-bin <path>' for 'rook-bench pgo-train'".to_owned(),
+    })?;
+    let profraw_dir = profraw_dir.ok_or_else(|| RookError::BenchmarkCliUsage {
+        message: "missing required '--profraw-dir <dir>' for 'rook-bench pgo-train'".to_owned(),
+    })?;
+
+    Ok(PgoTrainArgs {
+        rook_bin,
+        rook_fc1_bin,
+        suite_dir,
+        conformance_dir,
+        profraw_dir,
+        merged_out,
+        llvm_profdata_bin,
+    })
+}
+
+/// Parses trailing tokens of `rook-bench pgo-merge` into [`PgoMergeArgs`].
+///
+/// # Arguments
+/// * `rest` - Arguments following `pgo-merge`.
+///
+/// # Returns
+/// Validated [`PgoMergeArgs`].
+///
+/// # Errors
+/// Returns [`RookError::BenchmarkCliUsage`] on unknown flags, missing flag values, or missing
+/// required `--profraw-dir` / `--merged-out` arguments.
+fn parse_pgo_merge_args(rest: &[String]) -> RookResult<PgoMergeArgs> {
+    let mut profraw_dir: Option<PathBuf> = None;
+    let mut merged_out: Option<PathBuf> = None;
+    let mut llvm_profdata_bin: Option<PathBuf> = None;
+
+    let mut iter = rest.iter();
+    while let Some(arg) = iter.next() {
+        let key = match arg.as_str() {
+            "--profraw-dir" | "--merged-out" | "--llvm-profdata-bin" => arg.as_str(),
+            other => {
+                return Err(RookError::BenchmarkCliUsage {
+                    message: format!("unknown 'rook-bench pgo-merge' flag '{other}'"),
+                });
+            }
+        };
+        let val = PathBuf::from(take_flag_value(key, &mut iter)?);
+        match key {
+            "--profraw-dir" => profraw_dir = Some(val),
+            "--merged-out" => merged_out = Some(val),
+            _ => llvm_profdata_bin = Some(val),
+        }
+    }
+
+    let profraw_dir = profraw_dir.ok_or_else(|| RookError::BenchmarkCliUsage {
+        message: "missing required '--profraw-dir <dir>' for 'rook-bench pgo-merge'".to_owned(),
+    })?;
+    let merged_out = merged_out.ok_or_else(|| RookError::BenchmarkCliUsage {
+        message: "missing required '--merged-out <file>' for 'rook-bench pgo-merge'".to_owned(),
+    })?;
+
+    Ok(PgoMergeArgs {
+        profraw_dir,
+        merged_out,
+        llvm_profdata_bin,
+    })
+}
+
 /// Parses `rook-bench` CLI arguments (including `argv[0]`) into a [`BenchSubcommand`].
 ///
 /// Supports:
 /// - `rook-bench run-all [workspace_root]`
 /// - `rook-bench compare [options]` (aliased as `rook-bench benchmark [options]`)
+/// - `rook-bench pgo-train [options]`
+/// - `rook-bench pgo-merge [options]`
 ///
 /// # Arguments
 /// * `args` - Raw command-line arguments starting with `argv[0]`.
@@ -188,13 +342,21 @@ pub fn parse_bench_cli(args: &[String], default_root: &Path) -> RookResult<Bench
             let rest = args.get(2..).unwrap_or_default();
             parse_compare_args(rest, default_root).map(BenchSubcommand::Compare)
         }
+        Some("pgo-train") => {
+            let rest = args.get(2..).unwrap_or_default();
+            parse_pgo_train_args(rest, default_root).map(BenchSubcommand::PgoTrain)
+        }
+        Some("pgo-merge") => {
+            let rest = args.get(2..).unwrap_or_default();
+            parse_pgo_merge_args(rest).map(BenchSubcommand::PgoMerge)
+        }
         Some(other) => Err(RookError::BenchmarkCliUsage {
             message: format!(
-                "unknown rook-bench subcommand '{other}' (expected 'run-all' or 'compare')"
+                "unknown rook-bench subcommand '{other}' (expected 'run-all', 'compare', 'pgo-train', or 'pgo-merge')"
             ),
         }),
         None => Err(RookError::BenchmarkCliUsage {
-            message: "usage: rook-bench <run-all|compare> [options]".to_owned(),
+            message: "usage: rook-bench <run-all|compare|pgo-train|pgo-merge> [options]".to_owned(),
         }),
     }
 }

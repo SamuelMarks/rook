@@ -22,19 +22,31 @@ pub mod jit;
 pub mod llvm_ir;
 /// Upstream MLIR dialect IR, `RIR` lowering, optimization passes, and printer.
 pub mod mlir;
+/// Zero-`#[cfg]` Windows `MSVC` / `vswhere` / Windows SDK / `clang-cl` / `cl.exe` toolchain resolver.
+pub mod msvc;
+/// Strongly-typed target container formats, C-ABI calling conventions, CRT linkage, and SIMD tiers.
+pub mod target_spec;
 
 pub use aot::{
-    AotCompiler, ClangToolDriver, LinkerStripPolicy, LlvmToolDriver,
-    build_self_contained_driver_ll, extract_link_dir_from_ir, extract_triple_from_ir,
-    locate_driver_shared_lib_dir, resolve_clang_toolchain,
+    AotCompiler, ClangToolDriver, LinkerStripPolicy, LlvmToolDriver, build_pe_inproc_driver_ll,
+    build_self_contained_driver_ll, escape_win32_cmdline_arg, extract_link_dir_from_ir,
+    extract_triple_from_ir, locate_driver_shared_lib_dir, resolve_clang_toolchain,
 };
 pub use context::{
     CodegenContext, HostArch, HostOs, MlirDialect, OptLevel, TargetConfig, codegen_err,
 };
 pub use jit::{JitCompiledModule, JitEngine, JitExecOutcome, RuntimeSymbol};
-pub use llvm_ir::translate_mlir_to_llvm_ir;
+pub use llvm_ir::{format_extern_sexp_abi_call, translate_mlir_to_llvm_ir};
 pub use mlir::{
     ElementalKernelOp, MlirBlock, MlirElemTy, MlirFunc, MlirInst, MlirModule, MlirOp, MlirType,
     MlirVal, lower_rir_to_mlir, print_mlir, run_mlir_passes, sanitize_ident,
     verify_balanced_refcounts,
+};
+pub use msvc::{
+    MsvcProbePort, MsvcSdkLayout, OsMsvcProbe, PeLinkerKind, ResolvedWindowsToolchain, SdkVersion,
+    WindowsCompilerKind, detect_companion_linker, discover_sdk_layout, discover_vs_install_roots,
+    parse_vswhere_json, pe_raw_link_flags, resolve_windows_toolchain,
+};
+pub use target_spec::{
+    BinaryObjectFormat, CallingConvAbi, CrtLinkage, HostCpuCapabilities, MsvcArch, SimdIsaTier,
 };

@@ -1576,7 +1576,16 @@ fn aot_object_and_standalone_executable_compile_and_run() -> RookResult<()> {
         (
             "x86_64-pc-windows-msvc",
             LinkerStripPolicy::PeOrDefault,
-            &[][..],
+            &[
+                "-Xlinker",
+                "/OPT:REF",
+                "-Xlinker",
+                "/OPT:ICF",
+                "-Xlinker",
+                "/INCREMENTAL:NO",
+                "-Xlinker",
+                "/BREPRO",
+            ][..],
             &[][..],
         ),
     ] {
@@ -1586,6 +1595,20 @@ fn aot_object_and_standalone_executable_compile_and_run() -> RookResult<()> {
         ensure(pol.dead_strip_flags(OptLevel::O1).is_empty(), "O1 no strip")?;
         ensure(pol.dead_strip_flags(OptLevel::O2) == strip_o3, "O2 strip")?;
         ensure(pol.dead_strip_flags(OptLevel::O3) == strip_o3, "O3 strip")?;
+        ensure(
+            pol.section_split_flags(OptLevel::O0).is_empty(),
+            "O0 no split",
+        )?;
+        ensure(
+            pol.section_split_flags(OptLevel::O1).is_empty(),
+            "O1 no split",
+        )?;
+        let expect_split = pol != LinkerStripPolicy::MachODeadStrip;
+        ensure(
+            pol.section_split_flags(OptLevel::O2).is_empty() != expect_split
+                && pol.section_split_flags(OptLevel::O3).is_empty() != expect_split,
+            "O2/O3 section_split_flags",
+        )?;
         ensure(pol.libm_flags() == libm, "libm flags")?;
     }
     ensure(
@@ -1636,16 +1659,20 @@ fn aot_object_and_standalone_executable_compile_and_run() -> RookResult<()> {
     )?;
     fs::write(tmp_dir.join("librook_driver.dylib"), b"macho")?;
     fs::write(tmp_dir.join("librook_driver.so"), b"elf")?;
+    fs::write(tmp_dir.join("rook_driver.dll"), b"pe")?;
     ensure(
         locate_driver_shared_lib_dir(Some(&fake_clang_file), LinkerStripPolicy::MachODeadStrip)
             == Some(tmp_dir.clone())
             && locate_driver_shared_lib_dir(
                 Some(&fake_clang_file),
                 LinkerStripPolicy::ElfGcSections,
-            ) == Some(tmp_dir.clone()),
-        "locate_driver_shared_lib_dir Mach-O & ELF hits",
+            ) == Some(tmp_dir.clone())
+            && locate_driver_shared_lib_dir(Some(&fake_clang_file), LinkerStripPolicy::PeOrDefault)
+                == Some(tmp_dir.clone()),
+        "locate_driver_shared_lib_dir Mach-O, ELF, & PE hits",
     )?;
     let macho_ctx = CodegenContext::new(TargetConfig::apple_silicon(), OptLevel::O2)?;
+    let pe_ctx = CodegenContext::new(TargetConfig::x86_64_windows_msvc(), OptLevel::O2)?;
     ensure(
         AotCompiler::new(
             &macho_ctx,
@@ -1660,11 +1687,26 @@ fn aot_object_and_standalone_executable_compile_and_run() -> RookResult<()> {
             b"bundle",
             Some(&fake_clang_file),
         )
-        .is_err(),
-        "emit_standalone_executable exercises fused shared-lib IR branch",
+        .is_err()
+            && AotCompiler::new(
+                &pe_ctx,
+                &ClangToolDriver::with_binary_and_temp(
+                    PathBuf::from("/nonexistent/rook_clang_pe_fused"),
+                    std::env::temp_dir(),
+                ),
+            )
+            .emit_standalone_executable(
+                &mlir_ext,
+                &tmp_dir.join("fused_pe_probe.exe"),
+                b"bundle",
+                Some(&fake_clang_file),
+            )
+            .is_err(),
+        "emit_standalone_executable exercises both Unix and PE fused shared-lib IR branches",
     )?;
     let _ = fs::remove_file(tmp_dir.join("librook_driver.dylib"));
     let _ = fs::remove_file(tmp_dir.join("librook_driver.so"));
+    let _ = fs::remove_file(tmp_dir.join("rook_driver.dll"));
 
     let all_decl_ir = concat!(
         "; sample\n",

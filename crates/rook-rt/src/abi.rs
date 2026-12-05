@@ -4,7 +4,9 @@
 //! Callable directly across the `extern "C"` `ABI` from `LLVM`-generated code.
 //!
 //! Architectural invariants:
-//! - [`Sexp`] is an exact 16-byte `#[repr(C)]` value passed in two 64-bit registers,
+//! - [`Sexp`] is an exact 16-byte, 8-byte-aligned `#[repr(C)]` value passed in two 64-bit
+//!   registers on `System V AMD64` (`x86_64` Unix) and `AAPCS64` (`aarch64` Unix & Windows), and
+//!   via hidden `sret` (`RCX`) / indirect pointer on Microsoft `x64` (`x86_64-pc-windows-msvc`),
 //!   representing unboxed scalars (`NULL`, `logical`, `integer`, `double`, `raw`, `character`)
 //!   as well as 1-based handles into the runtime heap (`Vector`, `CompactSeq`, `Environment`,
 //!   `Promise`, `Closure`, `S4Object`).
@@ -461,7 +463,13 @@ impl VecHeader {
     }
 }
 
-/// Universal 16-byte `#[repr(C)]` R runtime value (`Sexp`) passed in two 64-bit registers.
+/// Universal 16-byte `#[repr(C)]` R runtime value (`Sexp`).
+///
+/// Calling-convention representation:
+/// - `System V AMD64` (`x86_64` Linux/macOS/BSD) & `AAPCS64` (`aarch64` macOS/Linux/Windows):
+///   passed and returned directly in two 64-bit registers.
+/// - Microsoft `x64` (`x86_64-pc-windows-msvc` / `arm64ec-pc-windows-msvc`): aggregates `> 8` bytes
+///   are passed by hidden pointer (`ptr`) and returned via a caller-allocated `sret` slot in `RCX`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(C)]
 pub struct Sexp {
@@ -932,3 +940,44 @@ pub extern "C" fn rook_rt_vec_header_release(header: &mut VecHeader) -> bool {
     header.refcount = next;
     outcome == ReleaseOutcome::Deallocate
 }
+
+/// Calling-convention-neutral `extern "C"` helper writing [`Sexp::NULL`] into `out_slot`.
+///
+/// Uses a single pointer argument (`RCX` on `Win64`, `RDI` on `SysV`, `X0` on `AAPCS64`),
+/// avoiding 16-byte aggregate `sret` differences across `x86_64-pc-windows-msvc` and Unix.
+///
+/// # Arguments
+/// * `out_slot` - Mutable destination [`Sexp`] reference.
+pub const extern "C" fn rook_rt_sexp_write_null_out(out_slot: &mut Sexp) {
+    *out_slot = Sexp::NULL;
+}
+
+/// Calling-convention-neutral `extern "C"` helper writing an `IntScalar` [`Sexp`] into `out_slot`.
+///
+/// # Arguments
+/// * `out_slot` - Mutable destination [`Sexp`] reference.
+/// * `raw` - Signed 32-bit R integer (`i32::MIN` == `NA_integer_`).
+pub extern "C" fn rook_rt_sexp_write_int_out(out_slot: &mut Sexp, raw: i32) {
+    *out_slot = rook_rt_sexp_from_int(raw);
+}
+
+/// Calling-convention-neutral `extern "C"` helper writing a `DoubleScalar` [`Sexp`] into `out_slot`.
+///
+/// # Arguments
+/// * `out_slot` - Mutable destination [`Sexp`] reference.
+/// * `bits` - Exact 64-bit IEEE-754 double bit pattern.
+pub const extern "C" fn rook_rt_sexp_write_double_bits_out(out_slot: &mut Sexp, bits: u64) {
+    *out_slot = rook_rt_sexp_from_double_bits(bits);
+}
+
+/// Compile-time C-ABI size and alignment verification across all 64-bit targets (`LP64` & `LLP64`).
+const _: () = {
+    assert!(core::mem::size_of::<RefCountWord>() == 4);
+    assert!(core::mem::align_of::<RefCountWord>() == 4);
+    assert!(core::mem::size_of::<AbiReleaseResult>() == 8);
+    assert!(core::mem::align_of::<AbiReleaseResult>() == 4);
+    assert!(core::mem::size_of::<Sexp>() == 16);
+    assert!(core::mem::align_of::<Sexp>() == 8);
+    assert!(core::mem::size_of::<VecHeader>() == 32);
+    assert!(core::mem::align_of::<VecHeader>() == 8);
+};

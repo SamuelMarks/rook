@@ -43,10 +43,29 @@ fn normalize_newlines(raw: &str) -> String {
     raw.replace("\r\n", "\n")
 }
 
+/// Quotes `path` in double quotes when its display representation contains whitespace,
+/// enabling `hyperfine --shell=none` to invoke paths under `C:\Program Files\...`.
+///
+/// # Arguments
+/// * `path` - Executable or artifact path to format.
+///
+/// # Returns
+/// Quoted or unquoted path string suitable for `hyperfine --shell=none`.
+#[must_use]
+pub fn quote_hyperfine_path(path: &Path) -> String {
+    let raw = path.display().to_string();
+    if raw.chars().any(char::is_whitespace) {
+        format!("\"{raw}\"")
+    } else {
+        raw
+    }
+}
+
 /// Builds a deterministic subprocess environment forwarding toolchain paths and `R_ENABLE_JIT=3`.
 ///
 /// Points `TMPDIR`, `TEMP`, and `TMP` at `sandbox_dir` so both GNU R session temporaries and
-/// `rook` standalone launcher staging files stay confined to the benchmark scratch directory.
+/// `rook` standalone launcher staging files stay confined to the benchmark scratch directory,
+/// while preserving `MSVC`, Windows 10/11 SDK, `UCRT`, and `Win32` system paths.
 ///
 /// # Arguments
 /// * `sandbox_dir` - Isolated per-workload or scratch working directory.
@@ -55,6 +74,36 @@ fn normalize_newlines(raw: &str) -> String {
 /// Sanitized environment variable map.
 #[must_use]
 pub fn benchmark_subprocess_env(sandbox_dir: &Path) -> BTreeMap<String, String> {
+    const ALLOWED_HOST_VARS: [&str; 28] = [
+        "PATH",
+        "PATHEXT",
+        "COMSPEC",
+        "SYSTEMROOT",
+        "SystemDrive",
+        "WINDIR",
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "ProgramData",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "CommonProgramFiles",
+        "CommonProgramFiles(x86)",
+        "SDKROOT",
+        "DEVELOPER_DIR",
+        "INCLUDE",
+        "LIB",
+        "LIBPATH",
+        "VCINSTALLDIR",
+        "VCToolsInstallDir",
+        "VSINSTALLDIR",
+        "WindowsSdkDir",
+        "WindowsSDKVersion",
+        "WindowsSdkBinPath",
+        "UniversalCRTSdkDir",
+        "UCRTVersion",
+    ];
     let mut env = BTreeMap::new();
     let sb_str = sandbox_dir.to_string_lossy().into_owned();
     env.insert("R_ENABLE_JIT".to_owned(), "3".to_owned());
@@ -63,7 +112,7 @@ pub fn benchmark_subprocess_env(sandbox_dir: &Path) -> BTreeMap<String, String> 
     env.insert("TEMP".to_owned(), sb_str.clone());
     env.insert("TMP".to_owned(), sb_str);
     env.extend(
-        ["PATH", "HOME", "SDKROOT", "DEVELOPER_DIR", "SYSTEMROOT"]
+        ALLOWED_HOST_VARS
             .into_iter()
             .filter_map(|key| std::env::var(key).ok().map(|val| (key.to_owned(), val))),
     );
@@ -349,37 +398,33 @@ fn measure_workload_series(
     ports: (&dyn BenchFsPort, &dyn BenchProcessPort),
 ) -> RookResult<[SampleStats; 6]> {
     let [o2_exe, o3_exe] = exe_names;
+    let rscript_q = quote_hyperfine_path(&tools.rscript);
+    let rook_q = quote_hyperfine_path(&tools.rook);
+    let o2_bin_q = quote_hyperfine_path(&sandbox.join(o2_exe));
+    let o3_bin_q = quote_hyperfine_path(&sandbox.join(o3_exe));
     let series = [
         (
             "compile_gnu_r.json",
             format!(
-                "{} --vanilla -e \"invisible(compiler::cmpfile('{script_filename}', '{bytecode_filename}', options = list(optimize = 3L)))\"",
-                tools.rscript.display()
+                "{rscript_q} --vanilla -e \"invisible(compiler::cmpfile('{script_filename}', '{bytecode_filename}', options = list(optimize = 3L)))\""
             ),
         ),
         (
             "run_gnu_r.json",
             format!(
-                "{} --vanilla -e \"invisible(compiler::loadcmp('{bytecode_filename}'))\"",
-                tools.rscript.display()
+                "{rscript_q} --vanilla -e \"invisible(compiler::loadcmp('{bytecode_filename}'))\""
             ),
         ),
         (
             "compile_rook_o2.json",
-            format!(
-                "{} build -O2 {script_filename} -o {o2_exe}",
-                tools.rook.display()
-            ),
+            format!("{rook_q} build -O2 {script_filename} -o {o2_exe}"),
         ),
         (
             "compile_rook_o3.json",
-            format!(
-                "{} build -O3 {script_filename} -o {o3_exe}",
-                tools.rook.display()
-            ),
+            format!("{rook_q} build -O3 {script_filename} -o {o3_exe}"),
         ),
-        ("run_rook_o2.json", format!("./{o2_exe}")),
-        ("run_rook_o3.json", format!("./{o3_exe}")),
+        ("run_rook_o2.json", o2_bin_q),
+        ("run_rook_o3.json", o3_bin_q),
     ];
 
     let zero_stats = SampleStats {

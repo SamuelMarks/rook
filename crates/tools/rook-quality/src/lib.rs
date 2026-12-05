@@ -185,6 +185,7 @@ pub fn build_gate_commands(workspace_root: &Path) -> (Vec<QualityCommand>, Quali
             "+nightly".to_owned(),
             "llvm-cov".to_owned(),
             "--workspace".to_owned(),
+            "--all-features".to_owned(),
             "--doctests".to_owned(),
             "--branch".to_owned(),
             "--json".to_owned(),
