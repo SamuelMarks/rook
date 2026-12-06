@@ -46,7 +46,7 @@ pub use pgo::{
 };
 pub use ports::{
     BenchClockPort, BenchCommandOutput, BenchCommandSpec, BenchFsPort, BenchProcessPort,
-    OsBenchProcessRunner, StdBenchClock, StdBenchFs, ToolDiscoveryEnv,
+    OsBenchProcessRunner, StdBenchClock, StdBenchFs, ToolDiscoveryEnv, resolve_relative_path,
 };
 pub use release::{
     RELEASE_BENCH_JSON_SCHEMA_VERSION, collect_multi_suite_workloads, compute_timing_stats,

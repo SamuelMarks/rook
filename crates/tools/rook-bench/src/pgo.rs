@@ -7,6 +7,7 @@
 
 use crate::compare::benchmark_subprocess_env;
 use crate::ports::{BenchCommandSpec, BenchFsPort, BenchProcessPort, ToolDiscoveryEnv};
+use crate::release::ensure_parent_dir;
 use crate::types::{ByteCount, PgoMergeArgs, PgoTrainArgs};
 use rook_error::{RookError, RookResult};
 use std::collections::BTreeMap;
@@ -49,8 +50,9 @@ pub fn discover_llvm_profdata(
     runner: &dyn BenchProcessPort,
 ) -> RookResult<PathBuf> {
     if let Some(override_path) = explicit {
-        if fs.is_file(override_path) {
-            return Ok(override_path.to_path_buf());
+        let resolved = fs.resolve_path(override_path);
+        if fs.is_file(&resolved) {
+            return Ok(resolved);
         }
         return Err(RookError::PgoWorkflowFailed {
             stage: "discover-profdata",
@@ -209,11 +211,7 @@ fn train_single_bench_workload(
         ),
         (
             args.rook_bin.clone(),
-            vec![
-                OsString::from("fmt"),
-                OsString::from("--check"),
-                r_file.as_os_str().to_owned(),
-            ],
+            vec![OsString::from("fmt"), r_file.as_os_str().to_owned()],
         ),
         (
             args.rook_bin.clone(),
@@ -263,6 +261,29 @@ fn train_single_bench_workload(
     Ok(step_count)
 }
 
+/// Resolves all relative path fields inside `args` via `fs.resolve_path`.
+///
+/// # Arguments
+/// * `args` - Raw [`PgoTrainArgs`] from the caller or CLI.
+/// * `fs` - [`BenchFsPort`] path resolver.
+///
+/// # Returns
+/// Anchor-independent [`PgoTrainArgs`] safe across child `current_dir` changes.
+fn resolve_train_args(args: &PgoTrainArgs, fs: &dyn BenchFsPort) -> PgoTrainArgs {
+    PgoTrainArgs {
+        rook_bin: fs.resolve_path(&args.rook_bin),
+        rook_fc1_bin: args.rook_fc1_bin.as_deref().map(|p| fs.resolve_path(p)),
+        suite_dir: fs.resolve_path(&args.suite_dir),
+        conformance_dir: args.conformance_dir.as_deref().map(|p| fs.resolve_path(p)),
+        profraw_dir: fs.resolve_path(&args.profraw_dir),
+        merged_out: args.merged_out.as_deref().map(|p| fs.resolve_path(p)),
+        llvm_profdata_bin: args
+            .llvm_profdata_bin
+            .as_deref()
+            .map(|p| fs.resolve_path(p)),
+    }
+}
+
 /// Runs the instrumented `rook` (and optional `rook-fc1`) training corpus across `benches/*.R`
 /// and optional conformance suites, optionally merging `.profraw` -> `.profdata`.
 ///
@@ -286,7 +307,9 @@ pub fn run_pgo_training_corpus(
     fs: &dyn BenchFsPort,
     runner: &dyn BenchProcessPort,
 ) -> RookResult<PgoTrainReport> {
-    if !fs.is_file(&args.rook_bin) {
+    let resolved_args = resolve_train_args(args, fs);
+
+    if !fs.is_file(&resolved_args.rook_bin) {
         return Err(RookError::PgoWorkflowFailed {
             stage: "pgo-train",
             detail: format!(
@@ -295,7 +318,7 @@ pub fn run_pgo_training_corpus(
             ),
         });
     }
-    if let Some(fc1_bin) = &args.rook_fc1_bin
+    if let Some(fc1_bin) = &resolved_args.rook_fc1_bin
         && !fs.is_file(fc1_bin)
     {
         return Err(RookError::PgoWorkflowFailed {
@@ -307,11 +330,11 @@ pub fn run_pgo_training_corpus(
         });
     }
 
-    fs.create_dir_all(&args.profraw_dir)?;
-    let aot_dir = args.profraw_dir.join("aot-scratch");
+    fs.create_dir_all(&resolved_args.profraw_dir)?;
+    let aot_dir = resolved_args.profraw_dir.join("aot-scratch");
     fs.create_dir_all(&aot_dir)?;
 
-    let bench_files = fs.list_r_files(&args.suite_dir)?;
+    let bench_files = fs.list_r_files(&resolved_args.suite_dir)?;
     if bench_files.is_empty() {
         return Err(RookError::PgoWorkflowFailed {
             stage: "pgo-train",
@@ -325,7 +348,8 @@ pub fn run_pgo_training_corpus(
     let mut child_env = benchmark_subprocess_env(&aot_dir);
     child_env.insert(
         "LLVM_PROFILE_FILE".to_owned(),
-        args.profraw_dir
+        resolved_args
+            .profraw_dir
             .join("rook-%p-%m.profraw")
             .display()
             .to_string(),
@@ -333,16 +357,17 @@ pub fn run_pgo_training_corpus(
 
     let mut commands_executed: usize = 0;
     for r_file in &bench_files {
-        let ran = train_single_bench_workload(args, r_file, &aot_dir, &child_env, runner)?;
+        let ran =
+            train_single_bench_workload(&resolved_args, r_file, &aot_dir, &child_env, runner)?;
         commands_executed = commands_executed.saturating_add(ran);
     }
 
     let mut conformance_workloads: usize = 0;
-    if let Some(conf_dir) = &args.conformance_dir {
+    if let Some(conf_dir) = &resolved_args.conformance_dir {
         let samples = collect_conformance_samples(conf_dir, fs)?;
         for sample in &samples {
             run_pgo_step(
-                &args.rook_bin,
+                &resolved_args.rook_bin,
                 vec![
                     OsString::from("run"),
                     OsString::from("-O3"),
@@ -357,7 +382,7 @@ pub fn run_pgo_training_corpus(
         }
     }
 
-    let profraw_files = fs.list_files_with_ext(&args.profraw_dir, "profraw")?;
+    let profraw_files = fs.list_files_with_ext(&resolved_args.profraw_dir, "profraw")?;
     if profraw_files.is_empty() {
         return Err(RookError::PgoWorkflowFailed {
             stage: "pgo-train",
@@ -368,11 +393,11 @@ pub fn run_pgo_training_corpus(
         });
     }
 
-    if let Some(merged_out) = &args.merged_out {
+    if let Some(merged_out) = &resolved_args.merged_out {
         let merge_args = PgoMergeArgs {
-            profraw_dir: args.profraw_dir.clone(),
+            profraw_dir: resolved_args.profraw_dir.clone(),
             merged_out: merged_out.clone(),
-            llvm_profdata_bin: args.llvm_profdata_bin.clone(),
+            llvm_profdata_bin: resolved_args.llvm_profdata_bin.clone(),
         };
         let _ = merge_pgo_profiles(&merge_args, rustc_bin, env, fs, runner)?;
     }
@@ -414,7 +439,9 @@ pub fn merge_pgo_profiles(
         fs,
         runner,
     )?;
-    let profraw_files = fs.list_files_with_ext(&args.profraw_dir, "profraw")?;
+    let profraw_dir = fs.resolve_path(&args.profraw_dir);
+    let merged_out = fs.resolve_path(&args.merged_out);
+    let profraw_files = fs.list_files_with_ext(&profraw_dir, "profraw")?;
     if profraw_files.is_empty() {
         return Err(RookError::PgoWorkflowFailed {
             stage: "pgo-merge",
@@ -424,11 +451,12 @@ pub fn merge_pgo_profiles(
             ),
         });
     }
+    ensure_parent_dir(&merged_out, fs)?;
 
     let mut cmd_args = Vec::with_capacity(profraw_files.len().saturating_add(3));
     cmd_args.push(OsString::from("merge"));
     cmd_args.push(OsString::from("-o"));
-    cmd_args.push(args.merged_out.as_os_str().to_owned());
+    cmd_args.push(merged_out.as_os_str().to_owned());
     for shard in &profraw_files {
         cmd_args.push(shard.as_os_str().to_owned());
     }
@@ -436,8 +464,8 @@ pub fn merge_pgo_profiles(
     let spec = BenchCommandSpec {
         binary: profdata_bin.clone(),
         args: cmd_args,
-        working_dir: args.profraw_dir.clone(),
-        env: benchmark_subprocess_env(&args.profraw_dir),
+        working_dir: profraw_dir.clone(),
+        env: benchmark_subprocess_env(&profraw_dir),
     };
     let out = runner.run_command(&spec)?;
     if !out.status.is_success() {
@@ -452,7 +480,7 @@ pub fn merge_pgo_profiles(
         });
     }
 
-    let merged_bytes = fs.read_bytes(&args.merged_out)?;
+    let merged_bytes = fs.read_bytes(&merged_out)?;
     if merged_bytes.is_empty() {
         return Err(RookError::PgoWorkflowFailed {
             stage: "pgo-merge",

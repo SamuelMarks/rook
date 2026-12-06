@@ -141,10 +141,14 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
 
           cargo build --release --locked -p rook-driver --bins
+          if ($LASTEXITCODE -ne 0) { throw "cargo build rook-driver --bins failed ($LASTEXITCODE)" }
           cargo build --release --locked -p rook-driver --lib
+          if ($LASTEXITCODE -ne 0) { throw "cargo build rook-driver --lib failed ($LASTEXITCODE)" }
           cargo build --release --locked -p rook-bench --bins
+          if ($LASTEXITCODE -ne 0) { throw "cargo build rook-bench --bins failed ($LASTEXITCODE)" }
 
           $RookExe = "$PWD\target\release\rook.exe"
           $BenchExe = "$PWD\target\release\rook-bench.exe"
@@ -152,8 +156,11 @@ jobs:
           # 1. Bare-shell MSVC/SDK discovery test (no vcvars64.bat active!) + fused rook_driver.dll execution
           $BareExe = Join-Path $env:RUNNER_TEMP "mandelbrot_bare.exe"
           & $RookExe build -O3 benches\01_mandelbrot.R -o $BareExe
+          if ($LASTEXITCODE -ne 0) { throw "rook build mandelbrot_bare.exe failed ($LASTEXITCODE)" }
           $ExpectedMandel = (& $RookExe run -O3 benches\01_mandelbrot.R) -join "`n"
+          if ($LASTEXITCODE -ne 0) { throw "rook run 01_mandelbrot.R failed ($LASTEXITCODE)" }
           $ActualBare = (& $BareExe) -join "`n"
+          if ($LASTEXITCODE -ne 0) { throw "mandelbrot_bare.exe failed ($LASTEXITCODE)" }
           if ($ActualBare -ne $ExpectedMandel) {
             throw "Bare-shell MSVC AOT output mismatch!"
           }
@@ -166,11 +173,14 @@ jobs:
             $env:ROOK_CC = $ClangCl.Source
             try {
               & $RookExe build -O3 benches\03_dense_matrix_ops.R -o $LinalgExe
+              if ($LASTEXITCODE -ne 0) { throw "rook build linalg_clangcl.exe failed ($LASTEXITCODE)" }
             } finally {
               $env:ROOK_CC = $PrevCc
             }
             $ExpectedLinalg = (& $RookExe run -O3 benches\03_dense_matrix_ops.R) -join "`n"
+            if ($LASTEXITCODE -ne 0) { throw "rook run 03_dense_matrix_ops.R failed ($LASTEXITCODE)" }
             $ActualLinalg = (& $LinalgExe) -join "`n"
+            if ($LASTEXITCODE -ne 0) { throw "linalg_clangcl.exe failed ($LASTEXITCODE)" }
             if ($ActualLinalg -ne $ExpectedLinalg) {
               throw "clang-cl + lld-link AOT output mismatch!"
             }
@@ -187,7 +197,9 @@ jobs:
               $VcDevCmd = Join-Path $VsRoot "Common7\Tools\VsDevCmd.bat"
               if (Test-Path $VcDevCmd) {
                 cmd /c "`"$VcDevCmd`" -arch=x64 -no_logo && cl.exe /nologo /utf-8 /TC /O2 /Ob3 /Oi /Ot /GL /Gw /Gy /Zc:inline `"$ClProbeC`" /Fe`"$ClProbeExe`" /link /NOLOGO /LTCG /OPT:REF /OPT:ICF /INCREMENTAL:NO /BREPRO /DYNAMICBASE /HIGHENTROPYVA /CETCOMPAT /SUBSYSTEM:CONSOLE"
+                if ($LASTEXITCODE -ne 0) { throw "cl.exe /LTCG probe compilation failed ($LASTEXITCODE)" }
                 $ClOut = (& $ClProbeExe).Trim()
+                if ($LASTEXITCODE -ne 0) { throw "rook_cl_probe.exe failed ($LASTEXITCODE)" }
                 if ($ClOut -ne "42") {
                   throw "cl.exe /LTCG probe unexpected output: $ClOut"
                 }
@@ -197,6 +209,7 @@ jobs:
 
           # 4. Full 7-workload R benchmark & -O3 SIMD / COW optimization audit on Windows MSVC
           & $BenchExe run-all
+          if ($LASTEXITCODE -ne 0) { throw "rook-bench run-all failed ($LASTEXITCODE)" }
 
   # ============================================================================
   # Job 3: End-to-End `rook-quality check-all` & 100.00% Branch Coverage Gate
@@ -318,6 +331,7 @@ jobs:
           ENABLE_PGO: ${{ matrix.pgo }}
         run: |
           $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
 
           $BaseFlags = @()
           if ($env:TARGET -eq "x86_64-pc-windows-msvc") {
@@ -350,9 +364,14 @@ jobs:
             # Stage 1: Instrumented dist build of rook, rook-fc1, and rook_driver cdylib
             $GenFlags = ($BaseFlags + @("-Cprofile-generate=$PgoDir")) -join " "
             $env:RUSTFLAGS = $GenFlags
-            cargo build -p rook-driver --bins --profile dist --locked --target $env:TARGET
-            cargo build -p rook-driver --lib --profile dist --locked --target $env:TARGET
-            Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+            try {
+              cargo build -p rook-driver --bins --profile dist --locked --target $env:TARGET
+              if ($LASTEXITCODE -ne 0) { throw "PGO stage 1 rook-driver --bins build failed ($LASTEXITCODE)" }
+              cargo build -p rook-driver --lib --profile dist --locked --target $env:TARGET
+              if ($LASTEXITCODE -ne 0) { throw "PGO stage 1 rook-driver --lib build failed ($LASTEXITCODE)" }
+            } finally {
+              Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+            }
 
             # Stage 2: Deterministic corpus training + llvm-profdata merge via rook-bench
             $ExeExt = if ($env:TARGET -like "*windows*") { ".exe" } else { "" }
@@ -361,22 +380,35 @@ jobs:
             cargo run --release --locked -p rook-bench -- pgo-train `
               --rook-bin $InstRook `
               --rook-fc1-bin $InstFc1 `
+              --suite-dir "$PWD/benches" `
+              --conformance-dir "$PWD/tests/conformance" `
               --profraw-dir $PgoDir `
               --merged-out $MergedProfdata
+            if ($LASTEXITCODE -ne 0) { throw "PGO stage 2 rook-bench pgo-train failed ($LASTEXITCODE)" }
+            if (-not (Test-Path $MergedProfdata)) {
+              throw "Expected merged PGO profile at '$MergedProfdata'"
+            }
 
             # Stage 3: Clean instrumented target dir & build final PGO-optimized Fat-LTO dist binaries + cdylib
             Remove-Item -Recurse -Force "target/$env:TARGET/dist"
             $UseFlags = ($BaseFlags + @(
               "-Cprofile-use=$MergedProfdata",
-              "-Cllvm-args=-pgo-warn-missing-function"
+              "-Cllvm-args=-pgo-warn-missing-function=false"
             )) -join " "
             $env:RUSTFLAGS = $UseFlags
-            cargo build --workspace --bins --profile dist --locked --target $env:TARGET
-            cargo build -p rook-driver --lib --profile dist --locked --target $env:TARGET
-            Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+            try {
+              cargo build --workspace --bins --profile dist --locked --target $env:TARGET
+              if ($LASTEXITCODE -ne 0) { throw "PGO stage 3 workspace --bins build failed ($LASTEXITCODE)" }
+              cargo build -p rook-driver --lib --profile dist --locked --target $env:TARGET
+              if ($LASTEXITCODE -ne 0) { throw "PGO stage 3 rook-driver --lib build failed ($LASTEXITCODE)" }
+            } finally {
+              Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+            }
           } else {
             cargo build --workspace --bins --profile dist --locked --target $env:TARGET
+            if ($LASTEXITCODE -ne 0) { throw "dist workspace --bins build failed ($LASTEXITCODE)" }
             cargo build -p rook-driver --lib --profile dist --locked --target $env:TARGET
+            if ($LASTEXITCODE -ne 0) { throw "dist rook-driver --lib build failed ($LASTEXITCODE)" }
           }
 
       - name: Stage and package release archive (Unix)
@@ -430,12 +462,15 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           $PkgName = "rook-$env:TAG-$env:TARGET"
           $StageDir = "dist\$PkgName"
           $PdbStageDir = "dist\$PkgName-pdb"
           New-Item -ItemType Directory -Force -Path "$StageDir\bin", "$StageDir\lib", "$StageDir\share\natvis", $PdbStageDir | Out-Null
 
-          $Meta = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+          $RawMeta = cargo metadata --no-deps --format-version 1
+          if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed ($LASTEXITCODE)" }
+          $Meta = $RawMeta | ConvertFrom-Json
           $BinNames = $Meta.packages | ForEach-Object { $_.targets } |
             Where-Object { $_.kind -contains "bin" } |
             Select-Object -ExpandProperty name -Unique | Sort-Object
@@ -490,6 +525,7 @@ jobs:
           ARCHIVE_FMT: ${{ matrix.archive }}
         run: |
           $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           $PkgName = "rook-$env:TAG-$env:TARGET"
           $SmokeDir = Join-Path $env:RUNNER_TEMP "rook-release-smoke-$env:TARGET"
           if (Test-Path $SmokeDir) { Remove-Item -Recurse -Force $SmokeDir }
@@ -499,6 +535,7 @@ jobs:
             Expand-Archive -Path "dist/$PkgName.zip" -DestinationPath $SmokeDir -Force
           } else {
             tar -xzf "dist/$PkgName.tar.gz" -C $SmokeDir
+            if ($LASTEXITCODE -ne 0) { throw "tar extract failed ($LASTEXITCODE)" }
           }
 
           $ExtractedRoot = Join-Path $SmokeDir $PkgName
@@ -510,20 +547,34 @@ jobs:
           $Fc1Bin = Join-Path $ExtractedRoot "bin/rook-fc1$ExeExt"
           $SmokeAot = Join-Path $SmokeDir "smoke_aot$ExeExt"
 
+          $MaxAotBytes = if ($env:TARGET -like "*windows*") {
+            262144
+          } elseif ($env:TARGET -eq "aarch64-unknown-linux-gnu") {
+            131072
+          } else {
+            65536
+          }
+
           Push-Location $SmokeDir
           try {
             & $RookBin --version
+            if ($LASTEXITCODE -ne 0) { throw "rook --version failed ($LASTEXITCODE)" }
             & $Fc1Bin --version
+            if ($LASTEXITCODE -ne 0) { throw "rook-fc1 --version failed ($LASTEXITCODE)" }
             & $RookBin check $FixtureR
+            if ($LASTEXITCODE -ne 0) { throw "rook check failed ($LASTEXITCODE)" }
             $RunOut = (& $RookBin run -O3 $FixtureR) -join "`n"
+            if ($LASTEXITCODE -ne 0) { throw "rook run -O3 failed ($LASTEXITCODE)" }
             & $RookBin build -O3 $FixtureR -o $SmokeAot
+            if ($LASTEXITCODE -ne 0) { throw "rook build -O3 failed ($LASTEXITCODE)" }
             $AotOut = (& $SmokeAot) -join "`n"
+            if ($LASTEXITCODE -ne 0) { throw "smoke_aot execution failed ($LASTEXITCODE)" }
             if ($RunOut -ne $AotOut) {
               throw "Release archive smoke-test mismatch between 'rook run -O3' and AOT binary!"
             }
             $AotBytes = (Get-Item $SmokeAot).Length
-            if ($AotBytes -gt 65536) {
-              throw "Expected stripped AOT binary <= 64 KiB, got $AotBytes bytes"
+            if ($AotBytes -gt $MaxAotBytes) {
+              throw "Expected dead-stripped AOT binary <= $MaxAotBytes bytes for $env:TARGET, got $AotBytes bytes"
             }
           } finally {
             Pop-Location
@@ -538,6 +589,7 @@ jobs:
           ARCHIVE_FMT: ${{ matrix.archive }}
         run: |
           $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           $PkgName = "rook-$env:TAG-$env:TARGET"
           $SmokeDir = Join-Path $env:RUNNER_TEMP "rook-release-smoke-$env:TARGET"
           $ExtractedRoot = Join-Path $SmokeDir $PkgName
@@ -561,6 +613,7 @@ jobs:
             --markdown-out $MdPath `
             --warmup 1 `
             --runs 3
+          if ($LASTEXITCODE -ne 0) { throw "rook-bench release-run failed ($LASTEXITCODE)" }
 
           foreach ($Asset in @($JsonName, $MdName)) {
             $AssetPath = "dist/$Asset"

@@ -979,7 +979,20 @@ pub fn run_release_benchmarks(
     runner: &dyn BenchProcessPort,
     clock: &dyn BenchClockPort,
 ) -> RookResult<ReleaseTargetBenchmarkReport> {
-    if !fs.is_file(&args.rook_bin) {
+    let resolved_args = ReleaseRunArgs {
+        platform: args.platform,
+        rook_bin: fs.resolve_path(&args.rook_bin),
+        suite_dirs: args.suite_dirs.iter().map(|d| fs.resolve_path(d)).collect(),
+        work_dir: fs.resolve_path(&args.work_dir),
+        json_out: fs.resolve_path(&args.json_out),
+        markdown_out: args.markdown_out.as_deref().map(|p| fs.resolve_path(p)),
+        warmup_runs: args.warmup_runs,
+        measured_runs: args.measured_runs,
+        suite_filter: args.suite_filter.clone(),
+        rscript_policy: args.rscript_policy.clone(),
+    };
+
+    if !fs.is_file(&resolved_args.rook_bin) {
         return Err(RookError::BenchmarkCliUsage {
             message: format!(
                 "explicit 'rook' binary does not exist at '{}'",
@@ -989,12 +1002,14 @@ pub fn run_release_benchmarks(
     }
 
     let opt_audit = verify_o3_optimizations(llvm_driver)?;
-    let target_work_dir = args.work_dir.join(args.platform.target_triple());
+    let target_work_dir = resolved_args
+        .work_dir
+        .join(resolved_args.platform.target_triple());
     fs.create_dir_all(&target_work_dir)?;
 
     let r_baseline = resolve_native_r_baseline(
-        args.platform,
-        &args.rscript_policy,
+        resolved_args.platform,
+        &resolved_args.rscript_policy,
         &target_work_dir,
         env,
         fs,
@@ -1004,8 +1019,11 @@ pub fn run_release_benchmarks(
         r_baseline.map_or((None, None), |(path, ver)| (Some(path), Some(ver)));
     let rscript_path = rscript_buf.as_deref();
 
-    let discovered =
-        collect_multi_suite_workloads(&args.suite_dirs, args.suite_filter.as_deref(), fs)?;
+    let discovered = collect_multi_suite_workloads(
+        &resolved_args.suite_dirs,
+        resolved_args.suite_filter.as_deref(),
+        fs,
+    )?;
     let ports = ReleasePorts { fs, runner, clock };
 
     let mut workloads = Vec::with_capacity(discovered.len());
@@ -1015,25 +1033,25 @@ pub fn run_release_benchmarks(
             stem,
             &target_work_dir,
             rscript_path,
-            args,
+            &resolved_args,
             &ports,
         )?);
     }
 
     let report = ReleaseTargetBenchmarkReport {
-        platform: args.platform,
-        warmup_runs: args.warmup_runs,
-        measured_runs: args.measured_runs,
+        platform: resolved_args.platform,
+        warmup_runs: resolved_args.warmup_runs,
+        measured_runs: resolved_args.measured_runs,
         official_r_version,
         opt_audit,
         workloads,
     };
 
-    ensure_parent_dir(&args.json_out, fs)?;
+    ensure_parent_dir(&resolved_args.json_out, fs)?;
     let json_payload = serialize_release_target_report(&report);
-    fs.write_bytes(&args.json_out, json_payload.as_bytes())?;
+    fs.write_bytes(&resolved_args.json_out, json_payload.as_bytes())?;
 
-    if let Some(md_out) = &args.markdown_out {
+    if let Some(md_out) = &resolved_args.markdown_out {
         ensure_parent_dir(md_out, fs)?;
         let md_payload = render_single_target_release_markdown(&report);
         fs.write_bytes(md_out, md_payload.as_bytes())?;

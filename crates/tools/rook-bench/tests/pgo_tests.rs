@@ -7,7 +7,7 @@ use rook_bench::{
     BenchCommandOutput, BenchCommandSpec, BenchFsPort, BenchProcessPort, BenchSubcommand,
     PgoMergeArgs, PgoTrainArgs, ProcessExitStatus, StdBenchFs, ToolDiscoveryEnv,
     collect_conformance_samples, discover_llvm_profdata, merge_pgo_profiles, parse_bench_cli,
-    quote_hyperfine_path, run_bench_cli_with_ports, run_pgo_training_corpus,
+    quote_hyperfine_path, resolve_relative_path, run_bench_cli_with_ports, run_pgo_training_corpus,
 };
 use rook_codegen::{LlvmToolDriver, OptLevel};
 use rook_error::{RookError, RookResult, ensure};
@@ -354,6 +354,11 @@ impl BenchProcessPort for PgoMockRunner<'_> {
                 stderr: "simulated tool failure".to_owned(),
             });
         }
+        ensure(
+            !(spec.args.first().and_then(|a| a.to_str()) == Some("fmt")
+                && spec.args.iter().any(|a| a.to_str() == Some("--check"))),
+            "pgo-train must invoke `rook fmt <file>` without `--check`",
+        )?;
         if self.emit_profraw
             && let Some(prof_tpl) = spec.env.get("LLVM_PROFILE_FILE")
             && let Some(prof_dir) = Path::new(prof_tpl).parent()
@@ -503,6 +508,16 @@ fn profdata_discovery_and_std_fs_helpers_cover_all_branches() -> RookResult<()> 
     fs::write(tmp.join("b.txt"), b"txt").map_err(|e| RookError::io_with_path(&tmp, e))?;
     fs::write(tmp.join("noext"), b"x").map_err(|e| RookError::io_with_path(&tmp, e))?;
     let std_fs = StdBenchFs;
+    ensure(
+        resolve_relative_path(Path::new("/ws/sub"), Path::new("./a/../b/file.R"))
+            == Path::new("/ws/sub").join("b").join("file.R")
+            && resolve_relative_path(Path::new("/ws"), Path::new("/abs/file.R"))
+                == Path::new("/abs/file.R")
+            && resolve_relative_path(Path::new(""), Path::new("rel/file.R"))
+                == Path::new("rel/file.R")
+            && std_fs.resolve_path(Path::new("./benches")).has_root(),
+        "resolve_relative_path and StdBenchFs::resolve_path cover all branches",
+    )?;
     ensure(
         std_fs.list_files_with_ext(&tmp, "profraw")?.len() == 1,
         "ext",
@@ -1068,5 +1083,281 @@ fn pgo_training_corpus_fs_and_conformance_fault_branches() -> RookResult<()> {
     ensure(
         collect_conformance_samples(Path::new("/ws/tests/conformance"), &mock_fs).is_err(),
         "conformance root list error",
+    )
+}
+
+/// Filesystem adapter anchored at `anchor` emulating relative CWD resolution without mutating global `chdir`.
+struct AnchoredFs {
+    /// Simulated process working directory root.
+    anchor: PathBuf,
+}
+
+impl BenchFsPort for AnchoredFs {
+    /// Reads UTF-8 text from `path` resolved against `self.anchor`.
+    ///
+    /// # Arguments
+    /// * `path` - Relative or absolute path.
+    ///
+    /// # Returns
+    /// File contents as `String`.
+    ///
+    /// # Errors
+    /// Propagates [`StdBenchFs::read_to_string`] errors.
+    fn read_to_string(&self, path: &Path) -> RookResult<String> {
+        StdBenchFs.read_to_string(&self.resolve_path(path))
+    }
+
+    /// Reads raw bytes from `path` resolved against `self.anchor`.
+    ///
+    /// # Arguments
+    /// * `path` - Relative or absolute path.
+    ///
+    /// # Returns
+    /// Owned byte vector.
+    ///
+    /// # Errors
+    /// Propagates [`StdBenchFs::read_bytes`] errors.
+    fn read_bytes(&self, path: &Path) -> RookResult<Vec<u8>> {
+        StdBenchFs.read_bytes(&self.resolve_path(path))
+    }
+
+    /// Writes `bytes` to `path` resolved against `self.anchor`.
+    ///
+    /// # Arguments
+    /// * `path` - Destination path.
+    /// * `bytes` - Payload slice.
+    ///
+    /// # Returns
+    /// `Ok(())` on write completion.
+    ///
+    /// # Errors
+    /// Propagates [`StdBenchFs::write_bytes`] errors.
+    fn write_bytes(&self, path: &Path, bytes: &[u8]) -> RookResult<()> {
+        StdBenchFs.write_bytes(&self.resolve_path(path), bytes)
+    }
+
+    /// Creates `dir` resolved against `self.anchor`.
+    ///
+    /// # Arguments
+    /// * `dir` - Directory path.
+    ///
+    /// # Returns
+    /// `Ok(())` on success.
+    ///
+    /// # Errors
+    /// Propagates [`StdBenchFs::create_dir_all`] errors.
+    fn create_dir_all(&self, dir: &Path) -> RookResult<()> {
+        StdBenchFs.create_dir_all(&self.resolve_path(dir))
+    }
+
+    /// Lists files with `ext` inside `dir` resolved against `self.anchor`.
+    ///
+    /// # Arguments
+    /// * `dir` - Directory path.
+    /// * `ext` - Extension without leading dot.
+    ///
+    /// # Returns
+    /// Sorted matching paths.
+    ///
+    /// # Errors
+    /// Propagates [`StdBenchFs::list_files_with_ext`] errors.
+    fn list_files_with_ext(&self, dir: &Path, ext: &str) -> RookResult<Vec<PathBuf>> {
+        StdBenchFs.list_files_with_ext(&self.resolve_path(dir), ext)
+    }
+
+    /// Lists subdirectories inside `dir` resolved against `self.anchor`.
+    ///
+    /// # Arguments
+    /// * `dir` - Parent directory path.
+    ///
+    /// # Returns
+    /// Sorted subdirectory paths.
+    ///
+    /// # Errors
+    /// Propagates [`StdBenchFs::list_subdirs`] errors.
+    fn list_subdirs(&self, dir: &Path) -> RookResult<Vec<PathBuf>> {
+        StdBenchFs.list_subdirs(&self.resolve_path(dir))
+    }
+
+    /// Checks file existence after resolving `path` against `self.anchor`.
+    ///
+    /// # Arguments
+    /// * `path` - Candidate file path.
+    ///
+    /// # Returns
+    /// `true` when the resolved file exists.
+    fn is_file(&self, path: &Path) -> bool {
+        StdBenchFs.is_file(&self.resolve_path(path))
+    }
+
+    /// Resolves `path` against `self.anchor` via [`resolve_relative_path`].
+    ///
+    /// # Arguments
+    /// * `path` - Candidate filesystem path.
+    ///
+    /// # Returns
+    /// Anchor-resolved [`PathBuf`].
+    fn resolve_path(&self, path: &Path) -> PathBuf {
+        resolve_relative_path(&self.anchor, path)
+    }
+}
+
+/// Process runner asserting that every `.R`, binary, and `-o` path is valid from `spec.working_dir`.
+struct CwdCheckingRunner;
+
+impl BenchProcessPort for CwdCheckingRunner {
+    /// Verifies child working-directory path invariants and simulates `.profraw` / `.profdata` emission.
+    ///
+    /// # Arguments
+    /// * `spec` - Child command specification.
+    ///
+    /// # Returns
+    /// Successful [`BenchCommandOutput`].
+    ///
+    /// # Errors
+    /// Returns [`RookError`] if any path in `spec` would fail resolution from `spec.working_dir`.
+    fn run_command(&self, spec: &BenchCommandSpec) -> RookResult<BenchCommandOutput> {
+        ensure(
+            spec.working_dir.has_root() && spec.working_dir.is_dir(),
+            "child working_dir must exist as a rooted directory",
+        )?;
+        ensure(
+            spec.binary.has_root(),
+            "child binary path must be rooted across working_dir changes",
+        )?;
+        for arg in &spec.args {
+            let text = arg.to_string_lossy();
+            if text.ends_with(".R") {
+                let from_child_cwd = resolve_relative_path(&spec.working_dir, Path::new(&*text));
+                ensure(
+                    from_child_cwd.is_file(),
+                    "every .R input must resolve to an existing file from child working_dir",
+                )?;
+            }
+        }
+        if spec.args.first().and_then(|a| a.to_str()) == Some("build")
+            && let Some(aot_out) = spec.args.get(4)
+        {
+            let aot_from_cwd = resolve_relative_path(&spec.working_dir, Path::new(aot_out));
+            fs::write(&aot_from_cwd, b"AOT")
+                .map_err(|e| RookError::io_with_path(&aot_from_cwd, e))?;
+        }
+        if let Some(prof_tpl) = spec.env.get("LLVM_PROFILE_FILE")
+            && let Some(prof_dir) = Path::new(prof_tpl).parent()
+        {
+            let resolved_prof = resolve_relative_path(&spec.working_dir, prof_dir);
+            let shard = resolved_prof.join("rook-1-1.profraw");
+            fs::write(&shard, b"RAW").map_err(|e| RookError::io_with_path(&shard, e))?;
+        }
+        if spec.args.first().and_then(|a| a.to_str()) == Some("merge")
+            && let Some(out_arg) = spec.args.get(2)
+        {
+            let out_from_cwd = resolve_relative_path(&spec.working_dir, Path::new(out_arg));
+            fs::write(&out_from_cwd, b"PROFDATA")
+                .map_err(|e| RookError::io_with_path(&out_from_cwd, e))?;
+        }
+        Ok(BenchCommandOutput {
+            status: ProcessExitStatus::from_raw(0),
+            stdout: "ok\n".to_owned(),
+            stderr: String::new(),
+        })
+    }
+}
+
+/// Regression test for CI `v0.0.1`: verifies `Path::new(".")` default root and relative CLI paths
+/// resolve cleanly when child processes execute inside `aot-scratch` and `profraw_dir`.
+///
+/// # Returns
+/// `Ok(())` when relative `pgo-train` and `ToolDiscoveryEnv` resolution succeed end-to-end.
+///
+/// # Errors
+/// Returns [`RookError`] on any path resolution or assertion failure.
+#[test]
+fn relative_default_root_and_cli_paths_succeed_across_scratch_working_dirs() -> RookResult<()> {
+    let ws = std::env::temp_dir().join(format!("rook_pgo_rel_cwd_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&ws);
+    fs::create_dir_all(ws.join("benches")).map_err(|e| RookError::io_with_path(&ws, e))?;
+    fs::create_dir_all(ws.join("tests").join("conformance").join("01_dom"))
+        .map_err(|e| RookError::io_with_path(&ws, e))?;
+    fs::create_dir_all(ws.join("bin")).map_err(|e| RookError::io_with_path(&ws, e))?;
+
+    fs::write(
+        ws.join("benches").join("01_mandelbrot.R"),
+        b"# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\nprint(1L)\n",
+    )
+    .map_err(|e| RookError::io_with_path(&ws, e))?;
+    fs::write(
+        ws.join("tests")
+            .join("conformance")
+            .join("01_dom")
+            .join("01_ok.R"),
+        b"# RUN: %rook run %s\nprint(2L)\n",
+    )
+    .map_err(|e| RookError::io_with_path(&ws, e))?;
+    for tool in ["rook", "rook-fc1", "llvm-profdata"] {
+        fs::write(ws.join("bin").join(tool), b"BIN")
+            .map_err(|e| RookError::io_with_path(&ws, e))?;
+    }
+
+    let fs_port = AnchoredFs { anchor: ws.clone() };
+    let rel_env = ToolDiscoveryEnv::new(vec![PathBuf::from("./bin")]);
+    ensure(
+        rel_env.resolve_binary("rook", None, &fs_port)?.has_root()
+            && rel_env
+                .resolve_binary("rook", Some(Path::new("./bin/rook")), &fs_port)?
+                .has_root(),
+        "ToolDiscoveryEnv resolves relative search_dirs and explicit paths",
+    )?;
+
+    let summary = run_bench_cli_with_ports(
+        &argv(&[
+            "rook-bench",
+            "pgo-train",
+            "--rook-bin",
+            "./bin/rook",
+            "--rook-fc1-bin",
+            "./bin/rook-fc1",
+            "--profraw-dir",
+            "./pgo",
+            "--merged-out",
+            "./pgo-merged/merged.profdata",
+            "--llvm-profdata-bin",
+            "./bin/llvm-profdata",
+        ]),
+        Path::new("."),
+        &StubLlvmDriver,
+        &rel_env,
+        &fs_port,
+        &CwdCheckingRunner,
+    )?;
+    ensure(
+        summary.contains("1 bench workloads, 1 conformance samples, 9 commands")
+            && ws.join("pgo-merged").join("merged.profdata").is_file(),
+        "relative pgo-train completed and wrote merged.profdata",
+    )?;
+
+    let _ = fs::remove_dir_all(&ws);
+
+    let mut dir_fail_fs = PgoMockFs::default();
+    dir_fail_fs.put("/explicit/llvm-profdata", "BIN");
+    dir_fail_fs.put("/pgo/a.profraw", "RAW1");
+    dir_fail_fs
+        .fail_dirs
+        .insert(PathBuf::from("/fail_merged_parent"));
+    let fail_runner = PgoMockRunner::basic(&dir_fail_fs);
+    ensure(
+        merge_pgo_profiles(
+            &PgoMergeArgs {
+                profraw_dir: PathBuf::from("/pgo"),
+                merged_out: PathBuf::from("/fail_merged_parent/merged.profdata"),
+                llvm_profdata_bin: Some(PathBuf::from("/explicit/llvm-profdata")),
+            },
+            Path::new("rustc"),
+            &ToolDiscoveryEnv::new(Vec::new()),
+            &dir_fail_fs,
+            &fail_runner,
+        )
+        .is_err(),
+        "merged_out parent create_dir_all Io error",
     )
 }

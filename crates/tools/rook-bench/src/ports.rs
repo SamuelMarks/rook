@@ -9,9 +9,37 @@ use rook_error::{RookError, RookResult};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
+
+/// Resolves a relative `path` against `base`, normalizing `.` and lexical `..` segments
+/// without adding Windows `\\?\` verbatim prefixes or requiring `path` to exist on disk.
+///
+/// # Arguments
+/// * `base` - Anchor directory prepended when `path` lacks a root and `base` is non-empty.
+/// * `path` - Candidate filesystem path to resolve.
+///
+/// # Returns
+/// Anchor-independent [`PathBuf`] safe across child process `current_dir` changes.
+#[must_use]
+pub fn resolve_relative_path(base: &Path, path: &Path) -> PathBuf {
+    if path.has_root() || base.as_os_str().is_empty() {
+        return path.to_path_buf();
+    }
+    let mut resolved = base.to_path_buf();
+    for component in path.components() {
+        if component == Component::CurDir {
+            continue;
+        }
+        if component == Component::ParentDir {
+            let _ = resolved.pop();
+        } else {
+            resolved.push(component.as_os_str());
+        }
+    }
+    resolved
+}
 
 /// Strongly typed subprocess invocation specification.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,6 +163,20 @@ pub trait BenchFsPort {
     /// # Returns
     /// `true` if `path` points to an existing regular file.
     fn is_file(&self, path: &Path) -> bool;
+
+    /// Resolves `path` into an anchor-independent path safe across child `current_dir` changes.
+    ///
+    /// Virtual in-memory implementations default to returning `path` unchanged, while
+    /// [`StdBenchFs`] anchors relative paths against [`std::env::current_dir`].
+    ///
+    /// # Arguments
+    /// * `path` - Candidate filesystem path.
+    ///
+    /// # Returns
+    /// Resolved [`PathBuf`].
+    fn resolve_path(&self, path: &Path) -> PathBuf {
+        path.to_path_buf()
+    }
 }
 
 /// Production [`BenchFsPort`] backed by portable `std::fs` calls.
@@ -258,6 +300,18 @@ impl BenchFsPort for StdBenchFs {
     fn is_file(&self, path: &Path) -> bool {
         path.is_file()
     }
+
+    /// Resolves relative host paths against [`std::env::current_dir`] via [`resolve_relative_path`].
+    ///
+    /// # Arguments
+    /// * `path` - Candidate host filesystem path.
+    ///
+    /// # Returns
+    /// Absolute [`PathBuf`] anchored at the current working directory.
+    fn resolve_path(&self, path: &Path) -> PathBuf {
+        let cwd = std::env::current_dir().unwrap_or_default();
+        resolve_relative_path(&cwd, path)
+    }
 }
 
 /// Subprocess execution boundary port enabling deterministic scripted tests.
@@ -362,8 +416,9 @@ impl ToolDiscoveryEnv {
         fs: &dyn BenchFsPort,
     ) -> RookResult<PathBuf> {
         if let Some(override_path) = explicit {
-            if fs.is_file(override_path) {
-                return Ok(override_path.to_path_buf());
+            let resolved = fs.resolve_path(override_path);
+            if fs.is_file(&resolved) {
+                return Ok(resolved);
             }
             return Err(RookError::BenchmarkCliUsage {
                 message: format!(
@@ -375,7 +430,8 @@ impl ToolDiscoveryEnv {
 
         let exe_variant = format!("{program_name}.exe");
         for dir in &self.search_dirs {
-            let candidates = [dir.join(program_name), dir.join(&exe_variant)];
+            let abs_dir = fs.resolve_path(dir);
+            let candidates = [abs_dir.join(program_name), abs_dir.join(&exe_variant)];
             if let Some(found) = candidates.into_iter().find(|cand| fs.is_file(cand)) {
                 return Ok(found);
             }

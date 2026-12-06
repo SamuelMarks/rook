@@ -593,25 +593,40 @@ pub fn run_comparative_benchmarks(
     fs: &dyn BenchFsPort,
     runner: &dyn BenchProcessPort,
 ) -> RookResult<String> {
-    let existing_md = fs.read_to_string(&args.markdown_out)?;
+    let resolved_args = BenchmarkCliArgs {
+        suite_dir: fs.resolve_path(&args.suite_dir),
+        markdown_out: fs.resolve_path(&args.markdown_out),
+        work_dir: fs.resolve_path(&args.work_dir),
+        warmup_runs: args.warmup_runs,
+        measured_runs: args.measured_runs,
+        suite_filter: args.suite_filter.clone(),
+        rook_bin: args.rook_bin.clone(),
+        rscript_bin: args.rscript_bin.clone(),
+        hyperfine_bin: args.hyperfine_bin.clone(),
+    };
+    let existing_md = fs.read_to_string(&resolved_args.markdown_out)?;
     let (md_before, md_after) = split_benchmark_table_markers(&existing_md)?;
-    fs.create_dir_all(&args.work_dir)?;
+    fs.create_dir_all(&resolved_args.work_dir)?;
 
     let tools = ResolvedBenchTools {
-        rscript: env.resolve_binary("Rscript", args.rscript_bin.as_deref(), fs)?,
-        rook: env.resolve_binary("rook", args.rook_bin.as_deref(), fs)?,
-        hyperfine: env.resolve_binary("hyperfine", args.hyperfine_bin.as_deref(), fs)?,
+        rscript: env.resolve_binary("Rscript", resolved_args.rscript_bin.as_deref(), fs)?,
+        rook: env.resolve_binary("rook", resolved_args.rook_bin.as_deref(), fs)?,
+        hyperfine: env.resolve_binary("hyperfine", resolved_args.hyperfine_bin.as_deref(), fs)?,
     };
 
-    let r_version = probe_official_r_version(&tools.rscript, &args.work_dir, runner)?;
-    let workloads = collect_filtered_workloads(&args.suite_dir, args.suite_filter.as_deref(), fs)?;
+    let r_version = probe_official_r_version(&tools.rscript, &resolved_args.work_dir, runner)?;
+    let workloads = collect_filtered_workloads(
+        &resolved_args.suite_dir,
+        resolved_args.suite_filter.as_deref(),
+        fs,
+    )?;
 
     let mut rows = Vec::with_capacity(workloads.len());
     for (r_path, stem) in &workloads {
         rows.push(benchmark_single_workload(
             r_path,
             stem,
-            args,
+            &resolved_args,
             &tools,
             (fs, runner),
         )?);
@@ -619,7 +634,7 @@ pub fn run_comparative_benchmarks(
 
     let table = render_benchmark_table(&rows, &r_version);
     let updated_md = splice_benchmark_table(&md_before, &table, &md_after);
-    fs.write_bytes(&args.markdown_out, updated_md.as_bytes())?;
+    fs.write_bytes(&resolved_args.markdown_out, updated_md.as_bytes())?;
 
     Ok(format!(
         "rook-bench compare ok: updated {} ({} workloads vs GNU R {})\n\n{table}",
