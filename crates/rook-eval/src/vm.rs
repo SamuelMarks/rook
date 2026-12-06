@@ -7,8 +7,9 @@
 
 use crate::coerce::{to_chr_vec, to_int_vec, to_lgl_vec, to_list_elems};
 use crate::fast_plan::{
-    BaseGuardEpoch, ClosurePurityTier, is_eager_safe_raw_arg, is_guarded_base_primitive,
-    match_strict_args, try_eval_pure_call_arg,
+    BaseGuardEpoch, ClosurePurityTier, FastExecStack, is_eager_safe_raw_arg,
+    is_guarded_base_primitive, match_strict_args, try_eval_pure_call_arg,
+    try_upgrade_self_plan_with_kernels,
 };
 use crate::oop::{S3DispatchEpoch, S3MethodCache, S4ClassDef, S4GenericDef, is_s3_dotted_binding};
 use crate::subset::{apply_subassign_double, apply_subassign_single, match_name_index};
@@ -17,8 +18,77 @@ use crate::value::{
     rt_err,
 };
 use rook_core::{RInteger, RLogical};
+use rook_error::RookError;
 use std::collections::BTreeMap;
 use std::rc::Rc;
+
+/// Generational handle to a lexical [`EnvSlot`] in [`Vm::envs`], detecting stale `ABA` slot reuse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(C)]
+pub struct EnvGenId {
+    /// Zero-based arena slot index in `Vm::envs`.
+    pub slot: u32,
+    /// Monotonic slot generation counter at allocation time.
+    pub generation: u32,
+}
+
+impl EnvGenId {
+    /// Constructs a new [`EnvGenId`] from `slot` and `generation`.
+    ///
+    /// # Arguments
+    /// * `slot` - Zero-based arena slot index.
+    /// * `generation` - Slot generation counter.
+    ///
+    /// # Returns
+    /// Typed [`EnvGenId`].
+    #[must_use]
+    pub const fn new(slot: u32, generation: u32) -> Self {
+        Self { slot, generation }
+    }
+
+    /// Converts `self.slot` into a `usize` slice index without `as` casts.
+    ///
+    /// # Returns
+    /// Zero-based `usize` index.
+    #[must_use]
+    pub fn index(self) -> usize {
+        usize::try_from(self.slot).unwrap_or(usize::MAX)
+    }
+}
+
+/// Generational handle to a lazy [`PromiseEntry`] in [`Vm::promises`], detecting stale `ABA` slot reuse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(C)]
+pub struct PromiseGenId {
+    /// Zero-based arena slot index in `Vm::promises`.
+    pub slot: u32,
+    /// Monotonic slot generation counter at allocation time.
+    pub generation: u32,
+}
+
+impl PromiseGenId {
+    /// Constructs a new [`PromiseGenId`] from `slot` and `generation`.
+    ///
+    /// # Arguments
+    /// * `slot` - Zero-based arena slot index.
+    /// * `generation` - Slot generation counter.
+    ///
+    /// # Returns
+    /// Typed [`PromiseGenId`].
+    #[must_use]
+    pub const fn new(slot: u32, generation: u32) -> Self {
+        Self { slot, generation }
+    }
+
+    /// Converts `self.slot` into a `usize` slice index without `as` casts.
+    ///
+    /// # Returns
+    /// Zero-based `usize` index.
+    #[must_use]
+    pub fn index(self) -> usize {
+        usize::try_from(self.slot).unwrap_or(usize::MAX)
+    }
+}
 
 /// Binding stored inside an [`EnvSlot`] frame.
 #[derive(Debug, Clone)]
@@ -157,12 +227,56 @@ pub struct RestartEntry {
     pub handler_fn: Option<RVal>,
 }
 
+/// Runtime tracking record for a registered AOT [`rook_rt::NativeKernelEntry`].
+#[derive(Debug, Clone)]
+pub struct RegisteredNativeKernel {
+    /// Immutable C-ABI kernel descriptor metadata.
+    pub entry: rook_rt::NativeKernelEntry,
+    /// `ClosureVal::id` bound on initial `.GlobalEnv` definition (`None` before definition).
+    pub bound_closure_id: Option<u32>,
+    /// `true` once the `.GlobalEnv` binding has been overwritten or removed.
+    pub shadowed: bool,
+}
+
+/// Default maximum nested closure/fast-plan call depth (`options(expressions = 5000)`).
+pub const DEFAULT_MAX_RECURSION_DEPTH: usize = 5000;
+
+/// Minimum live environment/promise threshold before automatic mark-sweep collection runs.
+pub const MIN_GC_THRESHOLD: usize = 4096;
+
+/// Maximum number of reusable [`FastExecStack`] slabs retained in [`Vm::fast_stack_pool`].
+const MAX_POOLED_FAST_STACKS: usize = 8;
+
 /// Complete R 4.x execution state for scripts and REPL sessions.
 pub struct Vm {
     /// Arena of lexical environments (`0 = emptyenv`, `1 = baseenv`, `2 = .GlobalEnv`).
     pub envs: Vec<EnvSlot>,
+    /// Free-list of reclaimed `envs` indices (`>= 3`) available for `O(1)` reuse.
+    pub free_env_ids: Vec<u32>,
+    /// Liveness bitmap tracking occupied vs swept entries in `envs`.
+    pub live_env_bitmap: Vec<bool>,
+    /// Per-slot generation counters incremented whenever an `envs` slot is swept or recycled.
+    pub env_generations: Vec<u32>,
     /// Arena of lazy promises.
     pub promises: Vec<PromiseEntry>,
+    /// Free-list of reclaimed `promises` indices available for `O(1)` reuse.
+    pub free_promise_ids: Vec<u32>,
+    /// Liveness bitmap tracking occupied vs swept entries in `promises`.
+    pub live_promise_bitmap: Vec<bool>,
+    /// Per-slot generation counters incremented whenever a `promises` slot is swept.
+    pub promise_generations: Vec<u32>,
+    /// Adaptive live allocation threshold triggering automatic mark-sweep GC.
+    pub next_gc_threshold: usize,
+    /// Total number of mark-sweep garbage collections completed in this session.
+    pub gc_collections: u64,
+    /// Temporary `RVal` root buffer pinning in-flight fast-plan registers across dynamic calls.
+    pub gc_pinned_rvals: Vec<RVal>,
+    /// Reusable pool of contiguous [`FastExecStack`] slabs.
+    pub fast_stack_pool: Vec<FastExecStack>,
+    /// Number of currently executing [`Vm::exec_fast_plan`] stack activations.
+    pub active_fast_plans: usize,
+    /// Maximum allowed closure / fast-plan recursion depth (`options(expressions)`).
+    pub max_recursion_depth: usize,
     /// Active closure call stack (`sys.nframe() == call_stack.len()`).
     pub call_stack: Vec<CallFrame>,
     /// Condition handler stack.
@@ -185,6 +299,12 @@ pub struct Vm {
     pub s3_dispatch_epoch: S3DispatchEpoch,
     /// Epoch-guarded inline S3 `UseMethod` and `Ops`/`Math`/`Summary` dispatch cache.
     pub s3_cache: S3MethodCache,
+    /// Registered compiled `@rook_fn_*` native machine-code kernels indexed by [`rook_rt::KernelId`].
+    pub native_kernels: Vec<RegisteredNativeKernel>,
+    /// Lookup map from R `.GlobalEnv` function name to `(KernelId, arity)`.
+    pub native_kernel_by_name: BTreeMap<String, (rook_rt::KernelId, u16)>,
+    /// Registered clean-room `.RookCall` foreign C-ABI callables keyed by symbol name.
+    pub foreign_callables: BTreeMap<String, rook_rt::ForeignCallable>,
     /// Trailing CLI arguments returned by `commandArgs(trailingOnly = TRUE)`.
     pub trailing_args: Vec<String>,
     /// Captured standard output buffer (`print`, `cat`).
@@ -233,7 +353,19 @@ impl Vm {
                     bindings: BTreeMap::new(),
                 },
             ],
+            free_env_ids: Vec::new(),
+            live_env_bitmap: vec![true, true, true],
+            env_generations: vec![0, 0, 0],
             promises: Vec::new(),
+            free_promise_ids: Vec::new(),
+            live_promise_bitmap: Vec::new(),
+            promise_generations: Vec::new(),
+            next_gc_threshold: MIN_GC_THRESHOLD,
+            gc_collections: 0,
+            gc_pinned_rvals: Vec::new(),
+            fast_stack_pool: Vec::new(),
+            active_fast_plans: 0,
+            max_recursion_depth: DEFAULT_MAX_RECURSION_DEPTH,
             call_stack: Vec::new(),
             handler_stack: Vec::new(),
             restart_stack: Vec::new(),
@@ -245,6 +377,9 @@ impl Vm {
             base_guard_epoch: BaseGuardEpoch::INITIAL,
             s3_dispatch_epoch: S3DispatchEpoch::INITIAL,
             s3_cache: S3MethodCache::default(),
+            native_kernels: Vec::new(),
+            native_kernel_by_name: BTreeMap::new(),
+            foreign_callables: BTreeMap::new(),
             trailing_args,
             stdout: String::new(),
         };
@@ -270,6 +405,212 @@ impl Vm {
         self.s3_dispatch_epoch
     }
 
+    /// Registers a validated AOT [`rook_rt::NativeKernelEntry`] in `self.native_kernels`.
+    ///
+    /// # Arguments
+    /// * `entry` - Validated native kernel descriptor.
+    ///
+    /// # Returns
+    /// Assigned [`rook_rt::KernelId`].
+    pub fn register_native_kernel(
+        &mut self,
+        entry: rook_rt::NativeKernelEntry,
+    ) -> rook_rt::KernelId {
+        let kid =
+            rook_rt::KernelId::from_raw(u32::try_from(self.native_kernels.len()).unwrap_or(0));
+        let arity = entry.arity;
+        let name = entry.symbol_name.clone();
+        let bound_closure_id = self
+            .envs
+            .get(usize::try_from(Self::GLOBAL_ENV).unwrap_or(2))
+            .and_then(|env| match env.bindings.get(&name) {
+                Some(VarSlot::Eager(RVal::Closure(cl))) => Some(cl.id),
+                _ => None,
+            });
+        self.native_kernels.push(RegisteredNativeKernel {
+            entry,
+            bound_closure_id,
+            shadowed: false,
+        });
+        self.native_kernel_by_name.insert(name, (kid, arity));
+        kid
+    }
+
+    /// Attempts to execute a registered `@rook_fn_*` native machine-code kernel when
+    /// `BaseGuardEpoch::INITIAL`, `S3DispatchEpoch::INITIAL`, `.GlobalEnv` closure identity,
+    /// `!is_object()`, and `NativeKernelSig` shape/type guards all hold.
+    ///
+    /// # Arguments
+    /// * `kernel_id` - Registered [`rook_rt::KernelId`].
+    /// * `args` - Evaluated positional actuals.
+    ///
+    /// # Returns
+    /// `Some(RVal)` when executed natively, or `None` to deoptimize cleanly to bytecode/AST fallback.
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub fn try_invoke_native_kernel(
+        &self,
+        kernel_id: rook_rt::KernelId,
+        args: &[RVal],
+    ) -> Option<RVal> {
+        use rook_rt::{NativeKernelSig, NativeParamAbi as P, NativeRetAbi as R};
+
+        let rec = self.native_kernels.get(kernel_id.index())?;
+        if rec.shadowed
+            || self.base_guard_epoch.raw() != rec.entry.required_base_epoch
+            || self.s3_dispatch_epoch != S3DispatchEpoch::INITIAL
+            || usize::from(rec.entry.arity) != args.len()
+            || args.iter().any(RVal::is_object)
+        {
+            return None;
+        }
+        let expected_id = rec.bound_closure_id?;
+        let cur_ok = self
+            .envs
+            .get(usize::try_from(Self::GLOBAL_ENV).unwrap_or(2))
+            .and_then(|env| env.bindings.get(&rec.entry.symbol_name))
+            .is_some_and(
+                |slot| matches!(slot, VarSlot::Eager(RVal::Closure(cl)) if cl.id == expected_id),
+            );
+        if !cur_ok {
+            return None;
+        }
+
+        let fn_ptr = rec.entry.fn_ptr;
+        let h = rec.entry.sig_hash;
+        if h == NativeKernelSig::new(vec![P::I32], R::I32).sig_hash() {
+            let a0 = args
+                .first()
+                .and_then(crate::fast_scalar::literal_finite_i32)?;
+            // SAFETY: `rec.entry` was validated against `(i32) -> i32` `extern "C"` signature.
+            let f = unsafe {
+                core::mem::transmute::<*const (), unsafe extern "C" fn(i32) -> i32>(fn_ptr)
+            };
+            // SAFETY: Pure `i32` value argument satisfies C-ABI preconditions.
+            let out = unsafe { f(a0) };
+            return Some(RVal::scalar_int(RInteger::from_raw_abi(out)));
+        }
+        if h == NativeKernelSig::new(vec![P::I32, P::I32], R::I32).sig_hash() {
+            let a0 = args
+                .first()
+                .and_then(crate::fast_scalar::literal_finite_i32)?;
+            let a1 = args
+                .get(1)
+                .and_then(crate::fast_scalar::literal_finite_i32)?;
+            // SAFETY: `rec.entry` was validated against `(i32, i32) -> i32` `extern "C"` signature.
+            let f = unsafe {
+                core::mem::transmute::<*const (), unsafe extern "C" fn(i32, i32) -> i32>(fn_ptr)
+            };
+            // SAFETY: Pure `i32` value arguments satisfy C-ABI preconditions.
+            let out = unsafe { f(a0, a1) };
+            return Some(RVal::scalar_int(RInteger::from_raw_abi(out)));
+        }
+        if h == NativeKernelSig::new(vec![P::F64], R::F64).sig_hash() {
+            let a0 = args
+                .first()
+                .and_then(crate::fast_scalar::literal_scalar_f64)?
+                .to_f64();
+            // SAFETY: `rec.entry` was validated against `(f64) -> f64` `extern "C"` signature.
+            let f = unsafe {
+                core::mem::transmute::<*const (), unsafe extern "C" fn(f64) -> f64>(fn_ptr)
+            };
+            // SAFETY: Pure `f64` value argument satisfies C-ABI preconditions.
+            let out = unsafe { f(a0) };
+            return Some(RVal::scalar_dbl(rook_core::RDouble::from_f64(out)));
+        }
+        if h == NativeKernelSig::new(vec![P::F64, P::F64], R::F64).sig_hash() {
+            let a0 = args
+                .first()
+                .and_then(crate::fast_scalar::literal_scalar_f64)?
+                .to_f64();
+            let a1 = args
+                .get(1)
+                .and_then(crate::fast_scalar::literal_scalar_f64)?
+                .to_f64();
+            // SAFETY: `rec.entry` was validated against `(f64, f64) -> f64` `extern "C"` signature.
+            let f = unsafe {
+                core::mem::transmute::<*const (), unsafe extern "C" fn(f64, f64) -> f64>(fn_ptr)
+            };
+            // SAFETY: Pure `f64` value arguments satisfy C-ABI preconditions.
+            let out = unsafe { f(a0, a1) };
+            return Some(RVal::scalar_dbl(rook_core::RDouble::from_f64(out)));
+        }
+
+        let is_slice_1 = h == NativeKernelSig::new(vec![P::F64SliceRef], R::F64SliceMut).sig_hash();
+        let is_slice_2 = h
+            == NativeKernelSig::new(vec![P::F64SliceRef, P::F64SliceRef], R::F64SliceMut)
+                .sig_hash();
+        let is_slice_3 = h
+            == NativeKernelSig::new(
+                vec![P::F64SliceRef, P::F64SliceRef, P::F64SliceRef],
+                R::F64SliceMut,
+            )
+            .sig_hash();
+        if is_slice_1 || is_slice_2 || is_slice_3 {
+            let mut slices = Vec::with_capacity(args.len());
+            for arg in args {
+                let RVal::Atomic(vb) = arg else { return None };
+                let AtomicStorage::Double(ds) = &vb.storage else {
+                    return None;
+                };
+                if !vb.attrs.is_completely_empty() || !vb.all_finite_or_no_na || ds.is_empty() {
+                    return None;
+                }
+                slices.push(ds.as_slice());
+            }
+            let n = slices.first().map_or(0, |s| s.len());
+            if slices.iter().any(|s| s.len() != n) {
+                return None;
+            }
+            let ptrs: Vec<*mut u8> = slices
+                .iter()
+                .map(|s| rook_rt::abi::alloc_f64_kernel_buf_from_rdouble(s, true))
+                .collect();
+            let p0 = ptrs.first().copied().unwrap_or(core::ptr::null_mut());
+            let p1 = ptrs.get(1).copied().unwrap_or(core::ptr::null_mut());
+            let p2 = ptrs.get(2).copied().unwrap_or(core::ptr::null_mut());
+            let ret_ptr = if is_slice_1 {
+                // SAFETY: `rec.entry` matched `(ptr) -> ptr` SIMD kernel signature.
+                let f = unsafe {
+                    core::mem::transmute::<*const (), unsafe extern "C" fn(*mut u8) -> *mut u8>(
+                        fn_ptr,
+                    )
+                };
+                // SAFETY: `p0` is a tracked 8-byte-aligned buffer of length `n`.
+                unsafe { f(p0) }
+            } else if is_slice_2 {
+                // SAFETY: `rec.entry` matched `(ptr, ptr) -> ptr` SIMD kernel signature.
+                let f = unsafe {
+                    core::mem::transmute::<
+                        *const (),
+                        unsafe extern "C" fn(*mut u8, *mut u8) -> *mut u8,
+                    >(fn_ptr)
+                };
+                // SAFETY: `p0`, `p1` are tracked 8-byte-aligned buffers of length `n`.
+                unsafe { f(p0, p1) }
+            } else {
+                // SAFETY: `rec.entry` matched `(ptr, ptr, ptr) -> ptr` SIMD kernel signature.
+                let f = unsafe {
+                    core::mem::transmute::<
+                        *const (),
+                        unsafe extern "C" fn(*mut u8, *mut u8, *mut u8) -> *mut u8,
+                    >(fn_ptr)
+                };
+                // SAFETY: `p0`, `p1`, `p2` are tracked 8-byte-aligned buffers of length `n`.
+                unsafe { f(p0, p1, p2) }
+            };
+            let out_opt = rook_rt::abi::take_f64_kernel_buf_to_rdouble(ret_ptr);
+            for p in ptrs {
+                if p != ret_ptr {
+                    rook_rt::abi::rook_rt_release(p);
+                }
+            }
+            let (out_vec, out_no_na) = out_opt?;
+            return Some(RVal::dbl_vec_with_no_na(out_vec, out_no_na));
+        }
+        None
+    }
+
     /// Allocates a fresh monotonic identifier.
     ///
     /// # Returns
@@ -280,7 +621,54 @@ impl Vm {
         id
     }
 
-    /// Allocates a new lexical environment with `parent`.
+    /// Returns the total number of completed mark-sweep garbage collections.
+    ///
+    /// # Returns
+    /// Cumulative GC collection count.
+    #[must_use]
+    pub const fn gc_collections(&self) -> u64 {
+        self.gc_collections
+    }
+
+    /// Configures the maximum nested closure/recursion evaluation depth (`>= 1`).
+    ///
+    /// # Arguments
+    /// * `limit` - Maximum active frame depth before [`RookError::RecursionDepthExceeded`] triggers.
+    pub fn set_max_recursion_depth(&mut self, limit: usize) {
+        self.max_recursion_depth = limit.max(1);
+    }
+
+    /// Overrides the live-slot threshold triggering the next automatic [`Self::collect_garbage`] cycle.
+    ///
+    /// # Arguments
+    /// * `threshold` - Next GC trigger threshold (`>= 4`).
+    pub fn set_next_gc_threshold(&mut self, threshold: usize) {
+        self.next_gc_threshold = threshold.max(4);
+    }
+
+    /// Acquires a cleared [`FastExecStack`] slab from `self.fast_stack_pool` (or allocates a fresh one).
+    ///
+    /// # Returns
+    /// Empty [`FastExecStack`] with retained heap capacity when pooled.
+    #[must_use]
+    pub fn acquire_fast_stack(&mut self) -> FastExecStack {
+        let mut stack = self.fast_stack_pool.pop().unwrap_or_default();
+        stack.clear();
+        stack
+    }
+
+    /// Clears `stack` and returns it to `self.fast_stack_pool` if below `MAX_POOLED_FAST_STACKS`.
+    ///
+    /// # Arguments
+    /// * `stack` - Completed [`FastExecStack`] slab.
+    pub fn release_fast_stack(&mut self, mut stack: FastExecStack) {
+        stack.clear();
+        if self.fast_stack_pool.len() < MAX_POOLED_FAST_STACKS {
+            self.fast_stack_pool.push(stack);
+        }
+    }
+
+    /// Allocates a new lexical environment with `parent`, reusing swept `free_env_ids` slots in `O(1)`.
     ///
     /// # Arguments
     /// * `parent` - Optional enclosing environment id.
@@ -288,12 +676,149 @@ impl Vm {
     /// # Returns
     /// Newly allocated environment id.
     pub fn alloc_env(&mut self, parent: Option<u32>) -> u32 {
+        if let Some(reused) = self.free_env_ids.pop() {
+            let idx = usize::try_from(reused).unwrap_or(0);
+            let _ = self.envs.get_mut(idx).map(|slot| {
+                slot.parent = parent;
+                slot.bindings.clear();
+            });
+            let _ = self.live_env_bitmap.get_mut(idx).map(|live| *live = true);
+            return reused;
+        }
         let id = u32::try_from(self.envs.len()).unwrap_or(u32::MAX);
         self.envs.push(EnvSlot {
             parent,
             bindings: BTreeMap::new(),
         });
+        self.live_env_bitmap.push(true);
+        self.env_generations.push(0);
         id
+    }
+
+    /// Captures the current generational [`EnvGenId`] for a live `slot` (`None` if out-of-bounds or freed).
+    ///
+    /// # Arguments
+    /// * `slot` - Environment arena slot index.
+    ///
+    /// # Returns
+    /// `Some(EnvGenId)` when `slot` is live, else `None`.
+    #[must_use]
+    pub fn env_gen_id(&self, slot: u32) -> Option<EnvGenId> {
+        let idx = usize::try_from(slot).unwrap_or(usize::MAX);
+        if !self.live_env_bitmap.get(idx).copied().unwrap_or(false) {
+            return None;
+        }
+        let cur_gen = self.env_generations.get(idx).copied().unwrap_or(0);
+        Some(EnvGenId::new(slot, cur_gen))
+    }
+
+    /// Resolves a generational [`EnvGenId`] into its live [`EnvSlot`] (`None` if swept or `ABA`-reused).
+    ///
+    /// # Arguments
+    /// * `id` - Generational environment handle.
+    ///
+    /// # Returns
+    /// `Some(&EnvSlot)` when `id` matches the active slot generation, else `None`.
+    #[must_use]
+    pub fn resolve_env_gen(&self, id: EnvGenId) -> Option<&EnvSlot> {
+        let idx = id.index();
+        if !self.live_env_bitmap.get(idx).copied().unwrap_or(false)
+            || self.env_generations.get(idx).copied() != Some(id.generation)
+        {
+            return None;
+        }
+        self.envs.get(idx)
+    }
+
+    /// Immediately reclaims an unreachable ephemeral `env_id` (`>= 3`) onto `free_env_ids` in `O(1)`.
+    ///
+    /// # Arguments
+    /// * `env_id` - Ephemeral call-frame environment id proven non-escaping.
+    pub fn recycle_ephemeral_env(&mut self, env_id: u32) {
+        if env_id > Self::GLOBAL_ENV {
+            let idx = usize::try_from(env_id).unwrap_or(usize::MAX);
+            if self.live_env_bitmap.get(idx).copied().unwrap_or(false) {
+                let _ = self.envs.get_mut(idx).map(|slot| {
+                    slot.parent = None;
+                    slot.bindings.clear();
+                });
+                let _ = self.live_env_bitmap.get_mut(idx).map(|live| *live = false);
+                let _ = self
+                    .env_generations
+                    .get_mut(idx)
+                    .map(|g| *g = g.saturating_add(1));
+                self.free_env_ids.push(env_id);
+            }
+        }
+    }
+
+    /// Allocates a [`PromiseEntry`] with `state`, reusing swept `free_promise_ids` slots in `O(1)`.
+    ///
+    /// # Arguments
+    /// * `expr` - Unevaluated or value expression.
+    /// * `env_id` - Evaluation environment id.
+    /// * `state` - Initial [`PromiseStatus`].
+    ///
+    /// # Returns
+    /// Promise table id.
+    fn alloc_promise_with_state(&mut self, expr: RVal, env_id: u32, state: PromiseStatus) -> u32 {
+        if let Some(reused) = self.free_promise_ids.pop() {
+            let idx = usize::try_from(reused).unwrap_or(0);
+            let _ = self.promises.get_mut(idx).map(|slot| {
+                slot.expr = expr;
+                slot.env_id = env_id;
+                slot.state = state;
+            });
+            let _ = self
+                .live_promise_bitmap
+                .get_mut(idx)
+                .map(|live| *live = true);
+            return reused;
+        }
+        let pid = u32::try_from(self.promises.len()).unwrap_or(u32::MAX);
+        self.promises.push(PromiseEntry {
+            expr,
+            env_id,
+            state,
+        });
+        self.live_promise_bitmap.push(true);
+        self.promise_generations.push(0);
+        pid
+    }
+
+    /// Captures the current generational [`PromiseGenId`] for a live `slot` (`None` if out-of-bounds or swept).
+    ///
+    /// # Arguments
+    /// * `slot` - Promise arena slot index.
+    ///
+    /// # Returns
+    /// `Some(PromiseGenId)` when `slot` is live, else `None`.
+    #[must_use]
+    pub fn promise_gen_id(&self, slot: u32) -> Option<PromiseGenId> {
+        let idx = usize::try_from(slot).unwrap_or(usize::MAX);
+        if !self.live_promise_bitmap.get(idx).copied().unwrap_or(false) {
+            return None;
+        }
+        let cur_gen = self.promise_generations.get(idx).copied().unwrap_or(0);
+        Some(PromiseGenId::new(slot, cur_gen))
+    }
+
+    /// Resolves a generational [`PromiseGenId`] into its live [`PromiseEntry`] (`None` if swept or `ABA`-reused).
+    ///
+    /// # Arguments
+    /// * `id` - Generational promise handle.
+    ///
+    /// # Returns
+    /// `Some(&PromiseEntry)` when `id` matches the active slot generation, else `None`.
+    #[must_use]
+    pub fn resolve_promise_gen(&self, id: PromiseGenId) -> Option<&PromiseEntry> {
+        let idx = id.index();
+        if !self.live_promise_bitmap.get(idx).copied().unwrap_or(false)
+            || self.promise_generations.get(idx).copied() != Some(id.generation)
+        {
+            return None;
+        }
+        self.promises.get(idx)
     }
 
     /// Allocates a lazy [`PromiseEntry`] for `(expr, env_id)`.
@@ -305,13 +830,7 @@ impl Vm {
     /// # Returns
     /// Promise table id.
     pub fn alloc_promise(&mut self, expr: RVal, env_id: u32) -> u32 {
-        let pid = u32::try_from(self.promises.len()).unwrap_or(u32::MAX);
-        self.promises.push(PromiseEntry {
-            expr,
-            env_id,
-            state: PromiseStatus::Unevaluated,
-        });
-        pid
+        self.alloc_promise_with_state(expr, env_id, PromiseStatus::Unevaluated)
     }
 
     /// Forces promise `pid`, detecting `UnderEvaluation` cycles and memoizing the result.
@@ -368,12 +887,39 @@ impl Vm {
     /// * `env_id` - Target environment id.
     /// * `name` - Variable symbol name.
     /// * `val` - Value to bind.
-    pub fn set_var(&mut self, env_id: u32, name: String, val: RVal) {
+    pub fn set_var(&mut self, env_id: u32, name: String, mut val: RVal) {
         if env_id != Self::BASE_ENV
             && is_guarded_base_primitive(&name)
             && matches!(val, RVal::Closure(_) | RVal::Builtin(_))
         {
             self.base_guard_epoch.bump();
+        }
+        if env_id == Self::GLOBAL_ENV {
+            if let RVal::Closure(ref mut cl) = val {
+                if let Some(rec) = self
+                    .native_kernel_by_name
+                    .get(&name)
+                    .and_then(|&(kid, _)| self.native_kernels.get_mut(kid.index()))
+                {
+                    match rec.bound_closure_id {
+                        None if !rec.shadowed => rec.bound_closure_id = Some(cl.id),
+                        Some(prev) if prev == cl.id => {}
+                        _ => rec.shadowed = true,
+                    }
+                }
+                try_upgrade_self_plan_with_kernels(
+                    cl,
+                    &name,
+                    self.base_guard_epoch,
+                    &self.native_kernel_by_name,
+                );
+            } else if let Some(rec) = self
+                .native_kernel_by_name
+                .get(&name)
+                .and_then(|&(kid, _)| self.native_kernels.get_mut(kid.index()))
+            {
+                rec.shadowed = true;
+            }
         }
         let idx = usize::try_from(env_id).unwrap_or(usize::MAX);
         let s3_dotted = env_id != Self::BASE_ENV && is_s3_dotted_binding(&name);
@@ -2656,12 +3202,12 @@ impl Vm {
             } else if can_bind_eager {
                 supplied.push((tag, SuppliedActual::Eager(val)));
             } else {
-                let pid = u32::try_from(self.promises.len()).unwrap_or(0);
-                self.promises.push(PromiseEntry {
-                    expr: val.clone(),
-                    env_id: caller_env,
-                    state: PromiseStatus::Evaluated(val),
-                });
+                let expr_clone = val.clone();
+                let pid = self.alloc_promise_with_state(
+                    expr_clone,
+                    caller_env,
+                    PromiseStatus::Evaluated(val),
+                );
                 supplied.push((tag, SuppliedActual::Promise(pid)));
             }
         }
@@ -2692,6 +3238,14 @@ impl Vm {
         caller_env: u32,
         s3_ctx: Option<S3ActiveContext>,
     ) -> FlowResult {
+        if self.call_stack.len().saturating_add(self.active_fast_plans) >= self.max_recursion_depth
+        {
+            return Err(RookError::RecursionDepthExceeded {
+                limit: u32::try_from(self.max_recursion_depth).unwrap_or(u32::MAX),
+                span: None,
+            }
+            .into());
+        }
         let dots_pos = cl.params.iter().position(|p| p.is_dots);
         let n_params = cl.params.len();
         let mut matched_param: Vec<Option<SuppliedActual>> = vec![None; n_params];
@@ -2867,6 +3421,430 @@ impl Vm {
             }
         }
         let _ = self.call_stack.pop();
+        if cl.purity_tier == ClosurePurityTier::EligibleFastPlan
+            && !Self::flow_may_retain_env(&final_res)
+        {
+            self.recycle_ephemeral_env(frame_env);
+        }
+        self.maybe_collect_garbage_with_flow(&final_res);
         final_res
+    }
+
+    /// Returns `true` when `res` carries a value (`Closure`, `Env`, `List`, `Call`, `S4`, or
+    /// attributed `Atomic`/`CompactSeq`) or exiting condition transfer that could retain a reference
+    /// to an ephemeral lexical `EnvSlot`.
+    ///
+    /// # Arguments
+    /// * `res` - Completed closure evaluation [`FlowResult`].
+    ///
+    /// # Returns
+    /// `true` when `frame_env` must wait for mark-sweep tracing rather than immediate recycling.
+    #[must_use]
+    fn flow_may_retain_env(res: &FlowResult) -> bool {
+        match res {
+            Ok(out) | Err(EvalFlow::Return(out)) => match &out.value {
+                RVal::Null | RVal::MissingArg | RVal::Symbol(_) | RVal::Builtin(_) => false,
+                RVal::Atomic(vb) => !vb.attrs.custom.is_empty(),
+                RVal::CompactSeq(_, _, attrs) => !attrs.custom.is_empty(),
+                RVal::Env(_) | RVal::Closure(_) | RVal::List(_) | RVal::Call(_) | RVal::S4(_) => {
+                    true
+                }
+            },
+            Err(EvalFlow::ExitingCatch { .. } | EvalFlow::RestartJump { .. }) => true,
+            Err(EvalFlow::Break | EvalFlow::Next | EvalFlow::Error(_)) => false,
+        }
+    }
+
+    /// Appends any `RVal` references carried inside `res` into `roots`.
+    ///
+    /// # Arguments
+    /// * `res` - In-flight [`FlowResult`].
+    /// * `roots` - Destination temporary root vector.
+    fn collect_flow_roots<'a>(res: &'a FlowResult, roots: &mut Vec<&'a RVal>) {
+        match res {
+            Ok(out) | Err(EvalFlow::Return(out)) => roots.push(&out.value),
+            Err(EvalFlow::ExitingCatch {
+                handler_fn,
+                condition,
+                ..
+            }) => {
+                roots.push(handler_fn);
+                roots.push(condition);
+            }
+            Err(EvalFlow::RestartJump { args, .. }) => {
+                roots.extend(args.iter());
+            }
+            Err(EvalFlow::Break | EvalFlow::Next | EvalFlow::Error(_)) => {}
+        }
+    }
+
+    /// Returns `true` when live environments or promises have reached `self.next_gc_threshold`.
+    ///
+    /// # Returns
+    /// `true` when automatic garbage collection should trigger.
+    #[must_use]
+    pub const fn should_collect_garbage(&self) -> bool {
+        let live_envs = self.envs.len().saturating_sub(self.free_env_ids.len());
+        let live_proms = self
+            .promises
+            .len()
+            .saturating_sub(self.free_promise_ids.len());
+        live_envs >= self.next_gc_threshold || live_proms >= self.next_gc_threshold
+    }
+
+    /// Runs [`Self::collect_garbage`] rooted with `res` whenever [`Self::should_collect_garbage`] holds.
+    ///
+    /// # Arguments
+    /// * `res` - In-flight [`FlowResult`] returned from a popped call frame.
+    pub fn maybe_collect_garbage_with_flow(&mut self, res: &FlowResult) {
+        if self.should_collect_garbage() {
+            let mut roots = Vec::with_capacity(2);
+            Self::collect_flow_roots(res, &mut roots);
+            self.collect_garbage(&roots);
+        }
+    }
+
+    /// Runs [`Self::collect_garbage`] rooted with both `res` and `stack` whenever [`Self::should_collect_garbage`] holds.
+    ///
+    /// # Arguments
+    /// * `res` - In-flight [`FlowResult`] returned from a dynamic call inside `exec_fast_plan`.
+    /// * `stack` - Active [`FastExecStack`] whose slots and registers must remain rooted.
+    pub fn maybe_collect_garbage_with_fast_stack(
+        &mut self,
+        res: &FlowResult,
+        stack: &FastExecStack,
+    ) {
+        if self.should_collect_garbage() {
+            let mut roots = Vec::with_capacity(
+                stack
+                    .local_slots
+                    .len()
+                    .saturating_add(stack.virt_regs.len())
+                    .saturating_add(2),
+            );
+            Self::collect_flow_roots(res, &mut roots);
+            roots.extend(stack.local_slots.iter().flatten());
+            for reg in &stack.virt_regs {
+                if !matches!(reg, RVal::Null) {
+                    roots.push(reg);
+                }
+            }
+            self.collect_garbage(&roots);
+        }
+    }
+
+    /// Performs an iterative worklist mark-sweep garbage collection over `self.envs` and
+    /// `self.promises`, sweeping unreachable frames and promises onto `free_env_ids` / `free_promise_ids`.
+    ///
+    /// # Arguments
+    /// * `extra_roots` - Additional in-flight [`RVal`] references to treat as GC roots.
+    pub fn collect_garbage(&mut self, extra_roots: &[&RVal]) {
+        let mut marker = GcMarker {
+            marked_envs: vec![false; self.envs.len()],
+            marked_proms: vec![false; self.promises.len()],
+            work: Vec::new(),
+        };
+        self.seed_gc_roots(&mut marker, extra_roots);
+        self.trace_gc_worklists(&mut marker);
+        self.sweep_unmarked_arenas(&marker);
+    }
+
+    /// Seeds `marker` with permanent environments, active stacks, S3/S4 registries, pinned values,
+    /// `UnderEvaluation` promises, and `extra_roots`.
+    ///
+    /// # Arguments
+    /// * `marker` - Mutable [`GcMarker`] state.
+    /// * `extra_roots` - Caller-supplied root [`RVal`] slice.
+    fn seed_gc_roots(&self, marker: &mut GcMarker, extra_roots: &[&RVal]) {
+        marker.mark_env(Self::EMPTY_ENV);
+        marker.mark_env(Self::BASE_ENV);
+        marker.mark_env(Self::GLOBAL_ENV);
+
+        for frame in &self.call_stack {
+            marker.mark_env(frame.env_id);
+            marker.work.push(GcWorkItem::Val(frame.func.clone()));
+            marker.work.push(GcWorkItem::Val(frame.call_expr.clone()));
+            marker
+                .work
+                .extend(frame.on_exit.iter().cloned().map(GcWorkItem::Val));
+            if let Some(ref ctx) = frame.s3_ctx {
+                marker.mark_env(ctx.search_env);
+                marker.work.extend(
+                    ctx.forwarded_args
+                        .iter()
+                        .map(|(_, v)| GcWorkItem::Val(v.clone())),
+                );
+            }
+        }
+        for handler in &self.handler_stack {
+            match handler {
+                HandlerEntry::Exiting { handlers, .. } => {
+                    marker
+                        .work
+                        .extend(handlers.values().cloned().map(GcWorkItem::Val));
+                }
+                HandlerEntry::Calling { handlers, env_id } => {
+                    marker.mark_env(*env_id);
+                    marker
+                        .work
+                        .extend(handlers.values().cloned().map(GcWorkItem::Val));
+                }
+            }
+        }
+        for restart in &self.restart_stack {
+            let _ = restart
+                .handler_fn
+                .as_ref()
+                .map(|h| marker.push_val(h.clone()));
+        }
+        marker
+            .work
+            .extend(self.s3_registry.values().cloned().map(GcWorkItem::Val));
+        for s4_gen in self.s4_generics.values() {
+            marker.work.extend(
+                s4_gen
+                    .methods
+                    .iter()
+                    .map(|m| GcWorkItem::Val(m.method_fn.clone())),
+            );
+        }
+        marker
+            .work
+            .extend(self.gc_pinned_rvals.iter().cloned().map(GcWorkItem::Val));
+        for (idx, prom) in self.promises.iter().enumerate() {
+            if self.live_promise_bitmap.get(idx).copied().unwrap_or(false)
+                && matches!(prom.state, PromiseStatus::UnderEvaluation)
+            {
+                marker.mark_prom(u32::try_from(idx).unwrap_or(0));
+            }
+        }
+        for &root in extra_roots {
+            marker.push_val(root.clone());
+        }
+    }
+
+    /// Drains `marker.work` iteratively until transitive closure over environments, promises,
+    /// and [`RVal`] graphs is reached.
+    ///
+    /// # Arguments
+    /// * `marker` - Mutable [`GcMarker`] state.
+    fn trace_gc_worklists(&self, marker: &mut GcMarker) {
+        while let Some(item) = marker.work.pop() {
+            match item {
+                GcWorkItem::Env(idx) => {
+                    let _ = self.envs.get(idx).map(|env| {
+                        let _ = env.parent.map(|p| marker.mark_env(p));
+                        for vs in env.bindings.values() {
+                            match vs {
+                                VarSlot::Eager(v) => marker.push_val(v.clone()),
+                                VarSlot::Promise { pid, .. } => marker.mark_prom(*pid),
+                                VarSlot::Dots(list) => {
+                                    for &(_, pid) in list {
+                                        marker.mark_prom(pid);
+                                    }
+                                }
+                                VarSlot::Missing => {}
+                            }
+                        }
+                    });
+                }
+                GcWorkItem::Prom(idx) => {
+                    let _ = self.promises.get(idx).map(|entry| {
+                        marker.mark_env(entry.env_id);
+                        marker.push_val(entry.expr.clone());
+                        if let PromiseStatus::Evaluated(ref v) = entry.state {
+                            marker.push_val(v.clone());
+                        }
+                    });
+                }
+                GcWorkItem::Val(val) => marker.push_rval_children(val),
+            }
+        }
+    }
+
+    /// Sweeps unmarked entries in `self.envs` (`>= 3`) and `self.promises`, updating free lists
+    /// and `self.next_gc_threshold`.
+    ///
+    /// # Arguments
+    /// * `marker` - Completed [`GcMarker`] state.
+    fn sweep_unmarked_arenas(&mut self, marker: &GcMarker) {
+        self.s3_cache = S3MethodCache::default();
+        let mut live_envs: usize = 3;
+        for idx in 3..self.envs.len() {
+            if self.live_env_bitmap.get(idx).copied().unwrap_or(false) {
+                if marker.marked_envs.get(idx).copied().unwrap_or(false) {
+                    live_envs = live_envs.saturating_add(1);
+                } else {
+                    let _ = self.envs.get_mut(idx).map(|slot| {
+                        slot.parent = None;
+                        slot.bindings.clear();
+                    });
+                    let _ = self.live_env_bitmap.get_mut(idx).map(|live| *live = false);
+                    let _ = self
+                        .env_generations
+                        .get_mut(idx)
+                        .map(|g| *g = g.saturating_add(1));
+                    self.free_env_ids.push(u32::try_from(idx).unwrap_or(0));
+                }
+            }
+        }
+
+        let mut live_proms: usize = 0;
+        for idx in 0..self.promises.len() {
+            if self.live_promise_bitmap.get(idx).copied().unwrap_or(false) {
+                if marker.marked_proms.get(idx).copied().unwrap_or(false) {
+                    live_proms = live_proms.saturating_add(1);
+                } else {
+                    let _ = self.promises.get_mut(idx).map(|slot| {
+                        slot.expr = RVal::Null;
+                        slot.env_id = Self::EMPTY_ENV;
+                        slot.state = PromiseStatus::Evaluated(RVal::Null);
+                    });
+                    let _ = self
+                        .live_promise_bitmap
+                        .get_mut(idx)
+                        .map(|live| *live = false);
+                    let _ = self
+                        .promise_generations
+                        .get_mut(idx)
+                        .map(|g| *g = g.saturating_add(1));
+                    self.free_promise_ids.push(u32::try_from(idx).unwrap_or(0));
+                }
+            }
+        }
+
+        self.gc_collections = self.gc_collections.saturating_add(1);
+        self.next_gc_threshold = live_envs
+            .max(live_proms)
+            .saturating_mul(2)
+            .max(MIN_GC_THRESHOLD);
+    }
+}
+
+/// Worklist node processed during iterative mark-sweep tracing.
+enum GcWorkItem {
+    /// Arena index in `Vm::envs`.
+    Env(
+        /// Validated `Vm::envs` slot index.
+        usize,
+    ),
+    /// Arena index in `Vm::promises`.
+    Prom(
+        /// Validated `Vm::promises` slot index.
+        usize,
+    ),
+    /// Reachable [`RVal`] value node.
+    Val(
+        /// Grey [`RVal`] payload.
+        RVal,
+    ),
+}
+
+/// Iterative mark-sweep state used by [`Vm::collect_garbage`].
+struct GcMarker {
+    /// Per-environment mark bit.
+    marked_envs: Vec<bool>,
+    /// Per-promise mark bit.
+    marked_proms: Vec<bool>,
+    /// Unified grey worklist.
+    work: Vec<GcWorkItem>,
+}
+
+impl GcMarker {
+    /// Pushes `val` onto the grey worklist.
+    ///
+    /// # Arguments
+    /// * `val` - Reachable [`RVal`].
+    fn push_val(&mut self, val: RVal) {
+        self.work.push(GcWorkItem::Val(val));
+    }
+
+    /// Marks environment `eid` and pushes its index onto `work` if not previously marked.
+    ///
+    /// # Arguments
+    /// * `eid` - Environment id to mark.
+    fn mark_env(&mut self, eid: u32) {
+        let _ = usize::try_from(eid)
+            .ok()
+            .and_then(|i| self.marked_envs.get_mut(i).map(|bit| (i, bit)))
+            .map(|(i, bit)| {
+                if !*bit {
+                    *bit = true;
+                    self.work.push(GcWorkItem::Env(i));
+                }
+            });
+    }
+
+    /// Marks promise `pid` and pushes its index onto `work` if not previously marked.
+    ///
+    /// # Arguments
+    /// * `pid` - Promise id to mark.
+    fn mark_prom(&mut self, pid: u32) {
+        let _ = usize::try_from(pid)
+            .ok()
+            .and_then(|i| self.marked_proms.get_mut(i).map(|bit| (i, bit)))
+            .map(|(i, bit)| {
+                if !*bit {
+                    *bit = true;
+                    self.work.push(GcWorkItem::Prom(i));
+                }
+            });
+    }
+
+    /// Expands immediate child environments and [`RVal`]s of `val` into `self.work`.
+    ///
+    /// # Arguments
+    /// * `val` - Grey [`RVal`] popped from `work`.
+    fn push_rval_children(&mut self, val: RVal) {
+        match val {
+            RVal::Env(eid) => self.mark_env(eid),
+            RVal::Closure(cl) => {
+                self.mark_env(cl.env_id);
+                self.push_val(cl.body.clone());
+                for p in &cl.params {
+                    if let Some(ref def_e) = p.default_expr {
+                        self.push_val(def_e.clone());
+                    }
+                }
+                if let Some(ref plan) = cl.fast_plan {
+                    for c in &plan.consts {
+                        self.push_val(c.clone());
+                    }
+                }
+            }
+            RVal::List(lb) => {
+                for e in &lb.elems {
+                    self.push_val(e.clone());
+                }
+                for c in lb.attrs.custom.values() {
+                    self.push_val(c.clone());
+                }
+            }
+            RVal::Call(lc) => {
+                self.push_val(lc.head.clone());
+                for (_, a) in &lc.args {
+                    self.push_val(a.clone());
+                }
+                for c in lc.attrs.custom.values() {
+                    self.push_val(c.clone());
+                }
+            }
+            RVal::Atomic(vb) => {
+                for c in vb.attrs.custom.values() {
+                    self.push_val(c.clone());
+                }
+            }
+            RVal::CompactSeq(_, _, attrs) => {
+                for c in attrs.custom.values() {
+                    self.push_val(c.clone());
+                }
+            }
+            RVal::S4(s4) => {
+                for s in s4.slots.values() {
+                    self.push_val(s.clone());
+                }
+            }
+            RVal::Null | RVal::MissingArg | RVal::Symbol(_) | RVal::Builtin(_) => {}
+        }
     }
 }

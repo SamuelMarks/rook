@@ -4,6 +4,8 @@
 //! Eliminates runtime lexing, Pratt parsing, and `HLRIR`/`RIR`/`MLIR` re-lowering inside
 //! standalone AOT binaries produced by `rook build`.
 
+pub use crate::bundle_plan::precompile_bundle_closures;
+use crate::bundle_plan::{decode_v2_payload, encode_v2_payload};
 use crate::fast_plan::BaseGuardEpoch;
 use crate::lower_ast::parse_and_lower_r;
 use crate::value::{
@@ -16,8 +18,14 @@ use rook_rt::{CompactSeqDesc, RefCountWord};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-/// Fixed 8-byte ASCII + version magic header identifying a valid `rook` AOT program bundle.
-pub const BUNDLE_MAGIC: &[u8; 8] = b"ROOKAOT\x01";
+/// Legacy 8-byte ASCII + version magic header identifying a `ROOKAOT\x01` program bundle.
+pub const BUNDLE_MAGIC_V1: &[u8; 8] = b"ROOKAOT\x01";
+
+/// Compact deduplicated 8-byte ASCII + version magic header (`ROOKAOT\x02`) for `.rookb` bundles.
+pub const BUNDLE_MAGIC_V2: &[u8; 8] = b"ROOKAOT\x02";
+
+/// Default 8-byte magic header emitted by [`AotBundle::encode`] (`ROOKAOT\x02`).
+pub const BUNDLE_MAGIC: &[u8; 8] = BUNDLE_MAGIC_V2;
 
 /// Total byte size of the fixed [`AotBundle`] header (`8` magic + `1` opt tag + `8` checksum).
 const HEADER_LEN: usize = 17;
@@ -103,7 +111,8 @@ impl AotBundle {
         }
     }
 
-    /// Lexes, parses, and lowers UTF-8 R `source` into an [`AotBundle`] ahead of execution.
+    /// Lexes, parses, lowers UTF-8 R `source`, and pre-compiles top-level `.GlobalEnv` closures
+    /// into [`crate::fast_plan::CompiledClosurePlan`]s ahead of execution.
     ///
     /// # Arguments
     /// * `file` - Source [`FileId`].
@@ -116,16 +125,34 @@ impl AotBundle {
     /// # Errors
     /// Propagates lexical or syntax [`RookError`]s from [`parse_and_lower_r`].
     pub fn compile_source(file: FileId, source: &str, opt_level: OptLevelTag) -> RookResult<Self> {
-        let statements = parse_and_lower_r(file, source)?;
+        let mut statements = parse_and_lower_r(file, source)?;
+        precompile_bundle_closures(&mut statements);
         Ok(Self::new(opt_level, statements))
     }
 
-    /// Serializes this [`AotBundle`] into a deterministic `ROOKAOT\x01` byte buffer with FNV-1a64 checksum.
+    /// Serializes this [`AotBundle`] into a compact `ROOKAOT\x02` byte buffer with a deduplicated
+    /// string pool, `ULEB128`/`SLEB128` varints, pre-compiled closure plans, and FNV-1a64 checksum.
     ///
     /// # Returns
-    /// Complete binary bundle bytes (`magic || opt_tag || checksum_le64 || payload`).
+    /// Complete binary bundle bytes (`magic_v2 || opt_tag || checksum_le64 || v2_payload`).
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
+        let payload = encode_v2_payload(&self.statements);
+        let checksum = fnv1a64(&payload);
+        let mut out = Vec::with_capacity(HEADER_LEN.saturating_add(payload.len()));
+        out.extend_from_slice(BUNDLE_MAGIC);
+        out.push(self.opt_level.to_byte());
+        out.extend_from_slice(&checksum.to_le_bytes());
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    /// Serializes this [`AotBundle`] using the legacy `ROOKAOT\x01` format (for backwards-compatibility tests).
+    ///
+    /// # Returns
+    /// Complete legacy `ROOKAOT\x01` binary bundle bytes.
+    #[must_use]
+    pub fn encode_v1(&self) -> Vec<u8> {
         let mut payload = BundleWriter::default();
         payload.write_len(self.statements.len());
         for stmt in &self.statements {
@@ -133,14 +160,14 @@ impl AotBundle {
         }
         let checksum = fnv1a64(&payload.buf);
         let mut out = Vec::with_capacity(HEADER_LEN.saturating_add(payload.buf.len()));
-        out.extend_from_slice(BUNDLE_MAGIC);
+        out.extend_from_slice(BUNDLE_MAGIC_V1);
         out.push(self.opt_level.to_byte());
         out.extend_from_slice(&checksum.to_le_bytes());
         out.extend_from_slice(&payload.buf);
         out
     }
 
-    /// Validates and deserializes an [`AotBundle`] from `bytes`.
+    /// Validates and deserializes an [`AotBundle`] (`ROOKAOT\x02` or legacy `ROOKAOT\x01`) from `bytes`.
     ///
     /// # Arguments
     /// * `bytes` - Raw binary bundle buffer.
@@ -155,9 +182,14 @@ impl AotBundle {
         let header = bytes
             .get(0..HEADER_LEN)
             .ok_or_else(|| corrupt("bundle shorter than 17-byte header"))?;
-        if header.get(0..8) != Some(BUNDLE_MAGIC.as_slice()) {
-            return Err(corrupt("invalid ROOKAOT\\x01 magic header"));
-        }
+        let magic = header.get(0..8);
+        let is_v2 = if magic == Some(BUNDLE_MAGIC_V2.as_slice()) {
+            true
+        } else if magic == Some(BUNDLE_MAGIC_V1.as_slice()) {
+            false
+        } else {
+            return Err(corrupt("invalid ROOKAOT magic header"));
+        };
         let opt_byte = header.get(8).copied().unwrap_or(255);
         let opt_level = OptLevelTag::from_byte(opt_byte)?;
         let expected_csum = u64::from_le_bytes([
@@ -176,6 +208,14 @@ impl AotBundle {
             return Err(corrupt(format!(
                 "FNV-1a64 checksum mismatch (expected {expected_csum:#018x}, got {actual_csum:#018x})"
             )));
+        }
+
+        if is_v2 {
+            let statements = decode_v2_payload(payload)?;
+            return Ok(Self {
+                opt_level,
+                statements,
+            });
         }
 
         let mut reader = BundleReader {
@@ -873,6 +913,7 @@ impl<'a> BundleReader<'a> {
     ///
     /// # Errors
     /// Returns [`RookError::AotBundleCorrupt`] on unknown [`RVal`] tag or truncation.
+    #[allow(clippy::too_many_lines)]
     fn read_rval(&mut self) -> RookResult<RVal> {
         match self.read_u8()? {
             0 => Ok(RVal::Null),
@@ -881,7 +922,17 @@ impl<'a> BundleReader<'a> {
             3 => {
                 let storage = self.read_atomic()?;
                 let attrs = self.read_attrs()?;
-                Ok(RVal::Atomic(Rc::new(VecBox { storage, attrs })))
+                let no_na = match &storage {
+                    AtomicStorage::Double(ds) => ds.iter().all(|d| !d.is_na_real()),
+                    AtomicStorage::Raw(_) => true,
+                    AtomicStorage::Logical(_)
+                    | AtomicStorage::Integer(_)
+                    | AtomicStorage::Complex(_)
+                    | AtomicStorage::Character(_) => false,
+                };
+                Ok(RVal::Atomic(Rc::new(VecBox::with_no_na(
+                    storage, attrs, no_na,
+                ))))
             }
             4 => {
                 let start = self.read_i64()?;

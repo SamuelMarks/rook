@@ -51,8 +51,14 @@ pub enum DiagnosticCode {
     CodegenError,
     /// `E0501`: Embedded pre-lowered AOT program bundle failed magic, tag, or checksum validation.
     AotBundleCorrupt,
+    /// `E0502`: Native `@rook_fn_*` kernel registration or C-ABI signature validation failed.
+    NativeKernelAbiMismatch,
     /// `E0600`: Runtime evaluation raised an R error condition.
     RuntimeError,
+    /// `E0601`: Closure or fast-plan recursion exceeded the configured stack depth limit.
+    RecursionDepthExceeded,
+    /// `E0602`: Platform `LAPACK` / `BLAS` routine reported an invalid parameter or numerical failure.
+    LapackBackendFailure,
     /// `E0700`: Quality gate (`rook-doc-check` / `rook-cov-check` / `rook-quality`) failed.
     ToolQualityGateFailed,
     /// `E0701`: `rook-lit` test file contained malformed `RUN` or `CHECK` directives.
@@ -108,7 +114,10 @@ impl DiagnosticCode {
             Self::IrVerificationFailed => "E0400",
             Self::CodegenError => "E0500",
             Self::AotBundleCorrupt => "E0501",
+            Self::NativeKernelAbiMismatch => "E0502",
             Self::RuntimeError => "E0600",
+            Self::RecursionDepthExceeded => "E0601",
+            Self::LapackBackendFailure => "E0602",
             Self::ToolQualityGateFailed => "E0700",
             Self::LitDirectiveError => "E0701",
             Self::LitCheckFailed => "E0702",

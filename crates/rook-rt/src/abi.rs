@@ -16,6 +16,13 @@
 //! - [`RefCountWord`] implements the saturating reference-count state machine
 //!   (`Unique = 1`, `Shared(n)`, `Immortal = u32::MAX`) mirroring [`rook_core::RefState`].
 
+pub use crate::native_kernel::{
+    KernelId, NativeKernelDescriptor, NativeKernelEntry, NativeKernelFn, NativeKernelSig,
+    NativeParamAbi, NativeRetAbi, alloc_f64_kernel_buf_from_rdouble, rook_rt_alloc_vec,
+    rook_rt_buf_len, rook_rt_ensure_unique, rook_rt_fill_zero, rook_rt_matmul_blas,
+    rook_rt_release, rook_rt_retain, take_f64_kernel_buf_to_rdouble,
+};
+
 use core::fmt;
 use core::num::NonZeroU32;
 use rook_core::{

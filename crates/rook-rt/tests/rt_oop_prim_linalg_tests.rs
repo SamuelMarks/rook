@@ -1568,3 +1568,249 @@ fn verify_linalg_decompositions() -> RookResult<()> {
         "svd rank-deficient completion",
     )
 }
+
+/// Dummy `extern "C"` entrypoint used to populate non-null `NativeKernelDescriptor::fn_ptr` in tests.
+///
+/// # Arguments
+/// * `x` - Input `i32` lane.
+///
+/// # Returns
+/// `x + 1`.
+const extern "C" fn sample_native_kernel_entry(x: i32) -> i32 {
+    x.saturating_add(1)
+}
+
+/// Exercises every method, ABI tag, descriptor validation branch, and thread-local buffer runtime
+/// helper in `rook_rt::native_kernel`.
+///
+/// # Returns
+/// `Ok(())` when all native kernel descriptor and buffer invariants hold.
+///
+/// # Errors
+/// Returns [`rook_error::RookError`] on assertion failure.
+#[test]
+fn native_kernel_descriptors_and_c_abi_vector_runtime_cover_all_branches() -> RookResult<()> {
+    use rook_rt::abi::{
+        KernelId, NativeKernelDescriptor, NativeKernelFn, NativeKernelSig, NativeParamAbi,
+        NativeRetAbi, alloc_f64_kernel_buf_from_rdouble, rook_rt_alloc_vec, rook_rt_buf_len,
+        rook_rt_ensure_unique, rook_rt_fill_zero, rook_rt_matmul_blas, rook_rt_release,
+        rook_rt_retain, take_f64_kernel_buf_to_rdouble,
+    };
+
+    let kid = KernelId::from_raw(7);
+    ensure(
+        kid.raw() == 7 && kid.index() == 7 && kid.to_string() == "kernel#7",
+        "KernelId accessors and Display",
+    )?;
+
+    for (idx, p) in [
+        (0_u8, NativeParamAbi::SexpVal),
+        (1_u8, NativeParamAbi::I32),
+        (2_u8, NativeParamAbi::F64),
+        (3_u8, NativeParamAbi::F64SliceMut),
+        (4_u8, NativeParamAbi::F64SliceRef),
+        (5_u8, NativeParamAbi::LenU64),
+    ] {
+        ensure(
+            p.tag() == idx && NativeParamAbi::from_tag(idx) == Some(p),
+            "NativeParamAbi tag round-trip",
+        )?;
+    }
+    ensure(
+        NativeParamAbi::from_tag(6).is_none(),
+        "unknown NativeParamAbi tag",
+    )?;
+
+    for (idx, r) in [
+        (0_u8, NativeRetAbi::SexpVal),
+        (1_u8, NativeRetAbi::I32),
+        (2_u8, NativeRetAbi::F64),
+        (3_u8, NativeRetAbi::F64SliceMut),
+        (4_u8, NativeRetAbi::F64SliceRef),
+        (5_u8, NativeRetAbi::LenU64),
+    ] {
+        ensure(
+            r.tag() == idx && NativeRetAbi::from_tag(idx) == Some(r),
+            "NativeRetAbi tag round-trip",
+        )?;
+    }
+    ensure(
+        NativeRetAbi::from_tag(99).is_none(),
+        "unknown NativeRetAbi tag",
+    )?;
+
+    let sig_a = NativeKernelSig::new(vec![NativeParamAbi::I32], NativeRetAbi::I32);
+    let sig_b = NativeKernelSig::new(vec![NativeParamAbi::F64], NativeRetAbi::F64);
+    ensure(
+        sig_a.sig_hash() != sig_b.sig_hash(),
+        "distinct kernel signatures hash distinctly",
+    )?;
+
+    let fn_ptr = NativeKernelFn::I32Unary(sample_native_kernel_entry).raw_ptr();
+    let sym_bytes = b"inc_one";
+    let bad_utf8 = [0xFF_u8, 0xFE_u8];
+
+    let d_null_fn = NativeKernelDescriptor {
+        symbol_name_ptr: sym_bytes.as_ptr(),
+        symbol_name_len: sym_bytes.len(),
+        fn_ptr: core::ptr::null(),
+        arity: 1,
+        sig_hash: sig_a.sig_hash(),
+        required_base_epoch: 0,
+    };
+    let d_null_sym = NativeKernelDescriptor {
+        symbol_name_ptr: core::ptr::null(),
+        symbol_name_len: 3,
+        fn_ptr,
+        arity: 1,
+        sig_hash: sig_a.sig_hash(),
+        required_base_epoch: 0,
+    };
+    let d_zero_len = NativeKernelDescriptor {
+        symbol_name_ptr: sym_bytes.as_ptr(),
+        symbol_name_len: 0,
+        fn_ptr,
+        arity: 1,
+        sig_hash: sig_a.sig_hash(),
+        required_base_epoch: 0,
+    };
+    let d_bad_utf8 = NativeKernelDescriptor {
+        symbol_name_ptr: bad_utf8.as_ptr(),
+        symbol_name_len: bad_utf8.len(),
+        fn_ptr,
+        arity: 1,
+        sig_hash: sig_a.sig_hash(),
+        required_base_epoch: 0,
+    };
+    let d_ok = NativeKernelDescriptor {
+        symbol_name_ptr: sym_bytes.as_ptr(),
+        symbol_name_len: sym_bytes.len(),
+        fn_ptr,
+        arity: 1,
+        sig_hash: sig_a.sig_hash(),
+        required_base_epoch: 0,
+    };
+    // SAFETY: All non-null `symbol_name_ptr` slices reference local stack byte arrays of `symbol_name_len`.
+    let (e1, e2, e3, e4, e5) = unsafe {
+        (
+            d_null_fn.to_owned_entry(),
+            d_null_sym.to_owned_entry(),
+            d_zero_len.to_owned_entry(),
+            d_bad_utf8.to_owned_entry(),
+            d_ok.to_owned_entry(),
+        )
+    };
+    ensure(
+        e1.is_none()
+            && e2.is_none()
+            && e3.is_none()
+            && e4.is_none()
+            && e5.as_ref().is_some_and(|e| e.symbol_name == "inc_one"),
+        "NativeKernelDescriptor::to_owned_entry validates all fields",
+    )?;
+
+    // Allocate across all element codes (`1`, `2`, `3`, `4`, `5`) and negative/zero lengths
+    for (len, code) in [(-3_i64, 1_i32), (0, 2), (5, 3), (3, 4), (4, 5)] {
+        let p = rook_rt_alloc_vec(len, code, true);
+        ensure(!p.is_null(), "rook_rt_alloc_vec non-null")?;
+        ensure(
+            rook_rt_buf_len(p) == len.max(0),
+            "rook_rt_buf_len matches clamped len",
+        )?;
+        rook_rt_fill_zero(p);
+        rook_rt_release(p);
+    }
+
+    let mut scratch_byte = 7_u8;
+    let unknown_ptr = core::ptr::addr_of_mut!(scratch_byte);
+    ensure(
+        rook_rt_buf_len(core::ptr::null_mut()) == 0 && rook_rt_buf_len(unknown_ptr) == 0,
+        "null and unknown pointers have buf_len 0",
+    )?;
+    rook_rt_fill_zero(core::ptr::null_mut());
+    rook_rt_fill_zero(unknown_ptr);
+    rook_rt_retain(core::ptr::null_mut());
+    rook_rt_retain(unknown_ptr);
+    rook_rt_release(core::ptr::null_mut());
+    rook_rt_release(unknown_ptr);
+    ensure(
+        rook_rt_ensure_unique(core::ptr::null_mut()).is_null()
+            && rook_rt_ensure_unique(unknown_ptr) == unknown_ptr,
+        "ensure_unique preserves null and unknown pointers",
+    )?;
+
+    // COW unique vs shared buffer splitting
+    let p_base =
+        alloc_f64_kernel_buf_from_rdouble(&[RDouble::from_f64(2.0), RDouble::from_f64(4.0)], true);
+    let p_same = rook_rt_ensure_unique(p_base);
+    ensure(p_same == p_base, "unique buffer stays in place")?;
+    rook_rt_retain(p_base);
+    let p_split = rook_rt_ensure_unique(p_base);
+    ensure(p_split != p_base, "shared buffer clones on ensure_unique")?;
+    rook_rt_retain(p_split);
+    rook_rt_release(p_split);
+    let out_split = take_f64_kernel_buf_to_rdouble(p_split);
+    let out_base = take_f64_kernel_buf_to_rdouble(p_base);
+    ensure(
+        out_split.is_some_and(|(v, no_na)| v.len() == 2 && no_na)
+            && out_base.is_some_and(|(v, no_na)| v.len() == 2 && no_na),
+        "both COW split buffers retain elements",
+    )?;
+
+    let p_empty = alloc_f64_kernel_buf_from_rdouble(&[], false);
+    ensure(
+        take_f64_kernel_buf_to_rdouble(p_empty).is_some_and(|(v, no_na)| v.is_empty() && !no_na)
+            && take_f64_kernel_buf_to_rdouble(core::ptr::null_mut()).is_none()
+            && take_f64_kernel_buf_to_rdouble(unknown_ptr).is_none(),
+        "empty, null, and unknown take_f64_kernel_buf_to_rdouble branches",
+    )?;
+
+    // `rook_rt_matmul_blas` guard & success branches
+    let m_zero = rook_rt_alloc_vec(0, 5, true);
+    let m_nonsq =
+        alloc_f64_kernel_buf_from_rdouble(&[RDouble::ONE, RDouble::ONE, RDouble::ONE], true);
+    let m_2x2_a = alloc_f64_kernel_buf_from_rdouble(
+        &[
+            RDouble::from_f64(1.0),
+            RDouble::from_f64(2.0),
+            RDouble::from_f64(3.0),
+            RDouble::from_f64(4.0),
+        ],
+        true,
+    );
+    let m_2x2_b = alloc_f64_kernel_buf_from_rdouble(
+        &[
+            RDouble::from_f64(1.0),
+            RDouble::from_f64(0.0),
+            RDouble::from_f64(0.0),
+            RDouble::from_f64(1.0),
+        ],
+        false,
+    );
+    ensure(
+        rook_rt_matmul_blas(core::ptr::null_mut(), m_2x2_a).is_null()
+            && rook_rt_matmul_blas(m_2x2_a, core::ptr::null_mut()) == m_2x2_a
+            && rook_rt_matmul_blas(unknown_ptr, m_2x2_a) == unknown_ptr
+            && rook_rt_matmul_blas(m_2x2_a, unknown_ptr) == m_2x2_a
+            && rook_rt_matmul_blas(m_zero, m_zero) == m_zero
+            && rook_rt_matmul_blas(m_2x2_a, m_nonsq) == m_2x2_a
+            && rook_rt_matmul_blas(m_nonsq, m_nonsq) == m_nonsq,
+        "matmul_blas guard fallbacks",
+    )?;
+    let m_prod_both_ok = rook_rt_matmul_blas(m_2x2_a, m_2x2_a);
+    let _ = take_f64_kernel_buf_to_rdouble(m_prod_both_ok);
+    let m_prod_lhs_na = rook_rt_matmul_blas(m_2x2_b, m_2x2_a);
+    let _ = take_f64_kernel_buf_to_rdouble(m_prod_lhs_na);
+    let m_prod = rook_rt_matmul_blas(m_2x2_a, m_2x2_b);
+    let prod_vals = take_f64_kernel_buf_to_rdouble(m_prod);
+    rook_rt_release(m_zero);
+    rook_rt_release(m_nonsq);
+    rook_rt_release(m_2x2_a);
+    rook_rt_release(m_2x2_b);
+    ensure(
+        prod_vals.is_some_and(|(v, no_na)| {
+            !no_na && v.len() == 4 && (v.first().map_or(0.0, |d| d.to_f64()) - 1.0).abs() < 1e-12
+        }),
+        "2x2 matmul_blas computes identity product",
+    )
+}

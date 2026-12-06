@@ -381,6 +381,29 @@ pub struct BenchmarkWorkloadRow {
     pub rook_o3: CompilerModeMetrics,
 }
 
+/// Policy governing `-O3` vs `-O2` execution-time monotonicity enforcement in `rook-bench compare`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum O3MonotonicityPolicy {
+    /// Do not fail `compare` on `-O3` vs `-O2` jitter.
+    #[default]
+    Disabled,
+    /// Fail if `rook -O3` median exceeds `rook -O2` median by more than `tolerance_pct`% + combined stddev.
+    Enforce {
+        /// Allowed percentage slack (`15` for `--enforce-o3-monotonicity`).
+        tolerance_pct: u32,
+    },
+}
+
+/// Policy governing whether `rook -O3` must outpace official GNU R `4.x` on every workload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GnuRRegressionPolicy {
+    /// Record relative speedups/slowdowns without failing `compare`.
+    #[default]
+    Disabled,
+    /// Fail `compare` if `rook -O3` median execution time exceeds official GNU R `4.x`.
+    RequireFasterThanGnuR,
+}
+
 /// Strongly typed CLI configuration for `rook-bench compare`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BenchmarkCliArgs {
@@ -402,6 +425,12 @@ pub struct BenchmarkCliArgs {
     pub rscript_bin: Option<PathBuf>,
     /// Optional explicit path override for the `hyperfine` binary.
     pub hyperfine_bin: Option<PathBuf>,
+    /// `-O3` vs `-O2` monotonicity enforcement mode (`--enforce-o3-monotonicity`).
+    pub o3_monotonicity: O3MonotonicityPolicy,
+    /// Optional maximum Peak `RSS` ceiling in `MiB` (`--max-rss-mib <N>`).
+    pub max_rss_mib: Option<NonZeroU32>,
+    /// Official GNU R regression guardrail (`--require-faster-than-r`).
+    pub r_speedup_gate: GnuRRegressionPolicy,
 }
 
 /// Strongly typed CLI configuration for `rook-bench pgo-train`.

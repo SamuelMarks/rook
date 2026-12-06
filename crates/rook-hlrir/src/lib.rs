@@ -34,6 +34,7 @@ pub use parser::parse_hlrir;
 pub use passes::{
     elide_cow_copies, fold_constants_and_propagate_facts, fuse_elementals,
     inline_and_elide_promises, optimize_hlrir, promote_scalar_loop_accumulators,
+    scalarize_small_vectors, scalarize_small_vectors_in_module,
 };
 pub use printer::print_hlrir;
 pub use verify::{HlVerifier, verify_hlrir};

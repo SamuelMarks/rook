@@ -5,7 +5,8 @@ use crate::lattice::{
     CowState, NaState, ObjectState, RDataType, RTypeLattice, ShapeDims, ShapeState,
 };
 use crate::purity::{
-    BaseBuiltinClass, GuardedPrimitive, PrimitiveGuardStatus, ScopePurity, classify_base_symbol,
+    BaseBuiltinClass, FrameEscapeClass, GuardedPrimitive, PrimitiveGuardStatus, RecursionSummary,
+    ScopePurity, classify_base_symbol,
 };
 use crate::replacement::{
     CanonicalReplacement, ReplacementRequest, ReplacementTempGen, canonicalize_replacement,
@@ -49,6 +50,10 @@ pub struct SemaModule {
     pub function_return_types: BTreeMap<ScopeId, RTypeLattice>,
     /// Ordered formal [`ParamId`] list associated with each `ScopeKind::Function` scope.
     pub function_params: BTreeMap<ScopeId, Vec<ParamId>>,
+    /// Static [`FrameEscapeClass`] computed for each `ScopeKind::Function` scope.
+    pub function_frame_escapes: BTreeMap<ScopeId, FrameEscapeClass>,
+    /// Static [`RecursionSummary`] computed for each `ScopeKind::Function` scope.
+    pub function_recursions: BTreeMap<ScopeId, RecursionSummary>,
 }
 
 impl SemaModule {
@@ -151,6 +156,48 @@ impl SemaModule {
         interner: &SymbolInterner,
     ) -> RookResult<PrimitiveGuardStatus> {
         self.scopes.primitive_guard_status(scope, prim, interner)
+    }
+
+    /// Looks up the inferred [`FrameEscapeClass`] of a `ScopeKind::Function` scope.
+    ///
+    /// # Arguments
+    /// * `fn_scope` - Target function [`ScopeId`].
+    ///
+    /// # Returns
+    /// [`FrameEscapeClass`] of `fn_scope`.
+    ///
+    /// # Errors
+    /// Returns [`RookError::Ir`] if `fn_scope` is not a registered function scope.
+    pub fn function_frame_escape(&self, fn_scope: ScopeId) -> RookResult<FrameEscapeClass> {
+        self.function_frame_escapes
+            .get(&fn_scope)
+            .copied()
+            .ok_or_else(|| RookError::Ir {
+                stage: "Sema",
+                message: format!("unknown function {fn_scope}"),
+                span: None,
+            })
+    }
+
+    /// Looks up the inferred [`RecursionSummary`] of a `ScopeKind::Function` scope.
+    ///
+    /// # Arguments
+    /// * `fn_scope` - Target function [`ScopeId`].
+    ///
+    /// # Returns
+    /// [`RecursionSummary`] of `fn_scope`.
+    ///
+    /// # Errors
+    /// Returns [`RookError::Ir`] if `fn_scope` is not a registered function scope.
+    pub fn function_recursion(&self, fn_scope: ScopeId) -> RookResult<RecursionSummary> {
+        self.function_recursions
+            .get(&fn_scope)
+            .copied()
+            .ok_or_else(|| RookError::Ir {
+                stage: "Sema",
+                message: format!("unknown function {fn_scope}"),
+                span: None,
+            })
     }
 }
 
@@ -831,10 +878,18 @@ pub(crate) struct SemaBuilder<'arena, 'interner> {
     function_return_types: BTreeMap<ScopeId, RTypeLattice>,
     /// Ordered formal parameters per `ScopeKind::Function` scope.
     function_params: BTreeMap<ScopeId, Vec<ParamId>>,
+    /// Body [`ExprId`] recorded for each `ScopeKind::Function` scope.
+    function_bodies: BTreeMap<ScopeId, ExprId>,
     /// Finite `i32` constants recorded during literal analysis (`ExprKind::Integer`).
     const_ints: BTreeMap<ExprId, i32>,
     /// Direct identifier symbols recorded during `ExprKind::Ident` analysis.
     ident_syms: BTreeMap<ExprId, SymbolId>,
+    /// Pending LHS symbol for an immediate `sym <- function(...)` assignment.
+    pending_lambda_name: Option<SymbolId>,
+    /// Active stack of `(fn_scope, self_symbol)` pairs while analyzing self-named lambdas.
+    active_self_lambdas: Vec<(ScopeId, SymbolId)>,
+    /// Accumulated [`FrameEscapeClass`] flags per frame [`ScopeId`].
+    frame_escape_flags: BTreeMap<ScopeId, FrameEscapeClass>,
 }
 
 impl<'interner> SemaBuilder<'_, 'interner> {
@@ -871,6 +926,8 @@ impl<'interner> SemaBuilder<'_, 'interner> {
             call_arg_modes,
             function_return_types,
             function_params,
+            function_frame_escapes,
+            function_recursions,
         ) = {
             let mut builder = SemaBuilder {
                 arena: &module.arena,
@@ -890,14 +947,21 @@ impl<'interner> SemaBuilder<'_, 'interner> {
                 call_arg_modes: BTreeMap::new(),
                 function_return_types: BTreeMap::new(),
                 function_params: BTreeMap::new(),
+                function_bodies: BTreeMap::new(),
                 const_ints: BTreeMap::new(),
                 ident_syms: BTreeMap::new(),
+                pending_lambda_name: None,
+                active_self_lambdas: Vec::new(),
+                frame_escape_flags: BTreeMap::new(),
             };
 
             for &stmt_id in &module.top_stmts {
                 let expr_id = builder.arena.stmt(stmt_id)?.expr;
                 builder.analyze_expr(expr_id, global)?;
             }
+
+            let (function_frame_escapes, function_recursions) =
+                builder.finalize_function_summaries();
 
             (
                 builder.scopes,
@@ -911,6 +975,8 @@ impl<'interner> SemaBuilder<'_, 'interner> {
                 builder.call_arg_modes,
                 builder.function_return_types,
                 builder.function_params,
+                function_frame_escapes,
+                function_recursions,
             )
         };
 
@@ -927,6 +993,8 @@ impl<'interner> SemaBuilder<'_, 'interner> {
             call_arg_modes,
             function_return_types,
             function_params,
+            function_frame_escapes,
+            function_recursions,
         })
     }
 
@@ -1147,6 +1215,7 @@ impl<'interner> SemaBuilder<'_, 'interner> {
         dots_name: &str,
         scope: ScopeId,
     ) -> RookResult<(RTypeLattice, EffectSummary, Option<ScopeId>)> {
+        self.mark_frame_escape(scope, FrameEscapeClass::EscapesViaNseOrEnvReflect);
         let sym = self.interner.intern(dots_name)?;
         let _ = self.analyze_ident_read(expr, sym, scope);
         Ok((RTypeLattice::top_any(), EffectSummary::ReadsEnv, None))
@@ -1337,16 +1406,19 @@ impl<'interner> SemaBuilder<'_, 'interner> {
                     ))
                 }
             }
-            UnaryOp::Formula => Ok((
-                RTypeLattice {
-                    data_type: RDataType::AnySexp,
-                    shape: ShapeState::UnknownShape,
-                    na: NaState::GuaranteedNoNa,
-                    object: ObjectState::KnownClass(self.formula_sym),
-                    cow: CowState::UniqueOwned,
-                },
-                EffectSummary::ReadsEnv,
-            )),
+            UnaryOp::Formula => {
+                self.mark_frame_escape(scope, FrameEscapeClass::EscapesViaNseOrEnvReflect);
+                Ok((
+                    RTypeLattice {
+                        data_type: RDataType::AnySexp,
+                        shape: ShapeState::UnknownShape,
+                        na: NaState::GuaranteedNoNa,
+                        object: ObjectState::KnownClass(self.formula_sym),
+                        cow: CowState::UniqueOwned,
+                    },
+                    EffectSummary::ReadsEnv,
+                ))
+            }
             UnaryOp::Help => Ok((RTypeLattice::top_any(), EffectSummary::ArbitrarySideEffect)),
         }
     }
@@ -1435,16 +1507,19 @@ impl<'interner> SemaBuilder<'_, 'interner> {
                     ))
                 }
             }
-            BinaryOp::Formula => Ok((
-                RTypeLattice {
-                    data_type: RDataType::AnySexp,
-                    shape: ShapeState::UnknownShape,
-                    na: NaState::GuaranteedNoNa,
-                    object: ObjectState::KnownClass(self.formula_sym),
-                    cow: CowState::UniqueOwned,
-                },
-                EffectSummary::ReadsEnv,
-            )),
+            BinaryOp::Formula => {
+                self.mark_frame_escape(scope, FrameEscapeClass::EscapesViaNseOrEnvReflect);
+                Ok((
+                    RTypeLattice {
+                        data_type: RDataType::AnySexp,
+                        shape: ShapeState::UnknownShape,
+                        na: NaState::GuaranteedNoNa,
+                        object: ObjectState::KnownClass(self.formula_sym),
+                        cow: CowState::UniqueOwned,
+                    },
+                    EffectSummary::ReadsEnv,
+                ))
+            }
             BinaryOp::Special(_) | BinaryOp::Help | BinaryOp::LogicAnd | BinaryOp::LogicOr => Ok((
                 RTypeLattice::top_any(),
                 eff.join(EffectSummary::ArbitrarySideEffect),
@@ -1616,9 +1691,21 @@ impl<'interner> SemaBuilder<'_, 'interner> {
             (lhs, rhs)
         };
 
-        let (val_ty, val_eff, lambda_scope) = self.analyze_expr(value, scope)?;
+        if op.is_super() {
+            self.mark_frame_escape(scope, FrameEscapeClass::EscapesViaNseOrEnvReflect);
+        }
 
         let target_kind = self.arena.expr(target)?.kind.clone();
+        if !op.is_super()
+            && let ExprKind::Ident { sym, .. } | ExprKind::String(sym) = target_kind
+            && matches!(self.arena.expr(value)?.kind, ExprKind::Lambda { .. })
+        {
+            self.pending_lambda_name = Some(sym);
+        }
+
+        let (val_ty, val_eff, lambda_scope) = self.analyze_expr(value, scope)?;
+        self.pending_lambda_name = None;
+
         if let ExprKind::Ident { sym, .. } | ExprKind::String(sym) = target_kind {
             return Ok(self.analyze_simple_assign(
                 SimpleAssignCtx {
@@ -1867,19 +1954,29 @@ impl<'interner> SemaBuilder<'_, 'interner> {
             &mut self.param_demands,
         )?;
 
+        let self_sym = self.pending_lambda_name.take();
+        self.mark_frame_escape(enclosing_scope, FrameEscapeClass::CapturedByInnerClosure);
+
         let fn_scope = self.scopes.alloc_scope(
             ScopeKind::Function { expr: lambda_expr },
             Some(enclosing_scope),
         );
         self.function_params.insert(fn_scope, params.to_vec());
+        self.function_bodies.insert(fn_scope, body);
 
         let saved_flow = core::mem::take(&mut self.flow_env);
 
         for (pid, pnode) in resolved_params {
             let sym = match pnode.name {
                 ParamName::Named { sym, .. } => sym,
-                ParamName::Ellipsis => self.interner.intern("...")?,
-                ParamName::DotDotN(n) => self.interner.intern(&format!("..{n}"))?,
+                ParamName::Ellipsis => {
+                    self.mark_frame_escape(fn_scope, FrameEscapeClass::EscapesViaNseOrEnvReflect);
+                    self.interner.intern("...")?
+                }
+                ParamName::DotDotN(n) => {
+                    self.mark_frame_escape(fn_scope, FrameEscapeClass::EscapesViaNseOrEnvReflect);
+                    self.interner.intern(&format!("..{n}"))?
+                }
             };
             let param_ty = RTypeLattice {
                 data_type: RDataType::AnySexp,
@@ -1902,7 +1999,14 @@ impl<'interner> SemaBuilder<'_, 'interner> {
             }
         }
 
-        let (ret_ty, _, _) = self.analyze_expr(body, fn_scope)?;
+        if let Some(sym) = self_sym {
+            self.active_self_lambdas.push((fn_scope, sym));
+        }
+        let body_res = self.analyze_expr(body, fn_scope);
+        if self_sym.is_some() {
+            let _ = self.active_self_lambdas.pop();
+        }
+        let (ret_ty, _, _) = body_res?;
         self.function_return_types.insert(fn_scope, ret_ty);
         self.flow_env = saved_flow;
         Ok(fn_scope)
@@ -2051,8 +2155,20 @@ impl<'interner> SemaBuilder<'_, 'interner> {
 
         let sym = match var {
             ParamName::Named { sym, .. } => sym,
-            ParamName::Ellipsis => self.interner.intern("...")?,
-            ParamName::DotDotN(n) => self.interner.intern(&format!("..{n}"))?,
+            ParamName::Ellipsis => {
+                self.mark_frame_escape(
+                    enclosing_scope,
+                    FrameEscapeClass::EscapesViaNseOrEnvReflect,
+                );
+                self.interner.intern("...")?
+            }
+            ParamName::DotDotN(n) => {
+                self.mark_frame_escape(
+                    enclosing_scope,
+                    FrameEscapeClass::EscapesViaNseOrEnvReflect,
+                );
+                self.interner.intern(&format!("..{n}"))?
+            }
         };
         let frame_scope = self.scopes.owning_frame_of(enclosing_scope);
         let loop_bid = self.scopes.bind_in_frame(
@@ -2312,6 +2428,32 @@ impl<'interner> SemaBuilder<'_, 'interner> {
             }
         }
 
+        if let Some(SymbolResolution::UnboundDynamic(sym)) = resolved
+            && let Some(&(fn_scope, _)) = self
+                .active_self_lambdas
+                .iter()
+                .rfind(|&&(fn_s, s)| s == *sym && fn_s == self.scopes.owning_frame_of(scope))
+        {
+            let callee_purity = self.scopes.purity_of(fn_scope);
+            let formal_pids = self
+                .function_params
+                .get(&fn_scope)
+                .cloned()
+                .unwrap_or_default();
+            for (idx, item) in call_args.items.iter().enumerate() {
+                let demand = formal_pids
+                    .get(idx)
+                    .and_then(|pid| self.param_demands.get(pid).copied())
+                    .unwrap_or(DemandClass::ForwardedViaDots);
+                let mode = decide_promise_eval(demand, callee_purity, item.eff);
+                self.call_arg_modes.insert(item.arg_id, mode);
+            }
+            return Ok((
+                RTypeLattice::top_any(),
+                call_args.combined_eff.join(EffectSummary::ReadsEnv),
+            ));
+        }
+
         self.scopes
             .elevate_purity(scope, ScopePurity::DynamicNseEscape);
         for item in call_args.items {
@@ -2371,6 +2513,7 @@ impl<'interner> SemaBuilder<'_, 'interner> {
                 ))
             }
             BaseBuiltinClass::FrameMetadataReader => {
+                self.mark_frame_escape(scope, FrameEscapeClass::EscapesViaNseOrEnvReflect);
                 self.scopes
                     .elevate_purity(scope, ScopePurity::ReadsFrameOnly);
                 for item in call_args.items {
@@ -2383,6 +2526,7 @@ impl<'interner> SemaBuilder<'_, 'interner> {
                 ))
             }
             BaseBuiltinClass::SubstituteSpecial => {
+                self.mark_frame_escape(scope, FrameEscapeClass::EscapesViaNseOrEnvReflect);
                 let purity = if self.is_substitute_of_formal_param(scope, call_args.items) {
                     ScopePurity::ReadsFrameOnly
                 } else {
@@ -2396,6 +2540,7 @@ impl<'interner> SemaBuilder<'_, 'interner> {
                 Ok((RTypeLattice::top_any(), EffectSummary::ReadsEnv))
             }
             BaseBuiltinClass::DynamicNse => {
+                self.mark_frame_escape(scope, FrameEscapeClass::EscapesViaNseOrEnvReflect);
                 self.scopes
                     .elevate_purity(scope, ScopePurity::DynamicNseEscape);
                 for item in call_args.items {
@@ -2405,6 +2550,19 @@ impl<'interner> SemaBuilder<'_, 'interner> {
                 Ok((RTypeLattice::top_any(), EffectSummary::ArbitrarySideEffect))
             }
             BaseBuiltinClass::EffectfulRuntime => {
+                if matches!(
+                    name,
+                    "on.exit"
+                        | "UseMethod"
+                        | "NextMethod"
+                        | "Recall"
+                        | "tryCatch"
+                        | "withCallingHandlers"
+                        | "withRestarts"
+                        | "invokeRestart"
+                ) {
+                    self.mark_frame_escape(scope, FrameEscapeClass::EscapesViaNseOrEnvReflect);
+                }
                 for item in call_args.items {
                     self.call_arg_modes
                         .insert(item.arg_id, PromiseEvalMode::LazyPromiseRequired);
@@ -2638,5 +2796,276 @@ impl<'interner> SemaBuilder<'_, 'interner> {
             }
         }
         Ok(None)
+    }
+
+    /// Joins `cls` into the [`FrameEscapeClass`] summary of `scope`'s owning frame.
+    ///
+    /// # Arguments
+    /// * `scope` - Lexical [`ScopeId`] where the escaping construct occurred.
+    /// * `cls` - Escape classification to join into the owning frame.
+    fn mark_frame_escape(&mut self, scope: ScopeId, cls: FrameEscapeClass) {
+        let frame = self.scopes.owning_frame_of(scope);
+        self.frame_escape_flags
+            .entry(frame)
+            .and_modify(|cur| *cur = cur.join(cls))
+            .or_insert(cls);
+    }
+
+    /// Returns `true` when `fn_scope` defines a local/parameter binding for `sym` that is not
+    /// statically proven non-callable (`Parameter`, `CallableKnown`, or `UnknownDynamic`).
+    ///
+    /// # Arguments
+    /// * `fn_scope` - Function [`ScopeId`] to inspect.
+    /// * `sym` - Candidate callable [`SymbolId`].
+    ///
+    /// # Returns
+    /// `true` if `sym` may resolve to a local callable inside `fn_scope`.
+    #[must_use]
+    fn frame_shadows_callable(&self, fn_scope: ScopeId, sym: SymbolId) -> bool {
+        self.scopes
+            .scopes()
+            .get(fn_scope.zero_index())
+            .and_then(|s| s.bindings.get(&sym))
+            .and_then(|bid| self.scopes.bindings().get(bid.zero_index()))
+            .is_some_and(|b| b.category != BindingCategory::NonCallableKnown)
+    }
+
+    /// Finalizes [`FrameEscapeClass`] and [`RecursionSummary`] maps for every `ScopeKind::Function`.
+    ///
+    /// # Returns
+    /// `(function_frame_escapes, function_recursions)` maps keyed by function [`ScopeId`].
+    #[must_use]
+    fn finalize_function_summaries(
+        &self,
+    ) -> (
+        BTreeMap<ScopeId, FrameEscapeClass>,
+        BTreeMap<ScopeId, RecursionSummary>,
+    ) {
+        let mut self_names: BTreeMap<ScopeId, SymbolId> = BTreeMap::new();
+        for b in self.scopes.bindings() {
+            if b.write_count == 1
+                && let Some(fn_scope) = b.known_lambda_scope
+                && !self.frame_shadows_callable(fn_scope, b.name)
+            {
+                self_names.insert(fn_scope, b.name);
+            }
+        }
+
+        let mut escapes = BTreeMap::new();
+        let mut recursions = BTreeMap::new();
+
+        for snode in self.scopes.scopes() {
+            if matches!(snode.kind, ScopeKind::Function { .. }) {
+                let mut esc = self
+                    .frame_escape_flags
+                    .get(&snode.id)
+                    .copied()
+                    .unwrap_or(FrameEscapeClass::StackDisciplined);
+                if snode.purity != ScopePurity::ClosedWellBehaved
+                    || !snode.mutated_upvalues.is_empty()
+                {
+                    esc = esc.join(FrameEscapeClass::EscapesViaNseOrEnvReflect);
+                }
+                escapes.insert(snode.id, esc);
+
+                let self_sym = self_names.get(&snode.id).copied();
+                let rec = self
+                    .function_bodies
+                    .get(&snode.id)
+                    .copied()
+                    .map_or_else(RecursionSummary::default, |body| {
+                        self.compute_recursion_for_fn(snode.id, body, self_sym)
+                    });
+                recursions.insert(snode.id, rec);
+            }
+        }
+
+        (escapes, recursions)
+    }
+
+    /// Walks `body` iteratively (without descending into nested `Lambda`s) to compute [`RecursionSummary`].
+    ///
+    /// # Arguments
+    /// * `fn_scope` - Enclosing function [`ScopeId`].
+    /// * `body` - Function body [`ExprId`].
+    /// * `self_sym` - Optional assigned binding symbol naming this function.
+    ///
+    /// # Returns
+    /// Computed [`RecursionSummary`].
+    #[must_use]
+    fn compute_recursion_for_fn(
+        &self,
+        fn_scope: ScopeId,
+        body: ExprId,
+        self_sym: Option<SymbolId>,
+    ) -> RecursionSummary {
+        let mut summary = RecursionSummary::default();
+        let mut work: Vec<(ExprId, bool)> = vec![(body, true)];
+
+        while let Some((eid, in_tail)) = work.pop() {
+            let _ = self.arena.expr(eid).map(|enode| match &enode.kind {
+                ExprKind::Block { stmts } => {
+                    let last_idx = stmts.len().saturating_sub(1);
+                    for (idx, &sid) in stmts.iter().enumerate() {
+                        let tail_here = in_tail && idx == last_idx;
+                        let _ = self
+                            .arena
+                            .stmt(sid)
+                            .map(|st| work.push((st.expr, tail_here)));
+                    }
+                }
+                ExprKind::If {
+                    cond,
+                    then_branch,
+                    else_branch,
+                } => {
+                    work.push((*cond, false));
+                    work.push((*then_branch, in_tail));
+                    let _ = else_branch.map(|eb| work.push((eb, in_tail)));
+                }
+                ExprKind::Call { callee, args } => {
+                    self.inspect_call_recursion(
+                        fn_scope,
+                        *callee,
+                        args,
+                        in_tail,
+                        self_sym,
+                        &mut summary,
+                        &mut work,
+                    );
+                }
+                ExprKind::Pipe { lhs, rhs } => {
+                    work.push((*lhs, false));
+                    work.push((*rhs, in_tail));
+                }
+                ExprKind::Unary { operand, .. }
+                | ExprKind::Member { base: operand, .. }
+                | ExprKind::Repeat { body: operand } => {
+                    work.push((*operand, false));
+                }
+                ExprKind::Binary { lhs: a, rhs: b, .. }
+                | ExprKind::Assign { lhs: a, rhs: b, .. }
+                | ExprKind::While { cond: a, body: b }
+                | ExprKind::For {
+                    iter: a, body: b, ..
+                } => {
+                    work.push((*a, false));
+                    work.push((*b, false));
+                }
+                ExprKind::Subset { base, args, .. } => {
+                    work.push((*base, false));
+                    self.push_arg_values(args, false, &mut work);
+                }
+                ExprKind::Lambda { .. }
+                | ExprKind::Null
+                | ExprKind::Logical(_)
+                | ExprKind::Integer(_)
+                | ExprKind::Double(_)
+                | ExprKind::ComplexImag(_)
+                | ExprKind::NaComplex
+                | ExprKind::NaCharacter
+                | ExprKind::String(_)
+                | ExprKind::Ident { .. }
+                | ExprKind::Ellipsis
+                | ExprKind::DotDotN(_)
+                | ExprKind::Placeholder
+                | ExprKind::Namespace { .. }
+                | ExprKind::Break
+                | ExprKind::Next => {}
+            });
+        }
+        summary
+    }
+
+    /// Inspects a single `ExprKind::Call` node for `return(...)` tail forwarding and direct self/Recall recursion.
+    ///
+    /// # Arguments
+    /// * `fn_scope` - Enclosing function [`ScopeId`].
+    /// * `callee` - Call target [`ExprId`].
+    /// * `args` - Call argument handles.
+    /// * `in_tail` - Whether this call expression sits in tail position.
+    /// * `self_sym` - Optional assigned binding symbol naming `fn_scope`.
+    /// * `summary` - Mutable [`RecursionSummary`] accumulator.
+    /// * `work` - Iterative expression worklist.
+    #[allow(clippy::too_many_arguments)]
+    fn inspect_call_recursion(
+        &self,
+        fn_scope: ScopeId,
+        callee: ExprId,
+        args: &[ArgId],
+        in_tail: bool,
+        self_sym: Option<SymbolId>,
+        summary: &mut RecursionSummary,
+        work: &mut Vec<(ExprId, bool)>,
+    ) {
+        let callee_sym = self
+            .arena
+            .expr(callee)
+            .ok()
+            .and_then(|enode| match enode.kind {
+                ExprKind::Ident { sym, .. } | ExprKind::String(sym) => Some(sym),
+                ExprKind::Null
+                | ExprKind::Logical(_)
+                | ExprKind::Integer(_)
+                | ExprKind::Double(_)
+                | ExprKind::ComplexImag(_)
+                | ExprKind::NaComplex
+                | ExprKind::NaCharacter
+                | ExprKind::Ellipsis
+                | ExprKind::DotDotN(_)
+                | ExprKind::Placeholder
+                | ExprKind::Unary { .. }
+                | ExprKind::Binary { .. }
+                | ExprKind::Pipe { .. }
+                | ExprKind::Assign { .. }
+                | ExprKind::Namespace { .. }
+                | ExprKind::Member { .. }
+                | ExprKind::Call { .. }
+                | ExprKind::Subset { .. }
+                | ExprKind::Lambda { .. }
+                | ExprKind::Block { .. }
+                | ExprKind::If { .. }
+                | ExprKind::While { .. }
+                | ExprKind::Repeat { .. }
+                | ExprKind::For { .. }
+                | ExprKind::Break
+                | ExprKind::Next => None,
+            });
+
+        if let Some(sym) = callee_sym {
+            let cname = self.interner.resolve(sym).unwrap_or("");
+            if cname == "return" && !self.frame_shadows_callable(fn_scope, sym) {
+                self.push_arg_values(args, args.len() == 1, work);
+                return;
+            }
+            let is_self = self_sym == Some(sym)
+                || (cname == "Recall" && !self.frame_shadows_callable(fn_scope, sym));
+            if is_self {
+                summary.has_direct_self_call = true;
+                if in_tail {
+                    summary.has_tail_self_call = true;
+                }
+            }
+        }
+
+        work.push((callee, false));
+        self.push_arg_values(args, false, work);
+    }
+
+    /// Pushes all non-empty argument value expressions from `args` onto `work` with `tail_flag`.
+    ///
+    /// # Arguments
+    /// * `args` - Call or subset [`ArgId`] slice.
+    /// * `tail_flag` - Tail-position flag assigned to pushed argument expressions.
+    /// * `work` - Iterative expression worklist.
+    fn push_arg_values(&self, args: &[ArgId], tail_flag: bool, work: &mut Vec<(ExprId, bool)>) {
+        for &aid in args {
+            let _ = self
+                .arena
+                .arg(aid)
+                .ok()
+                .and_then(|a| a.value)
+                .map(|v| work.push((v, tail_flag)));
+        }
     }
 }

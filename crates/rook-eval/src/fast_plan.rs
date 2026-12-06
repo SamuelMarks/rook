@@ -8,9 +8,24 @@
 //! `TakeLocal` and fused [`crate::fast_plan::ElementalKernelOp::Fma`]), and `for`-loop scalar counter boxing.
 
 use crate::arith::{
-    eval_binary_arith_owned, eval_fma_owned, eval_relational, eval_unary_op, eval_vec_logic,
+    TernaryF64Op, eval_binary_arith_owned, eval_count_le_f64_fast,
+    eval_mandelbrot_recurrence_in_place, eval_relational, eval_sum_sq2_owned,
+    eval_ternary_f64_owned, eval_unary_op, eval_vec_logic,
 };
 use crate::coerce::{to_lgl_vec, to_list_elems};
+pub use crate::fast_scalar::{
+    BoolRegIdx, F64RegIdx, FastMath1Op, I32ArithKind, I32RegIdx, I32SelfOp, SlotStaticRep,
+    SmallF64Slot, SmallVecSlotIdx, UnboxedI32SelfProgram, UnboxedSlotSync,
+};
+use crate::fast_scalar::{
+    classify_closure_slots, compile_unboxed_i32_self_program, eval_unboxed_f64_arith,
+    eval_unboxed_f64_fma, eval_unboxed_f64_neg, eval_unboxed_f64_sub, eval_unboxed_i32_add_imm,
+    eval_unboxed_scaled_prod_acc, eval_unboxed_sum_sq3_eps, exec_inline_small_axpy,
+    exec_small_f64_axpy_slots, literal_finite_i32, literal_scalar_f64, match_small_axpy_reps,
+    read_inline_small_vec_f64, read_vec_f64_by_i32, set_slice_at,
+    try_exec_unboxed_i32_self_program, unwrap_parens, write_inline_small_vec_f64,
+    write_vec_f64_by_i32_in_place,
+};
 use crate::subset::{
     apply_subassign_double, apply_subassign_single, eval_subset_double, eval_subset_single,
     match_name_index, vec_gather_contiguous_int_fast, vec_get_scalar_fast, vec_set_scalar_fast,
@@ -21,6 +36,7 @@ use crate::value::{
 };
 use crate::vm::{CallFrame, HandlerEntry, S3ActiveContext, VarSlot, Vm};
 use rook_core::{RDouble, RInteger, RLogical};
+use rook_error::RookError;
 use rook_rt::CompactSeqDesc;
 use std::rc::Rc;
 
@@ -65,6 +81,7 @@ impl BaseGuardEpoch {
 
 /// Validated 16-bit index into a closure's contiguous local variable slot array.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(transparent)]
 pub struct LocalSlotIdx(
     /// Raw zero-based 16-bit local slot index.
     u16,
@@ -104,6 +121,7 @@ impl LocalSlotIdx {
 
 /// Validated 16-bit virtual register index inside a [`CompiledClosurePlan`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(transparent)]
 pub struct RegIdx(
     /// Raw zero-based 16-bit virtual register index.
     u16,
@@ -155,6 +173,17 @@ pub enum ClosurePurityTier {
 pub enum ElementalKernelOp {
     /// Fused single-pass multiply-add (`a * b + c` via `f64::mul_add` with in-place reuse).
     Fma,
+    /// Fused single-pass multiply-subtract (`a * b - c` with in-place reuse).
+    Fms,
+    /// Fused single-pass subtract-add (`(a - b) + c` with in-place reuse).
+    SubAdd,
+    /// Fused single-pass scaled multiply-add (`(scale * a) * b + c` with in-place reuse).
+    ScaledMulAdd {
+        /// Raw IEEE-754 `u64` bits of the constant scalar multiplier.
+        scale_bits: u64,
+    },
+    /// Fused single-pass sum of two squares (`a * a + b * b` with in-place reuse).
+    SumSq2,
 }
 
 /// Binary arithmetic opcode inside [`FastRegOp::BinArith`].
@@ -312,6 +341,54 @@ impl FastUnaryKind {
             Self::Not => "!",
         }
     }
+}
+
+/// Heap-allocated cold fallback metadata for [`FastRegOp::SelfCall`] and [`FastRegOp::TailSelfCall`],
+/// keeping `size_of::<FastRegOp>()` compact (`<= 24` bytes) inside L1 cache.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SelfCallPayload {
+    /// Callee symbol index in `symbols`.
+    pub sym_idx: u16,
+    /// Evaluated positional argument registers matching `0..param_count`.
+    pub arg_regs: Box<[RegIdx]>,
+    /// Original `(optional_tag, raw_expr)` arguments used if the self-binding was shadowed.
+    pub raw_args: Box<[(Option<String>, RVal)]>,
+}
+
+/// Boxed payload for [`FastRegOp::CallNativeKernel`] carrying pre-evaluated register arguments
+/// and fallback AST actuals for transparent deoptimization.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NativeCallPayload {
+    /// Registered native [`rook_rt::KernelId`].
+    pub kernel_id: rook_rt::KernelId,
+    /// Callee symbol index in `symbols`.
+    pub sym_idx: u16,
+    /// Evaluated positional argument registers (`0..arity`).
+    pub arg_regs: Box<[RegIdx]>,
+    /// Original `(optional_tag, raw_expr)` arguments used on deoptimization.
+    pub raw_args: Box<[(Option<String>, RVal)]>,
+}
+
+/// Boxed payload for [`FastRegOp::MandelbrotRecurrenceLoop`] fusing coupled 2-D vector recurrences
+/// (`zr2 <- zr * zr; zi2 <- zi * zi; zi <- scale * zr * zi + ci; zr <- zr2 - zi2 + cr`) in place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MandelbrotLoopPayload {
+    /// Register holding the upper bound `max_iter` of `1L:max_iter`.
+    pub max_iter_reg: RegIdx,
+    /// Induction variable slot (`step`), updated to `max_iter` on completion.
+    pub iv_slot: LocalSlotIdx,
+    /// Mutable `zr` vector local slot.
+    pub zr_slot: LocalSlotIdx,
+    /// Mutable `zi` vector local slot.
+    pub zi_slot: LocalSlotIdx,
+    /// Read-only `cr` vector local slot.
+    pub cr_slot: LocalSlotIdx,
+    /// Read-only `ci` vector local slot.
+    pub ci_slot: LocalSlotIdx,
+    /// Raw IEEE-754 `u64` bits of the scalar multiplier (`2.0`).
+    pub scale_bits: u64,
+    /// Instruction offset of the standard loop fallback when runtime guards fail.
+    pub fallback_pc: u32,
 }
 
 /// Flat register-based bytecode instruction inside a [`CompiledClosurePlan`].
@@ -474,6 +551,17 @@ pub enum FastRegOp {
         /// Target instruction offset when `FALSE`.
         target_pc: u32,
     },
+    /// Jumps to `target_pc` when `!(regs[lhs] <kind> regs[rhs])`, avoiding scalar `RVal` boxing.
+    JumpIfNotCmp {
+        /// Relational comparison operator kind.
+        kind: FastCmpKind,
+        /// Left operand register.
+        lhs: RegIdx,
+        /// Right operand register.
+        rhs: RegIdx,
+        /// Target instruction offset when comparison evaluates to `FALSE`.
+        target_pc: u32,
+    },
     /// Short-circuit `&&` / `||` LHS check jumping to `done_pc` when determined.
     ShortCircuitJump {
         /// Evaluated LHS register.
@@ -505,10 +593,12 @@ pub enum FastRegOp {
         /// Instruction offset following the loop on empty sequence.
         exit_pc: u32,
     },
-    /// Advances the top `for_stack` iterator, writing `slots[var_slot]` in place or jumping to `exit_pc`.
+    /// Advances the top `for_stack` iterator, writing `slots[var_slot]` in place (or once on exit when `!write_var`) or jumping to `exit_pc`.
     ForRangeStep {
         /// Loop induction variable slot.
         var_slot: LocalSlotIdx,
+        /// Whether the loop body reads `var_slot` or may exit early (`break` / `return`).
+        write_var: bool,
         /// Loop body entry offset.
         body_pc: u32,
         /// Loop exit offset.
@@ -526,7 +616,7 @@ pub enum FastRegOp {
         /// Builtin name index in `symbols`.
         sym_idx: u16,
         /// Ordered `(optional_tag, arg_reg)` pairs.
-        args: Vec<(Option<String>, RegIdx)>,
+        args: Box<[(Option<String>, RegIdx)]>,
     },
     /// Invokes a user or local callable (routing fast-plan callees directly or materializing caller frame on demand).
     CallDynamic {
@@ -537,12 +627,291 @@ pub enum FastRegOp {
         /// Callee symbol index in `symbols`.
         sym_idx: u16,
         /// Original `(optional_tag, raw_expr)` call arguments.
-        raw_args: Vec<(Option<String>, RVal)>,
+        raw_args: Box<[(Option<String>, RVal)]>,
+    },
+    /// Invokes the enclosing closure directly on [`FastExecStack`] when its `.GlobalEnv` binding is unchanged.
+    SelfCall {
+        /// Destination virtual register receiving the recursive return value.
+        dst: RegIdx,
+        /// Boxed self-call argument registers and fallback AST payload.
+        payload: Box<SelfCallPayload>,
+    },
+    /// Tail-recursively rebinds `0..param_count` local slots in place and restarts at `pc = 0`.
+    TailSelfCall {
+        /// Boxed self-call argument registers and fallback AST payload.
+        payload: Box<SelfCallPayload>,
+    },
+    /// Invokes a registered `@rook_fn_*` machine-code kernel when `BaseGuardEpoch` and shape guards hold,
+    /// transparently deoptimizing to dynamic call evaluation otherwise.
+    CallNativeKernel {
+        /// Destination virtual register.
+        dst: RegIdx,
+        /// Boxed native kernel call descriptor and fallback AST actuals.
+        payload: Box<NativeCallPayload>,
+    },
+    /// Executes a coupled Mandelbrot vector recurrence loop in place with zero heap allocations,
+    /// or branches to `payload.fallback_pc` if vector shapes/types require R fallback.
+    MandelbrotRecurrenceLoop {
+        /// Boxed recurrence slot indices and fallback target.
+        payload: Box<MandelbrotLoopPayload>,
+    },
+    /// Allocation-free streaming predicate count reduction (`sum(v <= limit)` or `sum(!is.na(v) & !is.nan(v) & v <= limit)`).
+    CountLeF64 {
+        /// Destination virtual register.
+        dst: RegIdx,
+        /// Vector operand register.
+        vec_reg: RegIdx,
+        /// Scalar threshold operand register.
+        lim_reg: RegIdx,
+        /// `true` for `sum(!is.na(v) & !is.nan(v) & v <= limit)`, `false` for `sum(v <= limit)`.
+        masked_non_nan: bool,
     },
     /// Exits the closure returning `regs[src]` with current `last_vis`.
     Return {
         /// Return value register.
         src: RegIdx,
+    },
+    /// Loads raw IEEE-754 `f64` bits into an unboxed [`F64RegIdx`].
+    LoadConstF64 {
+        /// Destination `f64` register.
+        dst: F64RegIdx,
+        /// Raw IEEE-754 64-bit payload (`RDouble::to_bits()`).
+        bits: u64,
+    },
+    /// Loads a raw R `i32` constant into an unboxed [`I32RegIdx`].
+    LoadConstI32 {
+        /// Destination `i32` register.
+        dst: I32RegIdx,
+        /// Raw `i32` payload (`i32::MIN` == `NA_integer_`).
+        raw: i32,
+    },
+    /// Copies an unboxed `f64` register `src` into `dst`.
+    MoveF64 {
+        /// Destination `f64` register.
+        dst: F64RegIdx,
+        /// Source `f64` register.
+        src: F64RegIdx,
+    },
+    /// Copies an unboxed `i32` register `src` into `dst`.
+    MoveI32 {
+        /// Destination `i32` register.
+        dst: I32RegIdx,
+        /// Source `i32` register.
+        src: I32RegIdx,
+    },
+    /// Evaluates unary `-x` on an unboxed `f64` register (preserving `NA_real_` `1954` payload).
+    F64UnaryNeg {
+        /// Destination `f64` register.
+        dst: F64RegIdx,
+        /// Source `f64` register.
+        src: F64RegIdx,
+    },
+    /// Evaluates binary scalar `f64` arithmetic on unboxed registers.
+    F64Arith {
+        /// Destination `f64` register.
+        dst: F64RegIdx,
+        /// Binary arithmetic operator.
+        kind: FastArithKind,
+        /// Left `f64` register.
+        lhs: F64RegIdx,
+        /// Right `f64` register.
+        rhs: F64RegIdx,
+    },
+    /// Evaluates fused scalar multiply-add (`a * b + c`) on unboxed `f64` registers.
+    F64Fma {
+        /// Destination `f64` register.
+        dst: F64RegIdx,
+        /// First multiplicative `f64` register.
+        a: F64RegIdx,
+        /// Second multiplicative `f64` register.
+        b: F64RegIdx,
+        /// Additive `f64` register.
+        c: F64RegIdx,
+    },
+    /// Evaluates a 1-argument math intrinsic (`sqrt`, `abs`, `sin`, `cos`, `exp`, `log`, `floor`, `ceiling`, `trunc`) on an unboxed `f64` register.
+    F64Math1 {
+        /// Destination `f64` register.
+        dst: F64RegIdx,
+        /// Math intrinsic opcode.
+        op: FastMath1Op,
+        /// Input `f64` register.
+        src: F64RegIdx,
+    },
+    /// Computes `dst <- a * a + b * b + c * c + eps` in a single unboxed `f64` superinstruction.
+    F64SumSq3Eps {
+        /// Destination `f64` register.
+        dst: F64RegIdx,
+        /// First coordinate register (`dx`).
+        a: F64RegIdx,
+        /// Second coordinate register (`dy`).
+        b: F64RegIdx,
+        /// Third coordinate register (`dz`).
+        c: F64RegIdx,
+        /// Raw IEEE-754 bits of softening constant (`1e-9`).
+        eps_bits: u64,
+    },
+    /// Computes `dst <- 1.0 / (src * sqrt(src))` in a single unboxed `f64` superinstruction.
+    F64InvR3 {
+        /// Destination `f64` register.
+        dst: F64RegIdx,
+        /// Squared-distance `f64` register (`r2`).
+        src: F64RegIdx,
+    },
+    /// Evaluates checked R `i32` immediate addition (`src + imm`).
+    I32AddImm {
+        /// Destination `i32` register.
+        dst: I32RegIdx,
+        /// Source `i32` register.
+        src: I32RegIdx,
+        /// Signed immediate addend.
+        imm: i32,
+    },
+    /// Pushes an unboxed integer progression `start:end` onto `for_stack` bound to `iv`.
+    ForIntRangeInit {
+        /// Loop induction `i32` register.
+        iv: I32RegIdx,
+        /// Start bound `i32` register.
+        start: I32RegIdx,
+        /// End bound `i32` register.
+        end: I32RegIdx,
+    },
+    /// Advances the top `ForIterState::UnboxedInt` iterator into `iv` or jumps to `exit_pc`.
+    ForIntRangeStep {
+        /// Loop body entry offset.
+        body_pc: u32,
+        /// Loop exit offset.
+        exit_pc: u32,
+    },
+    /// Boxes an unboxed [`F64RegIdx`] into an [`RVal::Atomic`] `Double` scalar in `dst`.
+    BoxF64 {
+        /// Destination boxed virtual register.
+        dst: RegIdx,
+        /// Source unboxed `f64` register.
+        src: F64RegIdx,
+    },
+    /// Boxes an unboxed [`I32RegIdx`] into an [`RVal::Atomic`] `Integer` scalar in `dst`.
+    BoxI32 {
+        /// Destination boxed virtual register.
+        dst: RegIdx,
+        /// Source unboxed `i32` register.
+        src: I32RegIdx,
+    },
+    /// Boxes an inline [`SmallF64Slot`] (or spilled `local_slots[slot]`) into `dst`.
+    BoxSmallF64Vec {
+        /// Destination boxed virtual register.
+        dst: RegIdx,
+        /// Fallback local slot when spilled.
+        slot: LocalSlotIdx,
+        /// Inline small-vector slot index.
+        sv: SmallVecSlotIdx,
+    },
+    /// Unboxes an unattributed scalar `Double` (or finite `Integer`) in `src` into `dst`, or jumps to `deopt_pc`.
+    UnboxF64Guard {
+        /// Destination unboxed `f64` register.
+        dst: F64RegIdx,
+        /// Source boxed virtual register.
+        src: RegIdx,
+        /// Fallback instruction offset when `src` is non-scalar, attributed, or non-numeric.
+        deopt_pc: u32,
+    },
+    /// Resets `small_vecs[sv]` to `len` zero (`0.0`) lanes in L1 cache (`c(0.0, ..., 0.0)`).
+    ResetZeroSmallF64Vec {
+        /// Target inline small-vector slot.
+        sv: SmallVecSlotIdx,
+        /// Active vector length (`1..=8`).
+        len: u8,
+    },
+    /// Writes `c(e1, ..., ek)` (`k <= 8`) into `small_vecs[sv]` with zero heap allocations!
+    ConstructSmallF64Vec {
+        /// Backing local variable slot (cleared to `None`).
+        slot: LocalSlotIdx,
+        /// Target inline small-vector slot.
+        sv: SmallVecSlotIdx,
+        /// Ordered lane `f64` registers.
+        elems: Box<[F64RegIdx]>,
+        /// Optional destination boxed register when assignment value is consumed.
+        dst: Option<RegIdx>,
+    },
+    /// Reads 1-based element `sv[idx]` (or `base_slot[idx]` if spilled) directly into `dst`.
+    VecGetF64ByI32 {
+        /// Destination `f64` register.
+        dst: F64RegIdx,
+        /// Source vector local slot (used if spilled).
+        base_slot: LocalSlotIdx,
+        /// Source inline small-vector slot.
+        sv: SmallVecSlotIdx,
+        /// 1-based `i32` index register.
+        idx: I32RegIdx,
+    },
+    /// Computes `dst <- sv[idx_a] - sv[idx_b]` in a single L1 superinstruction (`dx <- px[j] - px[i]`).
+    VecSubPairF64 {
+        /// Destination `f64` register.
+        dst: F64RegIdx,
+        /// Source vector local slot (used if spilled).
+        base_slot: LocalSlotIdx,
+        /// Source inline small-vector slot.
+        sv: SmallVecSlotIdx,
+        /// First 1-based `i32` index register (`j`).
+        idx_a: I32RegIdx,
+        /// Second 1-based `i32` index register (`i`).
+        idx_b: I32RegIdx,
+    },
+    /// Writes unboxed `f64` `val` into 1-based `sv[idx]` in place.
+    VecSetF64ByI32InPlace {
+        /// Target vector local slot (used if spilled or resized).
+        slot: LocalSlotIdx,
+        /// Target inline small-vector slot.
+        sv: SmallVecSlotIdx,
+        /// 1-based `i32` index register.
+        idx: I32RegIdx,
+        /// Replacement `f64` value register.
+        val: F64RegIdx,
+        /// Optional destination boxed register when subassignment value is consumed.
+        dst: Option<RegIdx>,
+    },
+    /// Updates `sv[idx] <- sv[idx] +/- (m_sv[m_idx] * a) * b` in a single L1 superinstruction!
+    VecAddScaledProdInPlace {
+        /// Target vector local slot (used if spilled).
+        slot: LocalSlotIdx,
+        /// Target inline small-vector slot (`ax`).
+        sv: SmallVecSlotIdx,
+        /// 1-based index into `sv` (`i` or `j`).
+        idx: I32RegIdx,
+        /// Multiplier vector local slot (`mass`, used if spilled).
+        m_slot: LocalSlotIdx,
+        /// Multiplier inline small-vector slot (`mass`).
+        m_sv: SmallVecSlotIdx,
+        /// 1-based index into `m_sv` (`j` or `i`).
+        m_idx: I32RegIdx,
+        /// First scalar factor (`dx`).
+        a: F64RegIdx,
+        /// Second scalar factor (`inv_r3`).
+        b: F64RegIdx,
+        /// `true` for `-`, `false` for `+`.
+        negate: bool,
+    },
+    /// Fuses `dst_sv <- x_sv +/- alpha * y_sv` directly in inline [`SmallF64Slot`]s.
+    SmallF64AxpyLocal {
+        /// Destination local slot (used if spilled).
+        dst_slot: LocalSlotIdx,
+        /// Destination inline small-vector slot.
+        dst_sv: SmallVecSlotIdx,
+        /// Base vector local slot `x`.
+        x_slot: LocalSlotIdx,
+        /// Base inline small-vector slot `x`.
+        x_sv: SmallVecSlotIdx,
+        /// Unboxed scalar multiplier `alpha`.
+        alpha: F64RegIdx,
+        /// Scaled vector local slot `y`.
+        y_slot: LocalSlotIdx,
+        /// Scaled inline small-vector slot `y`.
+        y_sv: SmallVecSlotIdx,
+        /// `true` for `x - alpha * y`, `false` for `x + alpha * y`.
+        negate_term: bool,
+        /// Optional entry-cached formal guard `(cond_bool, deopt_pc)` jumping to a cold fallback stub when `false`.
+        guard_bool: Option<(BoolRegIdx, u32)>,
+        /// Optional destination boxed register when assignment value is consumed.
+        dst: Option<RegIdx>,
     },
 }
 
@@ -555,6 +924,7 @@ impl FastRegOp {
         match self {
             Self::Jump { target_pc }
             | Self::JumpIfFalse { target_pc, .. }
+            | Self::JumpIfNotCmp { target_pc, .. }
             | Self::ShortCircuitJump {
                 done_pc: target_pc, ..
             }
@@ -563,7 +933,19 @@ impl FastRegOp {
             }
             | Self::ForRangeStep {
                 exit_pc: target_pc, ..
+            }
+            | Self::ForIntRangeStep {
+                exit_pc: target_pc, ..
+            }
+            | Self::UnboxF64Guard {
+                deopt_pc: target_pc,
+                ..
+            }
+            | Self::SmallF64AxpyLocal {
+                guard_bool: Some((_, target_pc)),
+                ..
             } => *target_pc = new_target,
+            Self::MandelbrotRecurrenceLoop { payload } => payload.fallback_pc = new_target,
             Self::LoadConst { .. }
             | Self::MoveReg { .. }
             | Self::LoadLocal { .. }
@@ -583,8 +965,96 @@ impl FastRegOp {
             | Self::ForRangePop { .. }
             | Self::CallBuiltin { .. }
             | Self::CallDynamic { .. }
-            | Self::Return { .. } => {}
+            | Self::CallNativeKernel { .. }
+            | Self::CountLeF64 { .. }
+            | Self::SelfCall { .. }
+            | Self::TailSelfCall { .. }
+            | Self::Return { .. }
+            | Self::LoadConstF64 { .. }
+            | Self::LoadConstI32 { .. }
+            | Self::MoveF64 { .. }
+            | Self::MoveI32 { .. }
+            | Self::F64UnaryNeg { .. }
+            | Self::F64Arith { .. }
+            | Self::F64Fma { .. }
+            | Self::F64Math1 { .. }
+            | Self::F64SumSq3Eps { .. }
+            | Self::F64InvR3 { .. }
+            | Self::I32AddImm { .. }
+            | Self::ForIntRangeInit { .. }
+            | Self::BoxF64 { .. }
+            | Self::BoxI32 { .. }
+            | Self::BoxSmallF64Vec { .. }
+            | Self::ResetZeroSmallF64Vec { .. }
+            | Self::ConstructSmallF64Vec { .. }
+            | Self::VecGetF64ByI32 { .. }
+            | Self::VecSubPairF64 { .. }
+            | Self::VecSetF64ByI32InPlace { .. }
+            | Self::VecAddScaledProdInPlace { .. }
+            | Self::SmallF64AxpyLocal {
+                guard_bool: None, ..
+            } => {}
         }
+    }
+}
+
+/// Saved caller activation metadata for an in-stack [`FastRegOp::SelfCall`] frame.
+#[derive(Debug, Clone)]
+pub struct SelfCallFrame {
+    /// Caller resume instruction offset.
+    pub return_pc: u32,
+    /// Caller destination register receiving the return value.
+    pub dst_reg: RegIdx,
+    /// Caller base offset inside [`FastExecStack::local_slots`].
+    pub prev_slot_base: usize,
+    /// Caller base offset inside [`FastExecStack::virt_regs`].
+    pub prev_reg_base: usize,
+    /// Caller base offset inside [`FastExecStack::f64_regs`].
+    pub prev_f64_base: usize,
+    /// Caller base offset inside [`FastExecStack::i32_regs`].
+    pub prev_i32_base: usize,
+    /// Caller base offset inside [`FastExecStack::bool_regs`].
+    pub prev_bool_base: usize,
+    /// Caller base offset inside [`FastExecStack::small_vecs`].
+    pub prev_sv_base: usize,
+    /// Caller `for_stack` depth prior to the self-call.
+    pub prev_for_depth: usize,
+    /// Caller `last_vis` flag prior to the self-call.
+    pub prev_vis: bool,
+    /// Synthetic call expression `(sym)(raw_args...)` used only if shadow `CallFrame` materialization occurs.
+    pub call_expr: RVal,
+}
+
+/// Reusable contiguous activation slab for [`CompiledClosurePlan`] calls, eliminating per-call
+/// heap `Vec` allocations across deep recursive closure executions.
+#[derive(Debug, Clone, Default)]
+pub struct FastExecStack {
+    /// Contiguous local-variable slot slab sliced across active frames.
+    pub local_slots: Vec<Option<RVal>>,
+    /// Contiguous virtual-register slab sliced across active frames.
+    pub virt_regs: Vec<RVal>,
+    /// Contiguous unboxed `f64` scalar register slab sliced across active frames.
+    pub f64_regs: Vec<f64>,
+    /// Contiguous unboxed `i32` scalar register slab sliced across active frames.
+    pub i32_regs: Vec<i32>,
+    /// Contiguous unboxed `bool` guard register slab sliced across active frames.
+    pub bool_regs: Vec<bool>,
+    /// Contiguous inline [`SmallF64Slot`] vector slab sliced across active frames.
+    pub small_vecs: Vec<SmallF64Slot>,
+    /// Active self-recursive caller return records.
+    pub self_frames: Vec<SelfCallFrame>,
+}
+
+impl FastExecStack {
+    /// Clears all active slots, virtual/unboxed registers, and self-call frames while retaining heap capacity.
+    pub fn clear(&mut self) {
+        self.local_slots.clear();
+        self.virt_regs.clear();
+        self.f64_regs.clear();
+        self.i32_regs.clear();
+        self.bool_regs.clear();
+        self.small_vecs.clear();
+        self.self_frames.clear();
     }
 }
 
@@ -593,12 +1063,28 @@ impl FastRegOp {
 pub struct CompiledClosurePlan {
     /// `BaseGuardEpoch` captured when this plan was compiled.
     pub compiled_epoch: BaseGuardEpoch,
+    /// Optional `.GlobalEnv` binding name enabling [`FastRegOp::SelfCall`] / [`FastRegOp::TailSelfCall`].
+    pub self_name: Option<String>,
     /// Ordered local slot names (`0..param_count` are formals, `param_count..` are assigned locals).
     pub slot_names: Vec<String>,
     /// Number of formal parameters (`0..=slot_names.len()`).
     pub param_count: usize,
-    /// Total virtual registers required during execution.
+    /// Total boxed virtual registers required during execution.
     pub reg_count: usize,
+    /// Total unboxed `f64` registers required per activation frame.
+    pub f64_reg_count: usize,
+    /// Total unboxed `i32` registers required per activation frame.
+    pub i32_reg_count: usize,
+    /// Total unboxed `bool` registers required per activation frame.
+    pub bool_reg_count: usize,
+    /// Total inline [`SmallF64Slot`] entries required per activation frame.
+    pub small_vec_count: usize,
+    /// Unmutated formal parameters unboxed once at frame entry (`(formal_slot, f64_reg, valid_bool_reg)`).
+    pub entry_f64_formals: Vec<(LocalSlotIdx, F64RegIdx, BoolRegIdx)>,
+    /// Mapping of unboxed local slots to their backing unboxed registers (synced on dynamic frame materialization).
+    pub slot_unboxed_sync: Vec<(LocalSlotIdx, UnboxedSlotSync)>,
+    /// Optional zero-allocation unboxed `i32` self-recursion program (`fib(28L)`).
+    pub unboxed_self_prog: Option<UnboxedI32SelfProgram>,
     /// Constant literal pool.
     pub consts: Vec<RVal>,
     /// Interned symbol/builtin name pool.
@@ -690,6 +1176,7 @@ pub fn is_guarded_base_primitive(name: &str) -> bool {
             | "det"
             | ".rook_cow_copies"
             | ".rook_is_compact_seq"
+            | ".RookCall"
     )
 }
 
@@ -1164,31 +1651,180 @@ pub fn compile_closure_plan(
     body: &RVal,
     compiled_epoch: BaseGuardEpoch,
 ) -> Option<Rc<CompiledClosurePlan>> {
+    compile_closure_plan_with_name(params, body, compiled_epoch, None)
+}
+
+/// Compiles `(params, body)` into an `Rc<CompiledClosurePlan>` stamped with `compiled_epoch` and
+/// optional `.GlobalEnv` `self_name` enabling [`FastRegOp::SelfCall`] / [`FastRegOp::TailSelfCall`].
+///
+/// # Arguments
+/// * `params` - Closure formal parameters.
+/// * `body` - Closure body expression.
+/// * `compiled_epoch` - Current [`BaseGuardEpoch`].
+/// * `self_name` - Optional bound `.GlobalEnv` variable name for direct self-recursion.
+///
+/// # Returns
+/// `Some(Rc<CompiledClosurePlan>)` when eligible, otherwise `None`.
+#[must_use]
+pub fn compile_closure_plan_with_name(
+    params: &[FormalSpec],
+    body: &RVal,
+    compiled_epoch: BaseGuardEpoch,
+    self_name: Option<&str>,
+) -> Option<Rc<CompiledClosurePlan>> {
+    compile_closure_plan_with_kernels(
+        params,
+        body,
+        compiled_epoch,
+        self_name,
+        &std::collections::BTreeMap::new(),
+    )
+}
+
+/// Compiles `(params, body)` into an `Rc<CompiledClosurePlan>` stamped with `compiled_epoch`,
+/// optional `.GlobalEnv` `self_name`, and registered native `@rook_fn_*` kernel descriptors.
+///
+/// # Arguments
+/// * `params` - Closure formal parameters.
+/// * `body` - Closure body expression.
+/// * `compiled_epoch` - Current [`BaseGuardEpoch`].
+/// * `self_name` - Optional bound `.GlobalEnv` variable name for self-recursion or native entry.
+/// * `known_kernels` - Registered `.GlobalEnv` native kernel `(KernelId, arity)` map.
+///
+/// # Returns
+/// `Some(Rc<CompiledClosurePlan>)` when eligible, otherwise `None`.
+#[must_use]
+pub fn compile_closure_plan_with_kernels(
+    params: &[FormalSpec],
+    body: &RVal,
+    compiled_epoch: BaseGuardEpoch,
+    self_name: Option<&str>,
+    known_kernels: &std::collections::BTreeMap<String, (rook_rt::KernelId, u16)>,
+) -> Option<Rc<CompiledClosurePlan>> {
     let mut slot_names = Vec::new();
     if !collect_eligible_slots(params, body, &mut slot_names) {
         return None;
     }
+    let valid_self = self_name
+        .filter(|nm| is_valid_local_slot_name(nm) && !slot_names.iter().any(|s| s == *nm))
+        .map(str::to_owned);
+    let unboxed_self_prog =
+        compile_unboxed_i32_self_program(valid_self.as_deref(), params.len(), &slot_names, body);
+    let slot_plan = classify_closure_slots(body, params.len(), &slot_names);
     let mut builder = PlanBuilder {
+        closure_body: body.clone(),
+        self_name: valid_self.clone(),
+        known_kernels: known_kernels.clone(),
         param_count: params.len(),
         slot_names,
+        slot_reps: slot_plan.reps,
+        unmutated_formals: slot_plan.unmutated_formals,
+        entry_f64_formals: Vec::new(),
+        const_i32_bindings: std::collections::BTreeMap::new(),
+        reserved_f64_regs: slot_plan.reserved_f64_regs,
         next_reg: 1,
+        next_f64_reg: slot_plan.reserved_f64_regs,
+        next_i32_reg: slot_plan.reserved_i32_regs,
+        next_bool_reg: 0,
         consts: Vec::new(),
         symbols: Vec::new(),
         ops: Vec::new(),
+        deferred_axpy_stubs: Vec::new(),
         loop_stack: Vec::new(),
         active_for_depth: 0,
     };
-    let ret_reg = builder.lower_expr(body, true);
+    let ret_reg = builder.lower_expr(body, true, true);
     builder.ops.push(FastRegOp::Return { src: ret_reg });
+    builder.emit_deferred_axpy_stubs();
     Some(Rc::new(CompiledClosurePlan {
         compiled_epoch,
+        self_name: valid_self,
         slot_names: builder.slot_names,
         param_count: builder.param_count,
         reg_count: usize::from(builder.next_reg),
+        f64_reg_count: usize::from(builder.next_f64_reg),
+        i32_reg_count: usize::from(builder.next_i32_reg),
+        bool_reg_count: usize::from(builder.next_bool_reg),
+        small_vec_count: usize::from(slot_plan.small_vec_count),
+        entry_f64_formals: builder.entry_f64_formals,
+        slot_unboxed_sync: slot_plan.sync_entries,
+        unboxed_self_prog,
         consts: builder.consts,
         symbols: builder.symbols,
         ops: builder.ops,
     }))
+}
+
+/// Upgrades `cl.fast_plan` in place with `SelfCall` / `TailSelfCall` opcodes when `cl` is bound
+/// to `bound_name` in `.GlobalEnv` at [`BaseGuardEpoch::INITIAL`] and mentions `bound_name`.
+///
+/// # Arguments
+/// * `cl` - Mutable reference-counted [`ClosureVal`] being bound in `.GlobalEnv`.
+/// * `bound_name` - Assigned `.GlobalEnv` symbol name.
+/// * `epoch` - Current [`BaseGuardEpoch`].
+pub fn try_upgrade_self_plan(cl: &mut Rc<ClosureVal>, bound_name: &str, epoch: BaseGuardEpoch) {
+    try_upgrade_self_plan_with_kernels(cl, bound_name, epoch, &std::collections::BTreeMap::new());
+}
+
+/// Upgrades `cl.fast_plan` in place with `SelfCall` / `TailSelfCall` and `CallNativeKernel` opcodes
+/// when `cl` is bound in `.GlobalEnv` at [`BaseGuardEpoch::INITIAL`].
+///
+/// # Arguments
+/// * `cl` - Mutable reference-counted [`ClosureVal`] being bound in `.GlobalEnv`.
+/// * `bound_name` - Assigned `.GlobalEnv` symbol name.
+/// * `epoch` - Current [`BaseGuardEpoch`].
+/// * `known_kernels` - Registered `.GlobalEnv` native kernel `(KernelId, arity)` map.
+pub fn try_upgrade_self_plan_with_kernels(
+    cl: &mut Rc<ClosureVal>,
+    bound_name: &str,
+    epoch: BaseGuardEpoch,
+    known_kernels: &std::collections::BTreeMap<String, (rook_rt::KernelId, u16)>,
+) {
+    if cl.env_id == Vm::GLOBAL_ENV
+        && epoch == BaseGuardEpoch::INITIAL
+        && cl.purity_tier == ClosurePurityTier::EligibleFastPlan
+        && is_valid_local_slot_name(bound_name)
+        && (expr_mentions_symbol(&cl.body, bound_name) || !known_kernels.is_empty())
+        && cl
+            .fast_plan
+            .as_ref()
+            .is_none_or(|p| p.self_name.as_deref() != Some(bound_name))
+    {
+        Rc::make_mut(cl).fast_plan = compile_closure_plan_with_kernels(
+            &cl.params,
+            &cl.body,
+            epoch,
+            Some(bound_name),
+            known_kernels,
+        );
+    }
+}
+
+/// Counts total occurrences of `Symbol(target_sym)` inside `expr`.
+///
+/// # Arguments
+/// * `expr` - Candidate expression subtree.
+/// * `target_sym` - Symbol name to count.
+///
+/// # Returns
+/// Total occurrence count of `Symbol(target_sym)` inside `expr`.
+fn count_symbol_mentions(expr: &RVal, target_sym: &str) -> usize {
+    match expr {
+        RVal::Symbol(s) => usize::from(s == target_sym),
+        RVal::Call(lc) => lc.args.iter().fold(
+            count_symbol_mentions(&lc.head, target_sym),
+            |acc, (_, a)| acc.saturating_add(count_symbol_mentions(a, target_sym)),
+        ),
+        RVal::Null
+        | RVal::MissingArg
+        | RVal::Atomic(_)
+        | RVal::CompactSeq(..)
+        | RVal::List(_)
+        | RVal::Closure(_)
+        | RVal::Builtin(_)
+        | RVal::Env(_)
+        | RVal::S4(_) => 0,
+    }
 }
 
 /// Returns `true` if `expr` references `target_sym` anywhere in its subtree.
@@ -1233,20 +1869,61 @@ struct LoopPatchCtx {
     break_jumps: Vec<usize>,
 }
 
+/// Deferred cold fallback stub emitted at the end of `PlanBuilder::ops` when an entry formal
+/// `f64` guard on `SmallF64AxpyLocal` fails at runtime.
+struct DeferredAxpyStub {
+    /// Instruction index of the guarded `SmallF64AxpyLocal` op.
+    axpy_inst_idx: usize,
+    /// Target local variable slot.
+    slot: LocalSlotIdx,
+    /// Target local variable name.
+    var_name: String,
+    /// Original RHS expression (`x +/- alpha * y`).
+    rhs: RVal,
+    /// Optional output register when assignment value is consumed.
+    dst: Option<RegIdx>,
+    /// Instruction PC immediately following the guarded `SmallF64AxpyLocal` op.
+    resume_pc: u32,
+}
+
 /// Infallible bytecode builder lowering a pre-validated `(params, body)` pair into [`FastRegOp`]s.
 struct PlanBuilder {
+    /// Root closure body expression (used to check post-loop variable liveness).
+    closure_body: RVal,
+    /// Optional `.GlobalEnv` self-binding symbol for direct recursive calls.
+    self_name: Option<String>,
+    /// Registered `.GlobalEnv` native `@rook_fn_*` kernel `(KernelId, arity)` descriptors.
+    known_kernels: std::collections::BTreeMap<String, (rook_rt::KernelId, u16)>,
     /// Ordered local variable names (`0..param_count` are formals).
     slot_names: Vec<String>,
+    /// Inferred static representation per local slot (`0..slot_names.len()`).
+    slot_reps: Vec<SlotStaticRep>,
+    /// Formal parameter slots never mutated inside the closure body.
+    unmutated_formals: std::collections::BTreeSet<LocalSlotIdx>,
+    /// Entry-cached formal `f64` guards `(formal_slot, f64_reg, bool_reg)`.
+    entry_f64_formals: Vec<(LocalSlotIdx, F64RegIdx, BoolRegIdx)>,
+    /// Compile-time constant `i32` values bound during small-trip `for` loop unrolling (`<= 4`).
+    const_i32_bindings: std::collections::BTreeMap<LocalSlotIdx, i32>,
+    /// Number of dedicated `f64` registers reserved for `UnboxedF64` local slots.
+    reserved_f64_regs: u16,
     /// Formal parameter count.
     param_count: usize,
-    /// Next virtual register id (`0` reserved as unused sink register).
+    /// Next boxed virtual register id (`0` reserved as unused sink register).
     next_reg: u16,
+    /// Next unboxed `f64` scalar register id.
+    next_f64_reg: u16,
+    /// Next unboxed `i32` scalar register id.
+    next_i32_reg: u16,
+    /// Next unboxed `bool` guard register id.
+    next_bool_reg: u16,
     /// Constant pool.
     consts: Vec<RVal>,
     /// Interned symbol/builtin name pool.
     symbols: Vec<String>,
     /// Emitted bytecode instructions.
     ops: Vec<FastRegOp>,
+    /// Cold AXPY deopt stubs emitted after the main `Return` instruction.
+    deferred_axpy_stubs: Vec<DeferredAxpyStub>,
     /// Active enclosing loop contexts for `break` / `next`.
     loop_stack: Vec<LoopPatchCtx>,
     /// Current nesting depth of active `for` iterators.
@@ -1262,6 +1939,67 @@ impl PlanBuilder {
         let id = self.next_reg;
         self.next_reg = self.next_reg.saturating_add(1);
         RegIdx::from_raw(id)
+    }
+
+    /// Allocates a fresh unboxed `f64` register [`F64RegIdx`].
+    ///
+    /// # Returns
+    /// Fresh [`F64RegIdx`].
+    const fn alloc_f64_reg(&mut self) -> F64RegIdx {
+        let id = self.next_f64_reg;
+        self.next_f64_reg = self.next_f64_reg.saturating_add(1);
+        F64RegIdx::from_raw(id)
+    }
+
+    /// Allocates a fresh unboxed `i32` register [`I32RegIdx`].
+    ///
+    /// # Returns
+    /// Fresh [`I32RegIdx`].
+    const fn alloc_i32_reg(&mut self) -> I32RegIdx {
+        let id = self.next_i32_reg;
+        self.next_i32_reg = self.next_i32_reg.saturating_add(1);
+        I32RegIdx::from_raw(id)
+    }
+
+    /// Allocates or reuses an entry-cached `(F64RegIdx, BoolRegIdx)` pair for an unmutated formal `expr`.
+    ///
+    /// # Arguments
+    /// * `expr` - Candidate formal symbol expression.
+    ///
+    /// # Returns
+    /// `Some((f64_reg, bool_reg))` when `expr` names an unmutated formal parameter.
+    fn get_or_alloc_entry_formal_f64(&mut self, expr: &RVal) -> Option<(F64RegIdx, BoolRegIdx)> {
+        let RVal::Symbol(s) = expr else {
+            return None;
+        };
+        let slot = self.find_slot(s)?;
+        if !self.unmutated_formals.contains(&slot) {
+            return None;
+        }
+        if let Some(&(_, freg, breg)) = self.entry_f64_formals.iter().find(|&&(fs, ..)| fs == slot)
+        {
+            return Some((freg, breg));
+        }
+        let freg = self.alloc_f64_reg();
+        let bid = self.next_bool_reg;
+        self.next_bool_reg = self.next_bool_reg.saturating_add(1);
+        let breg = BoolRegIdx::from_raw(bid);
+        self.entry_f64_formals.push((slot, freg, breg));
+        Some((freg, breg))
+    }
+
+    /// Looks up the inferred [`SlotStaticRep`] of `slot`.
+    ///
+    /// # Arguments
+    /// * `slot` - Target [`LocalSlotIdx`].
+    ///
+    /// # Returns
+    /// [`SlotStaticRep`] (`Dynamic` when out of range).
+    fn slot_rep(&self, slot: LocalSlotIdx) -> SlotStaticRep {
+        self.slot_reps
+            .get(slot.index())
+            .copied()
+            .unwrap_or(SlotStaticRep::Dynamic)
     }
 
     /// Interns `val` in `self.consts`.
@@ -1335,22 +2073,36 @@ impl PlanBuilder {
     /// # Arguments
     /// * `expr` - Pre-validated homoiconic R expression.
     /// * `need_val` - Whether the caller reads the resulting [`RegIdx`].
+    /// * `in_tail` - Whether `expr` sits in tail return position of the closure.
     ///
     /// # Returns
     /// Resulting [`RegIdx`].
-    fn lower_expr(&mut self, expr: &RVal, need_val: bool) -> RegIdx {
+    fn lower_expr(&mut self, expr: &RVal, need_val: bool, in_tail: bool) -> RegIdx {
         match expr {
             RVal::Symbol(s) => {
                 let dst = self.alloc_reg();
                 if let Some(slot) = self.find_slot(s) {
-                    self.ops.push(FastRegOp::LoadLocal { dst, slot });
+                    match self.slot_rep(slot) {
+                        SlotStaticRep::UnboxedF64(freg) => {
+                            self.ops.push(FastRegOp::BoxF64 { dst, src: freg });
+                        }
+                        SlotStaticRep::UnboxedI32 { reg, .. } => {
+                            self.ops.push(FastRegOp::BoxI32 { dst, src: reg });
+                        }
+                        SlotStaticRep::FixedF64Vec { sv, .. } => {
+                            self.ops.push(FastRegOp::BoxSmallF64Vec { dst, slot, sv });
+                        }
+                        SlotStaticRep::Dynamic => {
+                            self.ops.push(FastRegOp::LoadLocal { dst, slot });
+                        }
+                    }
                 } else {
                     let sym_idx = self.add_symbol(s);
                     self.ops.push(FastRegOp::LoadFree { dst, sym_idx });
                 }
                 dst
             }
-            RVal::Call(lc) => self.lower_call(lc, need_val),
+            RVal::Call(lc) => self.lower_call(lc, need_val, in_tail),
             RVal::Null
             | RVal::MissingArg
             | RVal::Atomic(_)
@@ -1400,7 +2152,7 @@ impl PlanBuilder {
         {
             let lhs = self.alloc_reg();
             self.ops.push(FastRegOp::TakeLocal { dst: lhs, slot });
-            let rhs = self.lower_expr(a1, true);
+            let rhs = self.lower_expr(a1, true, false);
             let dst = self.alloc_reg();
             self.ops.push(FastRegOp::BinArith {
                 dst,
@@ -1410,10 +2162,10 @@ impl PlanBuilder {
             });
             return dst;
         }
-        self.lower_expr(expr, true)
+        self.lower_expr(expr, true, false)
     }
 
-    /// Lowers a binary `+` (`ElementalKernelOp::Fma`) or arithmetic expression with optional `TakeLocal`.
+    /// Lowers fused elemental (`Fma`, `Fms`, `SubAdd`, `ScaledMulAdd`, `SumSq2`) or binary arithmetic expressions.
     ///
     /// # Arguments
     /// * `rhs_expr` - Expression to lower.
@@ -1421,6 +2173,7 @@ impl PlanBuilder {
     ///
     /// # Returns
     /// Computed [`RegIdx`].
+    #[allow(clippy::too_many_lines)]
     fn lower_rhs_with_self_update(
         &mut self,
         rhs_expr: &RVal,
@@ -1431,16 +2184,60 @@ impl PlanBuilder {
         {
             let head = sym_str(&lc.head);
             if head == "+" {
+                if let (Some((x0, x1)), Some((y0, y1))) =
+                    (as_binary_call(a0, "*"), as_binary_call(a1, "*"))
+                    && let (
+                        RVal::Symbol(sx0),
+                        RVal::Symbol(sx1),
+                        RVal::Symbol(sy0),
+                        RVal::Symbol(sy1),
+                    ) = (x0, x1, y0, y1)
+                    && sx0 == sx1
+                    && sy0 == sy1
+                {
+                    let ra = self.lower_expr(x0, true, false);
+                    let rb = self.lower_expr(y0, true, false);
+                    let dst = self.alloc_reg();
+                    self.ops.push(FastRegOp::Elemental {
+                        dst,
+                        kernel: ElementalKernelOp::SumSq2,
+                        a: ra,
+                        b: rb,
+                        c: RegIdx::from_raw(0),
+                    });
+                    return dst;
+                }
                 if let RVal::Call(mul_lc) = a0
                     && sym_str(&mul_lc.head) == "*"
                 {
                     let ma = mul_lc.args.first().map_or(&RVal::Null, |(_, v)| v);
                     let mb = mul_lc.args.get(1).map_or(&RVal::Null, |(_, v)| v);
+                    if let Some((lit_e, inner_a)) = as_binary_call(ma, "*")
+                        && let Some(sc_rd) = literal_scalar_f64(lit_e)
+                    {
+                        let take_c = self_slot.filter(|(nm, _)| {
+                            !expr_mentions_symbol(inner_a, nm) && !expr_mentions_symbol(mb, nm)
+                        });
+                        let ra = self.lower_expr(inner_a, true, false);
+                        let rb = self.lower_expr(mb, true, false);
+                        let rc = self.lower_operand_with_take(a1, take_c);
+                        let dst = self.alloc_reg();
+                        self.ops.push(FastRegOp::Elemental {
+                            dst,
+                            kernel: ElementalKernelOp::ScaledMulAdd {
+                                scale_bits: sc_rd.to_bits(),
+                            },
+                            a: ra,
+                            b: rb,
+                            c: rc,
+                        });
+                        return dst;
+                    }
                     let take_c = self_slot.filter(|(nm, _)| {
                         !expr_mentions_symbol(ma, nm) && !expr_mentions_symbol(mb, nm)
                     });
-                    let ra = self.lower_expr(ma, true);
-                    let rb = self.lower_expr(mb, true);
+                    let ra = self.lower_expr(ma, true, false);
+                    let rb = self.lower_expr(mb, true, false);
                     let rc = self.lower_operand_with_take(a1, take_c);
                     let dst = self.alloc_reg();
                     self.ops.push(FastRegOp::Elemental {
@@ -1461,8 +2258,8 @@ impl PlanBuilder {
                         !expr_mentions_symbol(ma, nm) && !expr_mentions_symbol(mb, nm)
                     });
                     let rc = self.lower_operand_with_take(a0, take_c);
-                    let ra = self.lower_expr(ma, true);
-                    let rb = self.lower_expr(mb, true);
+                    let ra = self.lower_expr(ma, true, false);
+                    let rb = self.lower_expr(mb, true, false);
                     let dst = self.alloc_reg();
                     self.ops.push(FastRegOp::Elemental {
                         dst,
@@ -1473,12 +2270,48 @@ impl PlanBuilder {
                     });
                     return dst;
                 }
+                if let Some((sa, sb)) = as_binary_call(a0, "-") {
+                    let take_c = self_slot.filter(|(nm, _)| {
+                        !expr_mentions_symbol(sa, nm) && !expr_mentions_symbol(sb, nm)
+                    });
+                    let ra = self.lower_expr(sa, true, false);
+                    let rb = self.lower_expr(sb, true, false);
+                    let rc = self.lower_operand_with_take(a1, take_c);
+                    let dst = self.alloc_reg();
+                    self.ops.push(FastRegOp::Elemental {
+                        dst,
+                        kernel: ElementalKernelOp::SubAdd,
+                        a: ra,
+                        b: rb,
+                        c: rc,
+                    });
+                    return dst;
+                }
+            }
+            if head == "-"
+                && let Some((ma, mb)) = as_binary_call(a0, "*")
+            {
+                let take_a = self_slot.filter(|(nm, _)| {
+                    !expr_mentions_symbol(mb, nm) && !expr_mentions_symbol(a1, nm)
+                });
+                let ra = self.lower_operand_with_take(ma, take_a);
+                let rb = self.lower_expr(mb, true, false);
+                let rc = self.lower_expr(a1, true, false);
+                let dst = self.alloc_reg();
+                self.ops.push(FastRegOp::Elemental {
+                    dst,
+                    kernel: ElementalKernelOp::Fms,
+                    a: ra,
+                    b: rb,
+                    c: rc,
+                });
+                return dst;
             }
 
             if let Some(kind) = FastArithKind::from_op_str(head) {
                 let take_l = self_slot.filter(|(nm, _)| !expr_mentions_symbol(a1, nm));
                 let lhs = self.lower_operand_with_take(a0, take_l);
-                let rhs = self.lower_expr(a1, true);
+                let rhs = self.lower_expr(a1, true, false);
                 let dst = self.alloc_reg();
                 self.ops.push(FastRegOp::BinArith {
                     dst,
@@ -1489,7 +2322,7 @@ impl PlanBuilder {
                 return dst;
             }
         }
-        self.lower_expr(rhs_expr, true)
+        self.lower_expr(rhs_expr, true, false)
     }
 
     /// Lowers a pre-validated [`LangCall`] into `self.ops`.
@@ -1497,11 +2330,12 @@ impl PlanBuilder {
     /// # Arguments
     /// * `lc` - Pre-validated call node.
     /// * `need_val` - Whether the expression value is consumed.
+    /// * `in_tail` - Whether `lc` sits in tail return position of the closure.
     ///
     /// # Returns
     /// Resulting [`RegIdx`].
     #[allow(clippy::too_many_lines)]
-    fn lower_call(&mut self, lc: &LangCall, need_val: bool) -> RegIdx {
+    fn lower_call(&mut self, lc: &LangCall, need_val: bool, in_tail: bool) -> RegIdx {
         let head = sym_str(&lc.head);
 
         match head {
@@ -1519,13 +2353,14 @@ impl PlanBuilder {
                 let last_idx = lc.args.len().saturating_sub(1);
                 let mut last_reg = RegIdx::from_raw(0);
                 for (i, (_, stmt)) in lc.args.iter().enumerate() {
-                    last_reg = self.lower_expr(stmt, i == last_idx && need_val);
+                    let is_last = i == last_idx;
+                    last_reg = self.lower_expr(stmt, is_last && need_val, is_last && in_tail);
                 }
                 last_reg
             }
             "(" => {
                 let inner = lc.args.first().map_or(&RVal::Null, |(_, v)| v);
-                let src = self.lower_expr(inner, true);
+                let src = self.lower_expr(inner, true, false);
                 let dst = self.alloc_reg();
                 self.ops.push(FastRegOp::MoveReg {
                     dst,
@@ -1534,7 +2369,7 @@ impl PlanBuilder {
                 });
                 dst
             }
-            "if" => self.lower_if(&lc.args, need_val),
+            "if" => self.lower_if(&lc.args, need_val, in_tail),
             "while" => self.lower_while(&lc.args, need_val),
             "repeat" => self.lower_repeat(&lc.args, need_val),
             "for" => self.lower_for(&lc.args, need_val),
@@ -1564,7 +2399,7 @@ impl PlanBuilder {
             }
             "return" => {
                 let ret_reg = if let Some((_, a0)) = lc.args.first() {
-                    self.lower_expr(a0, true)
+                    self.lower_expr(a0, true, self.active_for_depth == 0)
                 } else {
                     let dst = self.alloc_reg();
                     let const_idx = self.add_const(RVal::Null);
@@ -1581,41 +2416,12 @@ impl PlanBuilder {
                 self.ops.push(FastRegOp::Return { src: ret_reg });
                 ret_reg
             }
-            "<-" | ":=" | "=" => {
-                let lhs = lc.args.first().map_or(&RVal::Null, |(_, v)| v);
-                let rhs = lc.args.get(1).map_or(&RVal::Null, |(_, v)| v);
-                if let RVal::Symbol(var_name) = lhs {
-                    let slot = self
-                        .find_slot(var_name)
-                        .unwrap_or(LocalSlotIdx::from_raw(0));
-                    let src = self.lower_rhs_with_self_update(rhs, Some((var_name, slot)));
-                    let dst = need_val.then(|| self.alloc_reg());
-                    self.ops.push(FastRegOp::StoreLocal { slot, src, dst });
-                    dst.unwrap_or(RegIdx::from_raw(0))
-                } else {
-                    let (sub_head, var_name, idx_e) =
-                        extract_subassign_lhs(lhs).unwrap_or(("[", "", &RVal::Null));
-                    let slot = self
-                        .find_slot(var_name)
-                        .unwrap_or(LocalSlotIdx::from_raw(0));
-                    let index = self.lower_expr(idx_e, true);
-                    let value = self.lower_expr(rhs, true);
-                    let dst = need_val.then(|| self.alloc_reg());
-                    self.ops.push(FastRegOp::SubassignLocal1D {
-                        slot,
-                        is_double_bracket: sub_head == "[[",
-                        index,
-                        value,
-                        dst,
-                    });
-                    dst.unwrap_or(RegIdx::from_raw(0))
-                }
-            }
+            "<-" | ":=" | "=" => self.lower_assign_call(lc, need_val),
             "&&" | "||" => {
                 let is_or = head == "||";
                 let l_e = lc.args.first().map_or(&RVal::Null, |(_, v)| v);
                 let r_e = lc.args.get(1).map_or(&RVal::Null, |(_, v)| v);
-                let lhs = self.lower_expr(l_e, true);
+                let lhs = self.lower_expr(l_e, true, false);
                 let dst = self.alloc_reg();
                 let sc_idx = self.ops.len();
                 self.ops.push(FastRegOp::ShortCircuitJump {
@@ -1624,7 +2430,7 @@ impl PlanBuilder {
                     dst,
                     done_pc: 0,
                 });
-                let rhs = self.lower_expr(r_e, true);
+                let rhs = self.lower_expr(r_e, true, false);
                 self.ops.push(FastRegOp::ShortCircuitCombine {
                     lhs,
                     rhs,
@@ -1637,7 +2443,7 @@ impl PlanBuilder {
             }
             "!" => {
                 let a0 = lc.args.first().map_or(&RVal::Null, |(_, v)| v);
-                let src = self.lower_expr(a0, true);
+                let src = self.lower_expr(a0, true, false);
                 let dst = self.alloc_reg();
                 self.ops.push(FastRegOp::Unary {
                     dst,
@@ -1650,7 +2456,7 @@ impl PlanBuilder {
                 if lc.args.len() == 1 {
                     let kind = FastUnaryKind::from_op_str(head).unwrap_or(FastUnaryKind::Plus);
                     let a0 = lc.args.first().map_or(&RVal::Null, |(_, v)| v);
-                    let src = self.lower_expr(a0, true);
+                    let src = self.lower_expr(a0, true, false);
                     let dst = self.alloc_reg();
                     self.ops.push(FastRegOp::Unary { dst, kind, src });
                     dst
@@ -1665,8 +2471,8 @@ impl PlanBuilder {
                 let kind = FastCmpKind::from_op_str(head).unwrap_or(FastCmpKind::Eq);
                 let a0 = lc.args.first().map_or(&RVal::Null, |(_, v)| v);
                 let a1 = lc.args.get(1).map_or(&RVal::Null, |(_, v)| v);
-                let lhs = self.lower_expr(a0, true);
-                let rhs = self.lower_expr(a1, true);
+                let lhs = self.lower_expr(a0, true, false);
+                let rhs = self.lower_expr(a1, true, false);
                 let dst = self.alloc_reg();
                 self.ops.push(FastRegOp::Cmp {
                     dst,
@@ -1679,8 +2485,8 @@ impl PlanBuilder {
             "&" | "|" => {
                 let a0 = lc.args.first().map_or(&RVal::Null, |(_, v)| v);
                 let a1 = lc.args.get(1).map_or(&RVal::Null, |(_, v)| v);
-                let lhs = self.lower_expr(a0, true);
-                let rhs = self.lower_expr(a1, true);
+                let lhs = self.lower_expr(a0, true, false);
+                let rhs = self.lower_expr(a1, true, false);
                 let dst = self.alloc_reg();
                 self.ops.push(FastRegOp::VecLogic {
                     dst,
@@ -1693,8 +2499,8 @@ impl PlanBuilder {
             ":" => {
                 let a0 = lc.args.first().map_or(&RVal::Null, |(_, v)| v);
                 let a1 = lc.args.get(1).map_or(&RVal::Null, |(_, v)| v);
-                let start = self.lower_expr(a0, true);
-                let end = self.lower_expr(a1, true);
+                let start = self.lower_expr(a0, true, false);
+                let end = self.lower_expr(a1, true, false);
                 let dst = self.alloc_reg();
                 self.ops.push(FastRegOp::Colon { dst, start, end });
                 dst
@@ -1702,8 +2508,8 @@ impl PlanBuilder {
             "[" | "[[" => {
                 let a0 = lc.args.first().map_or(&RVal::Null, |(_, v)| v);
                 let a1 = lc.args.get(1).map_or(&RVal::Null, |(_, v)| v);
-                let base = self.lower_expr(a0, true);
-                let index = self.lower_expr(a1, true);
+                let base = self.lower_expr(a0, true, false);
+                let index = self.lower_expr(a1, true, false);
                 let dst = self.alloc_reg();
                 self.ops.push(FastRegOp::Subset1D {
                     dst,
@@ -1716,7 +2522,7 @@ impl PlanBuilder {
             "$" => {
                 let base_e = lc.args.first().map_or(&RVal::Null, |(_, v)| v);
                 let fname = dollar_field_name(lc).unwrap_or("");
-                let base = self.lower_expr(base_e, true);
+                let base = self.lower_expr(base_e, true, false);
                 let field_sym_idx = self.add_symbol(fname);
                 let dst = self.alloc_reg();
                 self.ops.push(FastRegOp::Dollar {
@@ -1727,10 +2533,69 @@ impl PlanBuilder {
                 dst
             }
             _ => {
+                if head == "sum"
+                    && let [(None, sum_arg)] = lc.args.as_slice()
+                    && let Some((vec_e, lim_e, masked_non_nan)) = match_count_le_sum_arg(sum_arg)
+                {
+                    let vec_reg = self.lower_expr(vec_e, true, false);
+                    let lim_reg = self.lower_expr(lim_e, true, false);
+                    let dst = self.alloc_reg();
+                    self.ops.push(FastRegOp::CountLeF64 {
+                        dst,
+                        vec_reg,
+                        lim_reg,
+                        masked_non_nan,
+                    });
+                    return dst;
+                }
+                if self.self_name.as_deref() == Some(head)
+                    && lc.args.len() == self.param_count
+                    && lc.args.iter().all(|(t, _)| t.is_none())
+                {
+                    let mut arg_regs = Vec::with_capacity(lc.args.len());
+                    for (_, a_expr) in &lc.args {
+                        arg_regs.push(self.lower_expr(a_expr, true, false));
+                    }
+                    let sym_idx = self.add_symbol(head);
+                    let payload = Box::new(SelfCallPayload {
+                        sym_idx,
+                        arg_regs: arg_regs.into_boxed_slice(),
+                        raw_args: lc.args.clone().into_boxed_slice(),
+                    });
+                    if in_tail {
+                        self.ops.push(FastRegOp::TailSelfCall { payload });
+                        return RegIdx::from_raw(0);
+                    }
+                    let dst = self.alloc_reg();
+                    self.ops.push(FastRegOp::SelfCall { dst, payload });
+                    return dst;
+                }
+                if self.find_slot(head).is_none()
+                    && let Some(&(kernel_id, arity)) = self.known_kernels.get(head)
+                    && lc.args.len() == usize::from(arity)
+                    && lc.args.iter().all(|(t, _)| t.is_none())
+                {
+                    let mut arg_regs = Vec::with_capacity(lc.args.len());
+                    for (_, a_expr) in &lc.args {
+                        arg_regs.push(self.lower_expr(a_expr, true, false));
+                    }
+                    let sym_idx = self.add_symbol(head);
+                    let dst = self.alloc_reg();
+                    self.ops.push(FastRegOp::CallNativeKernel {
+                        dst,
+                        payload: Box::new(NativeCallPayload {
+                            kernel_id,
+                            sym_idx,
+                            arg_regs: arg_regs.into_boxed_slice(),
+                            raw_args: lc.args.clone().into_boxed_slice(),
+                        }),
+                    });
+                    return dst;
+                }
                 if is_direct_fast_builtin(head) {
                     let mut compiled_args = Vec::with_capacity(lc.args.len());
                     for (tag, a_expr) in &lc.args {
-                        let r = self.lower_expr(a_expr, true);
+                        let r = self.lower_expr(a_expr, true, false);
                         compiled_args.push((tag.clone(), r));
                     }
                     let sym_idx = self.add_symbol(head);
@@ -1738,7 +2603,7 @@ impl PlanBuilder {
                     self.ops.push(FastRegOp::CallBuiltin {
                         dst,
                         sym_idx,
-                        args: compiled_args,
+                        args: compiled_args.into_boxed_slice(),
                     });
                     dst
                 } else {
@@ -1749,7 +2614,7 @@ impl PlanBuilder {
                         dst,
                         local_callee,
                         sym_idx,
-                        raw_args: lc.args.clone(),
+                        raw_args: lc.args.clone().into_boxed_slice(),
                     });
                     dst
                 }
@@ -1757,22 +2622,56 @@ impl PlanBuilder {
         }
     }
 
+    /// Emits a conditional false-branch jump (`JumpIfNotCmp` when `cond_expr` is an untagged binary
+    /// comparison, otherwise `JumpIfFalse`) and returns its instruction index for forward patching.
+    ///
+    /// # Arguments
+    /// * `cond_expr` - Condition expression.
+    ///
+    /// # Returns
+    /// Emitted branch instruction index in `self.ops`.
+    fn lower_cond_jump_false(&mut self, cond_expr: &RVal) -> usize {
+        if let RVal::Call(lc) = cond_expr
+            && let Some(kind) = FastCmpKind::from_op_str(sym_str(&lc.head))
+            && let [(None, a0), (None, a1)] = lc.args.as_slice()
+        {
+            let lhs = self.lower_expr(a0, true, false);
+            let rhs = self.lower_expr(a1, true, false);
+            let j_idx = self.ops.len();
+            self.ops.push(FastRegOp::JumpIfNotCmp {
+                kind,
+                lhs,
+                rhs,
+                target_pc: 0,
+            });
+            return j_idx;
+        }
+        let cond = self.lower_expr(cond_expr, true, false);
+        let j_idx = self.ops.len();
+        self.ops.push(FastRegOp::JumpIfFalse { cond, target_pc: 0 });
+        j_idx
+    }
+
     /// Lowers `if (cond) then_expr [else else_expr]`.
     ///
     /// # Arguments
     /// * `args` - `[cond, then_expr, optional_else_expr]`.
     /// * `need_val` - Whether the result register is read.
+    /// * `in_tail` - Whether this `if` sits in tail return position of the closure.
     ///
     /// # Returns
     /// Output [`RegIdx`].
-    fn lower_if(&mut self, args: &[(Option<String>, RVal)], need_val: bool) -> RegIdx {
+    fn lower_if(
+        &mut self,
+        args: &[(Option<String>, RVal)],
+        need_val: bool,
+        in_tail: bool,
+    ) -> RegIdx {
         let c_e = args.first().map_or(&RVal::Null, |(_, v)| v);
         let t_e = args.get(1).map_or(&RVal::Null, |(_, v)| v);
-        let cond = self.lower_expr(c_e, true);
-        let j_false = self.ops.len();
-        self.ops.push(FastRegOp::JumpIfFalse { cond, target_pc: 0 });
+        let j_false = self.lower_cond_jump_false(c_e);
         let out_reg = self.alloc_reg();
-        let t_reg = self.lower_expr(t_e, need_val);
+        let t_reg = self.lower_expr(t_e, need_val, in_tail);
         if need_val {
             self.ops.push(FastRegOp::MoveReg {
                 dst: out_reg,
@@ -1786,7 +2685,7 @@ impl PlanBuilder {
         self.patch_jump(j_false, false_pc);
 
         if let Some((_, e_e)) = args.get(2) {
-            let e_reg = self.lower_expr(e_e, need_val);
+            let e_reg = self.lower_expr(e_e, need_val, in_tail);
             if need_val {
                 self.ops.push(FastRegOp::MoveReg {
                     dst: out_reg,
@@ -1825,10 +2724,8 @@ impl PlanBuilder {
             next_jumps: Vec::new(),
             break_jumps: Vec::new(),
         });
-        let cond = self.lower_expr(c_e, true);
-        let j_exit = self.ops.len();
-        self.ops.push(FastRegOp::JumpIfFalse { cond, target_pc: 0 });
-        let _ = self.lower_expr(b_e, false);
+        let j_exit = self.lower_cond_jump_false(c_e);
+        let _ = self.lower_expr(b_e, false, false);
         self.ops.push(FastRegOp::Jump { target_pc: head_pc });
         let exit_pc = self.current_pc();
         self.patch_jump(j_exit, exit_pc);
@@ -1857,7 +2754,7 @@ impl PlanBuilder {
             next_jumps: Vec::new(),
             break_jumps: Vec::new(),
         });
-        let _ = self.lower_expr(b_e, false);
+        let _ = self.lower_expr(b_e, false, false);
         self.ops.push(FastRegOp::Jump { target_pc: head_pc });
         let exit_pc = self.current_pc();
         let _ = self.loop_stack.pop().map(|ctx| {
@@ -1876,13 +2773,79 @@ impl PlanBuilder {
     ///
     /// # Returns
     /// Output [`RegIdx`].
+    #[allow(clippy::too_many_lines)]
     fn lower_for(&mut self, args: &[(Option<String>, RVal)], need_val: bool) -> RegIdx {
         let vname = args.first().map_or("", |(_, v)| sym_str(v));
         let var_slot = self.find_slot(vname).unwrap_or(LocalSlotIdx::from_raw(0));
         let seq_e = args.get(1).map_or(&RVal::Null, |(_, v)| v);
         let body_e = args.get(2).map_or(&RVal::Null, |(_, v)| v);
+        let mb_done_jump = self.try_emit_mandelbrot_for(vname, var_slot, seq_e, body_e);
 
-        let seq_src = self.lower_expr(seq_e, true);
+        if let Some((a0, a1)) = as_binary_call(seq_e, ":")
+            && let SlotStaticRep::UnboxedI32 { reg: iv_reg, .. } = self.slot_rep(var_slot)
+        {
+            if !expr_has_loop_transfer(body_e)
+                && let (Some(lo), Some(hi)) = (
+                    self.eval_compile_time_i32(a0),
+                    self.eval_compile_time_i32(a1),
+                )
+                && lo.abs_diff(hi) < 4
+            {
+                let step: i64 = if lo <= hi { 1 } else { -1 };
+                let trips = i64::from(hi).abs_diff(i64::from(lo)).saturating_add(1);
+                let mut cur = i64::from(lo);
+                for _ in 0..trips {
+                    let k = i32::try_from(cur).unwrap_or(0);
+                    self.ops.push(FastRegOp::LoadConstI32 {
+                        dst: iv_reg,
+                        raw: k,
+                    });
+                    self.const_i32_bindings.insert(var_slot, k);
+                    let _ = self.lower_expr(body_e, false, false);
+                    cur = cur.saturating_add(step);
+                }
+                self.const_i32_bindings.remove(&var_slot);
+                return self.emit_loop_null(need_val);
+            }
+            let start = self.lower_i32_temp(a0);
+            let end = self.lower_i32_temp(a1);
+            self.ops.push(FastRegOp::ForIntRangeInit {
+                iv: iv_reg,
+                start,
+                end,
+            });
+            let step_pc = self.current_pc();
+            let step_idx = self.ops.len();
+            let body_pc = step_pc.saturating_add(1);
+            self.ops.push(FastRegOp::ForIntRangeStep {
+                body_pc,
+                exit_pc: 0,
+            });
+            let entry_depth = self.active_for_depth;
+            self.active_for_depth = self.active_for_depth.saturating_add(1);
+            self.loop_stack.push(LoopPatchCtx {
+                for_depth_on_entry: entry_depth,
+                continue_target: None,
+                next_jumps: Vec::new(),
+                break_jumps: Vec::new(),
+            });
+            let _ = self.lower_expr(body_e, false, false);
+            self.ops.push(FastRegOp::Jump { target_pc: step_pc });
+            self.active_for_depth = entry_depth;
+            let exit_pc = self.current_pc();
+            self.patch_jump(step_idx, exit_pc);
+            let _ = self.loop_stack.pop().map(|ctx| {
+                for n_idx in ctx.next_jumps {
+                    self.patch_jump(n_idx, step_pc);
+                }
+                for b_idx in ctx.break_jumps {
+                    self.patch_jump(b_idx, exit_pc);
+                }
+            });
+            return self.emit_loop_null(need_val);
+        }
+
+        let seq_src = self.lower_expr(seq_e, true, false);
         let init_idx = self.ops.len();
         self.ops.push(FastRegOp::ForRangeInit {
             seq_src,
@@ -1893,8 +2856,10 @@ impl PlanBuilder {
         let step_pc = self.current_pc();
         let step_idx = self.ops.len();
         let body_pc = step_pc.saturating_add(1);
+        let write_var = expr_mentions_symbol(body_e, vname) || expr_has_loop_transfer(body_e);
         self.ops.push(FastRegOp::ForRangeStep {
             var_slot,
+            write_var,
             body_pc,
             exit_pc: 0,
         });
@@ -1908,13 +2873,16 @@ impl PlanBuilder {
             break_jumps: Vec::new(),
         });
 
-        let _ = self.lower_expr(body_e, false);
+        let _ = self.lower_expr(body_e, false, false);
         self.ops.push(FastRegOp::Jump { target_pc: step_pc });
 
         self.active_for_depth = entry_depth;
         let exit_pc = self.current_pc();
         self.patch_jump(init_idx, exit_pc);
         self.patch_jump(step_idx, exit_pc);
+        if let Some(j_done) = mb_done_jump {
+            self.patch_jump(j_done, exit_pc);
+        }
         let _ = self.loop_stack.pop().map(|ctx| {
             for n_idx in ctx.next_jumps {
                 self.patch_jump(n_idx, step_pc);
@@ -1926,7 +2894,72 @@ impl PlanBuilder {
         self.emit_loop_null(need_val)
     }
 
-    /// Emits invisible `NULL` after a loop (`LoadConst` when `need_val` is `true`, else sets `last_vis = false` via `LoadConst` into reg `0`).
+    /// Emits [`FastRegOp::MandelbrotRecurrenceLoop`] ahead of the standard `for` loop fallback when
+    /// `for (iv in 1L:max_iter)` executes a coupled 2-D vector recurrence with loop-local squares.
+    ///
+    /// # Arguments
+    /// * `vname` - Loop induction variable name.
+    /// * `var_slot` - Loop induction [`LocalSlotIdx`].
+    /// * `seq_e` - Header sequence expression (`1L:max_iter`).
+    /// * `body_e` - Loop body expression.
+    ///
+    /// # Returns
+    /// `Some(done_jump_idx)` to patch to `exit_pc` when matched, else `None`.
+    #[allow(clippy::similar_names)]
+    fn try_emit_mandelbrot_for(
+        &mut self,
+        vname: &str,
+        var_slot: LocalSlotIdx,
+        seq_e: &RVal,
+        body_e: &RVal,
+    ) -> Option<usize> {
+        if self.slot_rep(var_slot) != SlotStaticRep::Dynamic {
+            return None;
+        }
+        let (s0, max_e) = as_binary_call(seq_e, ":")?;
+        if literal_finite_i32(s0) != Some(1) {
+            return None;
+        }
+        let (zr_n, zi_n, zr2_n, zi2_n, cr_n, ci_n, scale_bits) =
+            match_mandelbrot_body(vname, body_e)?;
+        if count_symbol_mentions(&self.closure_body, zr2_n) != count_symbol_mentions(body_e, zr2_n)
+            || count_symbol_mentions(&self.closure_body, zi2_n)
+                != count_symbol_mentions(body_e, zi2_n)
+        {
+            return None;
+        }
+        let zr_slot = self.find_slot(zr_n).unwrap_or(LocalSlotIdx::from_raw(0));
+        let zi_slot = self.find_slot(zi_n).unwrap_or(LocalSlotIdx::from_raw(0));
+        let cr_slot = self.find_slot(cr_n)?;
+        let ci_slot = self.find_slot(ci_n)?;
+        if [zr_slot, zi_slot, cr_slot, ci_slot]
+            .into_iter()
+            .any(|s| self.slot_rep(s) != SlotStaticRep::Dynamic)
+        {
+            return None;
+        }
+        let max_iter_reg = self.lower_expr(max_e, true, false);
+        let mb_idx = self.ops.len();
+        self.ops.push(FastRegOp::MandelbrotRecurrenceLoop {
+            payload: Box::new(MandelbrotLoopPayload {
+                max_iter_reg,
+                iv_slot: var_slot,
+                zr_slot,
+                zi_slot,
+                cr_slot,
+                ci_slot,
+                scale_bits,
+                fallback_pc: 0,
+            }),
+        });
+        let j_done = self.ops.len();
+        self.ops.push(FastRegOp::Jump { target_pc: 0 });
+        let fb_pc = self.current_pc();
+        self.patch_jump(mb_idx, fb_pc);
+        Some(j_done)
+    }
+
+    /// Emits invisible `NULL` after a loop when `need_val` is `true` (elided when `!need_val`).
     ///
     /// # Arguments
     /// * `need_val` - Whether caller reads the returned register.
@@ -1934,11 +2967,10 @@ impl PlanBuilder {
     /// # Returns
     /// Output [`RegIdx`].
     fn emit_loop_null(&mut self, need_val: bool) -> RegIdx {
-        let dst = if need_val {
-            self.alloc_reg()
-        } else {
-            RegIdx::from_raw(0)
-        };
+        if !need_val {
+            return RegIdx::from_raw(0);
+        }
+        let dst = self.alloc_reg();
         let const_idx = self.add_const(RVal::Null);
         self.ops.push(FastRegOp::LoadConst {
             dst,
@@ -1947,10 +2979,542 @@ impl PlanBuilder {
         });
         dst
     }
+
+    /// Emits all deferred cold fallback stubs queued for guarded `SmallF64AxpyLocal` instructions.
+    fn emit_deferred_axpy_stubs(&mut self) {
+        let stubs = core::mem::take(&mut self.deferred_axpy_stubs);
+        for stub in stubs {
+            let deopt_pc = self.current_pc();
+            self.patch_jump(stub.axpy_inst_idx, deopt_pc);
+            let fb_src =
+                self.lower_rhs_with_self_update(&stub.rhs, Some((&stub.var_name, stub.slot)));
+            self.ops.push(FastRegOp::StoreLocal {
+                slot: stub.slot,
+                src: fb_src,
+                dst: stub.dst,
+            });
+            self.ops.push(FastRegOp::Jump {
+                target_pc: stub.resume_pc,
+            });
+        }
+    }
+
+    /// Lowers a `lhs <- rhs` or `var[idx] <- rhs` assignment call, dispatching unboxed scalar and
+    /// small-vector SROA opcodes when `slot` has a specialized [`SlotStaticRep`].
+    ///
+    /// # Arguments
+    /// * `lc` - Assignment [`LangCall`].
+    /// * `need_val` - Whether the assignment's invisible value is consumed.
+    ///
+    /// # Returns
+    /// Output [`RegIdx`] (`RegIdx(0)` when `!need_val`).
+    #[allow(clippy::too_many_lines)]
+    fn lower_assign_call(&mut self, lc: &LangCall, need_val: bool) -> RegIdx {
+        let lhs = lc.args.first().map_or(&RVal::Null, |(_, v)| v);
+        let rhs = lc.args.get(1).map_or(&RVal::Null, |(_, v)| v);
+        if let RVal::Symbol(var_name) = lhs {
+            let slot = self
+                .find_slot(var_name)
+                .unwrap_or(LocalSlotIdx::from_raw(0));
+            match self.slot_rep(slot) {
+                SlotStaticRep::UnboxedF64(freg) => {
+                    self.lower_f64_into(rhs, freg);
+                    if let Some(dst) = need_val.then(|| self.alloc_reg()) {
+                        self.ops.push(FastRegOp::BoxF64 { dst, src: freg });
+                        return dst;
+                    }
+                    return RegIdx::from_raw(0);
+                }
+                SlotStaticRep::UnboxedI32 { reg, .. } => {
+                    self.lower_i32_into(rhs, reg);
+                    if let Some(dst) = need_val.then(|| self.alloc_reg()) {
+                        self.ops.push(FastRegOp::BoxI32 { dst, src: reg });
+                        return dst;
+                    }
+                    return RegIdx::from_raw(0);
+                }
+                SlotStaticRep::FixedF64Vec { len, sv } => {
+                    if let Some(axpy) =
+                        match_small_axpy_reps(rhs, len, &self.slot_names, &self.slot_reps)
+                    {
+                        let x_sv = self.slot_rep(axpy.x_slot).small_vec_or_zero();
+                        let y_sv = self.slot_rep(axpy.y_slot).small_vec_or_zero();
+                        let dst = need_val.then(|| self.alloc_reg());
+                        if let Some(alpha) = self.try_lower_f64_temp(axpy.alpha_expr) {
+                            self.ops.push(FastRegOp::SmallF64AxpyLocal {
+                                dst_slot: slot,
+                                dst_sv: sv,
+                                x_slot: axpy.x_slot,
+                                x_sv,
+                                alpha,
+                                y_slot: axpy.y_slot,
+                                y_sv,
+                                negate_term: axpy.negate_term,
+                                guard_bool: None,
+                                dst,
+                            });
+                            return dst.unwrap_or(RegIdx::from_raw(0));
+                        }
+                        if let Some((freg, breg)) =
+                            self.get_or_alloc_entry_formal_f64(axpy.alpha_expr)
+                        {
+                            let axpy_inst_idx = self.ops.len();
+                            self.ops.push(FastRegOp::SmallF64AxpyLocal {
+                                dst_slot: slot,
+                                dst_sv: sv,
+                                x_slot: axpy.x_slot,
+                                x_sv,
+                                alpha: freg,
+                                y_slot: axpy.y_slot,
+                                y_sv,
+                                negate_term: axpy.negate_term,
+                                guard_bool: Some((breg, 0)),
+                                dst,
+                            });
+                            let resume_pc = self.current_pc();
+                            self.deferred_axpy_stubs.push(DeferredAxpyStub {
+                                axpy_inst_idx,
+                                slot,
+                                var_name: var_name.clone(),
+                                rhs: rhs.clone(),
+                                dst,
+                                resume_pc,
+                            });
+                            return dst.unwrap_or(RegIdx::from_raw(0));
+                        }
+                        let alpha_boxed = self.lower_expr(axpy.alpha_expr, true, false);
+                        let alpha_f64 = self.alloc_f64_reg();
+                        let guard_idx = self.ops.len();
+                        self.ops.push(FastRegOp::UnboxF64Guard {
+                            dst: alpha_f64,
+                            src: alpha_boxed,
+                            deopt_pc: 0,
+                        });
+                        self.ops.push(FastRegOp::SmallF64AxpyLocal {
+                            dst_slot: slot,
+                            dst_sv: sv,
+                            x_slot: axpy.x_slot,
+                            x_sv,
+                            alpha: alpha_f64,
+                            y_slot: axpy.y_slot,
+                            y_sv,
+                            negate_term: axpy.negate_term,
+                            guard_bool: None,
+                            dst,
+                        });
+                        let j_done = self.ops.len();
+                        self.ops.push(FastRegOp::Jump { target_pc: 0 });
+                        let deopt_pc = self.current_pc();
+                        self.patch_jump(guard_idx, deopt_pc);
+                        let fb_src = self.lower_rhs_with_self_update(rhs, Some((var_name, slot)));
+                        self.ops.push(FastRegOp::StoreLocal {
+                            slot,
+                            src: fb_src,
+                            dst,
+                        });
+                        let done_pc = self.current_pc();
+                        self.patch_jump(j_done, done_pc);
+                        return dst.unwrap_or(RegIdx::from_raw(0));
+                    }
+                    let c_args = call_args_slice(rhs);
+                    if !need_val
+                        && c_args.iter().all(|(_, a_e)| {
+                            literal_scalar_f64(a_e).is_some_and(|d| d.to_bits() == 0)
+                        })
+                    {
+                        self.ops.push(FastRegOp::ResetZeroSmallF64Vec {
+                            sv,
+                            len: u8::try_from(len).unwrap_or(1),
+                        });
+                        return RegIdx::from_raw(0);
+                    }
+                    let mut elems = Vec::with_capacity(c_args.len());
+                    for (_, a_e) in c_args {
+                        elems.push(self.lower_f64_temp(a_e));
+                    }
+                    let dst = need_val.then(|| self.alloc_reg());
+                    self.ops.push(FastRegOp::ConstructSmallF64Vec {
+                        slot,
+                        sv,
+                        elems: elems.into_boxed_slice(),
+                        dst,
+                    });
+                    return dst.unwrap_or(RegIdx::from_raw(0));
+                }
+                SlotStaticRep::Dynamic => {}
+            }
+            let src = self.lower_rhs_with_self_update(rhs, Some((var_name, slot)));
+            let dst = need_val.then(|| self.alloc_reg());
+            self.ops.push(FastRegOp::StoreLocal { slot, src, dst });
+            dst.unwrap_or(RegIdx::from_raw(0))
+        } else {
+            let (sub_head, var_name, idx_e) =
+                extract_subassign_lhs(lhs).unwrap_or(("[", "", &RVal::Null));
+            let slot = self
+                .find_slot(var_name)
+                .unwrap_or(LocalSlotIdx::from_raw(0));
+            if sub_head == "["
+                && let SlotStaticRep::FixedF64Vec { sv, .. } = self.slot_rep(slot)
+            {
+                if !need_val && self.try_emit_vec_add_scaled_prod(slot, sv, idx_e, rhs) {
+                    return RegIdx::from_raw(0);
+                }
+                let idx = self.lower_i32_temp(idx_e);
+                let val = self.lower_f64_temp(rhs);
+                let dst = need_val.then(|| self.alloc_reg());
+                self.ops.push(FastRegOp::VecSetF64ByI32InPlace {
+                    slot,
+                    sv,
+                    idx,
+                    val,
+                    dst,
+                });
+                return dst.unwrap_or(RegIdx::from_raw(0));
+            }
+            let index = self.lower_expr(idx_e, true, false);
+            let value = self.lower_expr(rhs, true, false);
+            let dst = need_val.then(|| self.alloc_reg());
+            self.ops.push(FastRegOp::SubassignLocal1D {
+                slot,
+                is_double_bracket: sub_head == "[[",
+                index,
+                value,
+                dst,
+            });
+            dst.unwrap_or(RegIdx::from_raw(0))
+        }
+    }
+
+    /// Attempts to lower `expr` as a pure unboxed `f64` scalar expression, returning `None` if `expr`
+    /// is not statically proven `F64Scalar`.
+    ///
+    /// # Arguments
+    /// * `expr` - Candidate scalar `double` expression.
+    ///
+    /// # Returns
+    /// `Some(F64RegIdx)` on success, else `None`.
+    #[allow(clippy::too_many_lines)]
+    fn try_lower_f64_temp(&mut self, expr: &RVal) -> Option<F64RegIdx> {
+        let expr = unwrap_parens(expr);
+        if let Some(rd) = literal_scalar_f64(expr) {
+            let dst = self.alloc_f64_reg();
+            self.ops.push(FastRegOp::LoadConstF64 {
+                dst,
+                bits: rd.to_bits(),
+            });
+            return Some(dst);
+        }
+        if let RVal::Symbol(s) = expr {
+            let slot = self.find_slot(s)?;
+            if let SlotStaticRep::UnboxedF64(freg) = self.slot_rep(slot) {
+                return Some(freg);
+            }
+            return None;
+        }
+        if let Some(inner) = as_unary_call(expr, "+") {
+            return self.try_lower_f64_temp(inner);
+        }
+        if let Some(inner) = as_unary_call(expr, "-") {
+            let src = self.try_lower_f64_temp(inner)?;
+            let dst = self.alloc_f64_reg();
+            self.ops.push(FastRegOp::F64UnaryNeg { dst, src });
+            return Some(dst);
+        }
+        if let Some((a0, a1)) = as_binary_call(expr, "+") {
+            if let Some(eps_rd) = literal_scalar_f64(a1)
+                && let Some((ea, eb, ec)) = extract_sum_sq3_exprs(a0)
+            {
+                let a = self.try_lower_f64_temp(ea)?;
+                let b = self.try_lower_f64_temp(eb)?;
+                let c = self.try_lower_f64_temp(ec)?;
+                let dst = self.alloc_f64_reg();
+                self.ops.push(FastRegOp::F64SumSq3Eps {
+                    dst,
+                    a,
+                    b,
+                    c,
+                    eps_bits: eps_rd.to_bits(),
+                });
+                return Some(dst);
+            }
+            if let Some((ma, mb)) = as_binary_call(a1, "*") {
+                let c = self.try_lower_f64_temp(a0)?;
+                let a = self.try_lower_f64_temp(ma)?;
+                let b = self.try_lower_f64_temp(mb)?;
+                let dst = self.alloc_f64_reg();
+                self.ops.push(FastRegOp::F64Fma { dst, a, b, c });
+                return Some(dst);
+            }
+            if let Some((ma, mb)) = as_binary_call(a0, "*") {
+                let a = self.try_lower_f64_temp(ma)?;
+                let b = self.try_lower_f64_temp(mb)?;
+                let c = self.try_lower_f64_temp(a1)?;
+                let dst = self.alloc_f64_reg();
+                self.ops.push(FastRegOp::F64Fma { dst, a, b, c });
+                return Some(dst);
+            }
+        }
+        if let Some((l_sub, r_sub)) = as_binary_call(expr, "-")
+            && let (Some((RVal::Symbol(lv_nm), li_e)), Some((RVal::Symbol(rv_nm), ri_e))) =
+                (as_binary_call(l_sub, "["), as_binary_call(r_sub, "["))
+            && lv_nm == rv_nm
+            && let Some(base_slot) = self.find_slot(lv_nm)
+            && let SlotStaticRep::FixedF64Vec { sv, .. } = self.slot_rep(base_slot)
+        {
+            let idx_a = self.try_lower_i32_temp(li_e)?;
+            let idx_b = self.try_lower_i32_temp(ri_e)?;
+            let dst = self.alloc_f64_reg();
+            self.ops.push(FastRegOp::VecSubPairF64 {
+                dst,
+                base_slot,
+                sv,
+                idx_a,
+                idx_b,
+            });
+            return Some(dst);
+        }
+        if let Some((num_e, den_e)) = as_binary_call(expr, "/")
+            && literal_scalar_f64(num_e).is_some_and(|d| d == RDouble::ONE)
+            && let Some(r_expr) = extract_r_times_sqrt_r(den_e)
+        {
+            let src = self.try_lower_f64_temp(r_expr)?;
+            let dst = self.alloc_f64_reg();
+            self.ops.push(FastRegOp::F64InvR3 { dst, src });
+            return Some(dst);
+        }
+        let RVal::Call(lc) = expr else {
+            return None;
+        };
+        let head = sym_str(&lc.head);
+        if let Some(kind) = FastArithKind::from_op_str(head)
+            && let [(None, a0), (None, a1)] = lc.args.as_slice()
+        {
+            let lhs = self.try_lower_f64_temp(a0)?;
+            let rhs = self.try_lower_f64_temp(a1)?;
+            let dst = self.alloc_f64_reg();
+            self.ops.push(FastRegOp::F64Arith {
+                dst,
+                kind,
+                lhs,
+                rhs,
+            });
+            return Some(dst);
+        }
+        if let Some(op) = FastMath1Op::from_name(head)
+            && let [(None, a0)] = lc.args.as_slice()
+        {
+            let src = self.try_lower_f64_temp(a0)?;
+            let dst = self.alloc_f64_reg();
+            self.ops.push(FastRegOp::F64Math1 { dst, op, src });
+            return Some(dst);
+        }
+        if let Some((RVal::Symbol(vname), idx_e)) = as_binary_call(expr, "[")
+            && let Some(base_slot) = self.find_slot(vname)
+            && let SlotStaticRep::FixedF64Vec { sv, .. } = self.slot_rep(base_slot)
+        {
+            let idx = self.try_lower_i32_temp(idx_e)?;
+            let dst = self.alloc_f64_reg();
+            self.ops.push(FastRegOp::VecGetF64ByI32 {
+                dst,
+                base_slot,
+                sv,
+                idx,
+            });
+            return Some(dst);
+        }
+        None
+    }
+
+    /// Lowers a pre-validated `F64Scalar` expression into an [`F64RegIdx`].
+    ///
+    /// # Arguments
+    /// * `expr` - Validated `F64Scalar` expression.
+    ///
+    /// # Returns
+    /// Resulting [`F64RegIdx`].
+    fn lower_f64_temp(&mut self, expr: &RVal) -> F64RegIdx {
+        self.try_lower_f64_temp(expr)
+            .unwrap_or(F64RegIdx::from_raw(0))
+    }
+
+    /// Lowers a pre-validated `F64Scalar` expression and writes its value into `target`.
+    ///
+    /// # Arguments
+    /// * `expr` - Validated `F64Scalar` expression.
+    /// * `target` - Destination [`F64RegIdx`].
+    fn lower_f64_into(&mut self, expr: &RVal, target: F64RegIdx) {
+        let src = self.lower_f64_temp(expr);
+        if src == target {
+            return;
+        }
+        if src.raw() >= self.reserved_f64_regs {
+            let _ = self
+                .ops
+                .last_mut()
+                .map(|last| rewrite_f64_dst(last, src, target));
+            return;
+        }
+        self.ops.push(FastRegOp::MoveF64 { dst: target, src });
+    }
+
+    /// Evaluates `expr` at compile time when all operands are finite `i32` literals or unrolled loop constants.
+    /// Evaluates a compile-time `i32` bound expression (`lit`, unrolled `iv` slot, or `iv +/- lit`).
+    ///
+    /// # Arguments
+    /// * `expr` - Candidate integer bound expression.
+    ///
+    /// # Returns
+    /// `Some(i32)` when statically constant.
+    fn eval_compile_time_i32(&self, expr: &RVal) -> Option<i32> {
+        eval_compile_time_i32_expr(expr, &self.slot_names, &self.const_i32_bindings)
+    }
+
+    /// Attempts to lower `expr` as a pure unboxed `i32` scalar expression.
+    ///
+    /// # Arguments
+    /// * `expr` - Candidate integer expression.
+    ///
+    /// # Returns
+    /// `Some(I32RegIdx)` on success, else `None`.
+    fn try_lower_i32_temp(&mut self, expr: &RVal) -> Option<I32RegIdx> {
+        let expr = unwrap_parens(expr);
+        if let Some(raw) = literal_finite_i32(expr) {
+            let dst = self.alloc_i32_reg();
+            self.ops.push(FastRegOp::LoadConstI32 { dst, raw });
+            return Some(dst);
+        }
+        if let RVal::Symbol(s) = expr {
+            let slot = self.find_slot(s)?;
+            if let SlotStaticRep::UnboxedI32 { reg, .. } = self.slot_rep(slot) {
+                return Some(reg);
+            }
+            return None;
+        }
+        let (negate, a0, a1) = if let Some((l, r)) = as_binary_call(expr, "+") {
+            (false, l, r)
+        } else if let Some((l, r)) = as_binary_call(expr, "-") {
+            (true, l, r)
+        } else {
+            return None;
+        };
+        if let Some(imm) = literal_finite_i32(a1) {
+            let src = self.try_lower_i32_temp(a0)?;
+            let eff_imm = if negate { imm.saturating_neg() } else { imm };
+            let dst = self.alloc_i32_reg();
+            self.ops.push(FastRegOp::I32AddImm {
+                dst,
+                src,
+                imm: eff_imm,
+            });
+            return Some(dst);
+        }
+        if !negate && let Some(imm) = literal_finite_i32(a0) {
+            let src = self.try_lower_i32_temp(a1)?;
+            let dst = self.alloc_i32_reg();
+            self.ops.push(FastRegOp::I32AddImm { dst, src, imm });
+            return Some(dst);
+        }
+        None
+    }
+
+    /// Lowers a pre-validated `I32Scalar` expression into an [`I32RegIdx`].
+    ///
+    /// # Arguments
+    /// * `expr` - Validated `I32Scalar` expression.
+    ///
+    /// # Returns
+    /// Resulting [`I32RegIdx`].
+    fn lower_i32_temp(&mut self, expr: &RVal) -> I32RegIdx {
+        self.try_lower_i32_temp(expr)
+            .unwrap_or(I32RegIdx::from_raw(0))
+    }
+
+    /// Lowers a pre-validated `I32Scalar` expression and writes its value into `target`.
+    ///
+    /// # Arguments
+    /// * `expr` - Validated `I32Scalar` expression.
+    /// * `target` - Destination [`I32RegIdx`].
+    fn lower_i32_into(&mut self, expr: &RVal, target: I32RegIdx) {
+        let src = self.lower_i32_temp(expr);
+        if src != target {
+            self.ops.push(FastRegOp::MoveI32 { dst: target, src });
+        }
+    }
+
+    /// Recognizes `v[idx_e] <- v[idx_e] +/- (m[m_idx_e] * a_e) * b_e` and emits a single
+    /// [`FastRegOp::VecAddScaledProdInPlace`] superinstruction.
+    ///
+    /// # Arguments
+    /// * `slot` - Target vector [`LocalSlotIdx`].
+    /// * `sv` - Target [`SmallVecSlotIdx`].
+    /// * `idx_e` - Target 1-based index expression.
+    /// * `rhs` - Right-hand side expression.
+    ///
+    /// # Returns
+    /// `true` when matched and emitted.
+    fn try_emit_vec_add_scaled_prod(
+        &mut self,
+        slot: LocalSlotIdx,
+        sv: SmallVecSlotIdx,
+        idx_e: &RVal,
+        rhs: &RVal,
+    ) -> bool {
+        let (negate, l_sub, outer_mul) = if let Some((l, r)) = as_binary_call(rhs, "+") {
+            (false, l, r)
+        } else if let Some((l, r)) = as_binary_call(rhs, "-") {
+            (true, l, r)
+        } else {
+            return false;
+        };
+        let Some((RVal::Symbol(lv_nm), li_e)) = as_binary_call(l_sub, "[") else {
+            return false;
+        };
+        if self.find_slot(lv_nm) != Some(slot) || li_e != idx_e {
+            return false;
+        }
+        let Some((inner_mul, b_e)) = as_binary_call(outer_mul, "*") else {
+            return false;
+        };
+        let Some((m_sub, a_e)) = as_binary_call(inner_mul, "*") else {
+            return false;
+        };
+        let Some((RVal::Symbol(mv_nm), mi_e)) = as_binary_call(m_sub, "[") else {
+            return false;
+        };
+        let m_slot = self.find_slot(mv_nm).unwrap_or(LocalSlotIdx::from_raw(0));
+        let m_sv = self.slot_rep(m_slot).small_vec_or_zero();
+        let idx = self.lower_i32_temp(idx_e);
+        let m_idx = self.lower_i32_temp(mi_e);
+        let a = self.lower_f64_temp(a_e);
+        let b = self.lower_f64_temp(b_e);
+        self.ops.push(FastRegOp::VecAddScaledProdInPlace {
+            slot,
+            sv,
+            idx,
+            m_slot,
+            m_sv,
+            m_idx,
+            a,
+            b,
+            negate,
+        });
+        true
+    }
 }
 
 /// Active `for`-loop iterator state on [`Vm::exec_fast_plan`]'s loop stack.
 enum ForIterState {
+    /// Zero-allocation unboxed `i32` iterator (`1L:2L`, `(i + 1L):3L`).
+    UnboxedInt {
+        /// Target `i32` induction register.
+        iv: I32RegIdx,
+        /// Next value to store (`i64` avoids wraparound on `i32::MAX` bounds).
+        cur: i64,
+        /// Step (`+1` or `-1`).
+        step: i64,
+        /// Remaining trip count.
+        rem: u64,
+    },
     /// Zero-allocation `CompactSeqDesc` iterator (`1L:n`).
     Compact {
         /// Compact arithmetic progression descriptor.
@@ -1969,29 +3533,69 @@ enum ForIterState {
     },
 }
 
-/// Moves `regs[r]` out by ownership (`core::mem::replace` with `RVal::Null`) so `Rc::strong_count` stays minimal.
+/// Borrows the `[slot_base .. slot_base + slot_len]` slice from `all_slots`.
 ///
 /// # Arguments
-/// * `regs` - Virtual register file.
+/// * `all_slots` - Contiguous local slot slab.
+/// * `slot_base` - Active frame base offset.
+/// * `slot_len` - Number of local slots in the active frame.
+///
+/// # Returns
+/// Shared slice of active frame local slots.
+#[inline]
+fn frame_slots(all_slots: &[Option<RVal>], slot_base: usize, slot_len: usize) -> &[Option<RVal>] {
+    all_slots
+        .get(slot_base..slot_base.saturating_add(slot_len))
+        .unwrap_or(&[])
+}
+
+/// Mutably borrows the `[slot_base .. slot_base + slot_len]` slice from `all_slots`.
+///
+/// # Arguments
+/// * `all_slots` - Contiguous local slot slab.
+/// * `slot_base` - Active frame base offset.
+/// * `slot_len` - Number of local slots in the active frame.
+///
+/// # Returns
+/// Mutable slice of active frame local slots.
+#[inline]
+fn frame_slots_mut(
+    all_slots: &mut [Option<RVal>],
+    slot_base: usize,
+    slot_len: usize,
+) -> &mut [Option<RVal>] {
+    all_slots
+        .get_mut(slot_base..slot_base.saturating_add(slot_len))
+        .unwrap_or(&mut [])
+}
+
+/// Moves `regs[reg_base + r]` out by ownership (`core::mem::replace` with `RVal::Null`).
+///
+/// # Arguments
+/// * `regs` - Contiguous virtual register slab.
+/// * `reg_base` - Active frame register base offset.
 /// * `r` - Source [`RegIdx`].
 ///
 /// # Returns
 /// Moved [`RVal`].
 #[inline]
-fn take_reg(regs: &mut [RVal], r: RegIdx) -> RVal {
-    regs.get_mut(r.index())
+fn take_reg_at(regs: &mut [RVal], reg_base: usize, r: RegIdx) -> RVal {
+    regs.get_mut(reg_base.saturating_add(r.index()))
         .map_or(RVal::Null, |slot| core::mem::replace(slot, RVal::Null))
 }
 
-/// Writes `val` into `regs[r]`.
+/// Writes `val` into `regs[reg_base + r]`.
 ///
 /// # Arguments
-/// * `regs` - Virtual register file.
+/// * `regs` - Contiguous virtual register slab.
+/// * `reg_base` - Active frame register base offset.
 /// * `r` - Destination [`RegIdx`].
 /// * `val` - Value to store.
 #[inline]
-fn set_reg(regs: &mut [RVal], r: RegIdx, val: RVal) {
-    let _ = regs.get_mut(r.index()).map(|slot| *slot = val);
+fn set_reg_at(regs: &mut [RVal], reg_base: usize, r: RegIdx, val: RVal) {
+    let _ = regs
+        .get_mut(reg_base.saturating_add(r.index()))
+        .map(|slot| *slot = val);
 }
 
 /// Updates `slot` with a finite `i32` loop counter, reusing its `VecBox` in place when uniquely owned.
@@ -2030,6 +3634,40 @@ fn write_slot_dbl_in_place(slot: &mut Option<RVal>, rd: RDouble) {
         return;
     }
     *slot = Some(RVal::scalar_dbl(rd));
+}
+
+/// Writes raw `CompactSeqDesc` element `raw_v` into `slot_opt` according to `mode`.
+///
+/// # Arguments
+/// * `slot_opt` - Optional mutable local variable slot.
+/// * `raw_v` - Raw 64-bit sequence value.
+/// * `mode` - Element mode (`Integer` vs `Double`).
+#[inline]
+fn write_compact_elem_to_slot(
+    slot_opt: Option<&mut Option<RVal>>,
+    raw_v: i64,
+    mode: CompactSeqMode,
+) {
+    let _ = slot_opt.map(|slot_ref| match mode {
+        CompactSeqMode::Integer => {
+            if let Ok(v32) = i32::try_from(raw_v)
+                && let Some(ri) = RInteger::from_finite_i32(v32)
+            {
+                write_slot_int_in_place(slot_ref, ri);
+            } else {
+                write_slot_dbl_in_place(
+                    slot_ref,
+                    RDouble::from_f64(rook_rt::seq::i64_to_f64_approx(raw_v)),
+                );
+            }
+        }
+        CompactSeqMode::Double => {
+            write_slot_dbl_in_place(
+                slot_ref,
+                RDouble::from_f64(rook_rt::seq::i64_to_f64_approx(raw_v)),
+            );
+        }
+    });
 }
 
 /// Matches a full set of supplied `(optional_tag, RVal)` actuals against strict `params` (`len == params.len()`).
@@ -2307,7 +3945,111 @@ impl Vm {
         self.lookup_var(enclosing_env, name, false)
     }
 
-    /// Executes a [`CompiledClosurePlan`] against a contiguous `Vec<Option<RVal>>` frame and register file.
+    /// Checks whether `plan.self_name` still resolves in `.GlobalEnv` to the exact same `cl`
+    /// allocation under [`BaseGuardEpoch::INITIAL`] with zero active `Calling` handlers.
+    ///
+    /// # Arguments
+    /// * `cl` - Active [`ClosureVal`] allocation.
+    /// * `plan` - Active [`CompiledClosurePlan`].
+    ///
+    /// # Returns
+    /// `true` iff direct [`FastRegOp::SelfCall`] / [`FastRegOp::TailSelfCall`] dispatch is sound.
+    #[must_use]
+    fn is_self_binding_unchanged(&self, cl: &Rc<ClosureVal>, plan: &CompiledClosurePlan) -> bool {
+        let Some(ref self_nm) = plan.self_name else {
+            return false;
+        };
+        if !self.can_enter_fast_plan(plan, cl.env_id) {
+            return false;
+        }
+        usize::try_from(Self::GLOBAL_ENV)
+            .ok()
+            .and_then(|i| self.envs.get(i))
+            .and_then(|env| env.bindings.get(self_nm))
+            .is_some_and(|slot| matches!(slot, VarSlot::Eager(RVal::Closure(bound)) if Rc::ptr_eq(bound, cl)))
+    }
+
+    /// Evaluates `lv <kind> rv` as a scalar `bool` for [`FastRegOp::JumpIfNotCmp`], avoiding heap
+    /// `VecBox` allocation on unclassed scalar `integer` and `double` operands.
+    ///
+    /// # Arguments
+    /// * `kind` - Relational comparison operator.
+    /// * `lv` - Left operand [`RVal`].
+    /// * `rv` - Right operand [`RVal`].
+    /// * `env_id` - Active lexical environment id.
+    ///
+    /// # Returns
+    /// Scalar boolean condition result.
+    ///
+    /// # Errors
+    /// Returns [`EvalFlow::Error`] on `NA`/`NaN` condition values, length `!= 1`, or S3 errors.
+    fn eval_fast_cmp_cond(
+        &mut self,
+        kind: FastCmpKind,
+        lv: &RVal,
+        rv: &RVal,
+        env_id: u32,
+    ) -> FlowResult<bool> {
+        if !lv.is_object()
+            && !rv.is_object()
+            && let (RVal::Atomic(la), RVal::Atomic(ra)) = (lv, rv)
+        {
+            match (&la.storage, &ra.storage) {
+                (AtomicStorage::Integer(li), AtomicStorage::Integer(ri))
+                    if li.len() == 1 && ri.len() == 1 =>
+                {
+                    let a = li.first().copied().unwrap_or(RInteger::NA);
+                    let b = ri.first().copied().unwrap_or(RInteger::NA);
+                    if a.is_na() || b.is_na() {
+                        return Err(rt_err("missing value where TRUE/FALSE needed").into());
+                    }
+                    let av = a.raw_abi();
+                    let bv = b.raw_abi();
+                    return Ok(match kind {
+                        FastCmpKind::Eq => av == bv,
+                        FastCmpKind::Ne => av != bv,
+                        FastCmpKind::Lt => av < bv,
+                        FastCmpKind::Le => av <= bv,
+                        FastCmpKind::Gt => av > bv,
+                        FastCmpKind::Ge => av >= bv,
+                    });
+                }
+                (AtomicStorage::Double(ld), AtomicStorage::Double(rd))
+                    if ld.len() == 1 && rd.len() == 1 =>
+                {
+                    let a = ld.first().copied().unwrap_or(RDouble::NA);
+                    let b = rd.first().copied().unwrap_or(RDouble::NA);
+                    if a.is_na_or_nan() || b.is_na_or_nan() {
+                        return Err(rt_err("missing value where TRUE/FALSE needed").into());
+                    }
+                    let av = a.to_f64();
+                    let bv = b.to_f64();
+                    return Ok(match kind {
+                        FastCmpKind::Eq => (av - bv).abs() == 0.0,
+                        FastCmpKind::Ne => (av - bv).abs() != 0.0,
+                        FastCmpKind::Lt => av < bv,
+                        FastCmpKind::Le => av <= bv,
+                        FastCmpKind::Gt => av > bv,
+                        FastCmpKind::Ge => av >= bv,
+                    });
+                }
+                _ => {}
+            }
+        }
+        let op_s = kind.as_op_str();
+        let cmp_val = if (lv.is_object() || rv.is_object())
+            && let Some(out) = self.try_s3_binary_ops(op_s, lv, rv, env_id)?
+        {
+            out.value
+        } else {
+            let mut warns = Vec::new();
+            let raw_res = eval_relational(op_s, lv, rv, &mut warns);
+            self.finish_op_with_warns(raw_res, warns, env_id)?
+        };
+        self.eval_scalar_cond(&cmp_val)
+    }
+
+    /// Executes a [`CompiledClosurePlan`] against a pooled contiguous [`FastExecStack`] slab.
     ///
     /// # Arguments
     /// * `cl` - Invoked [`ClosureVal`].
@@ -2320,8 +4062,7 @@ impl Vm {
     /// Closure [`EvalOutput`].
     ///
     /// # Errors
-    /// Propagates uncaught runtime errors and exiting `tryCatch` / `invokeRestart` transfers.
-    #[allow(clippy::too_many_lines, clippy::similar_names)]
+    /// Propagates recursion-depth, runtime, and exiting `tryCatch` / `invokeRestart` transfers.
     pub fn exec_fast_plan(
         &mut self,
         cl: &Rc<ClosureVal>,
@@ -2330,18 +4071,98 @@ impl Vm {
         caller_env: u32,
         s3_ctx: Option<&S3ActiveContext>,
     ) -> FlowResult {
-        let mut slots: Vec<Option<RVal>> = Vec::with_capacity(plan.slot_names.len());
-        for arg in matched_args {
-            slots.push(Some(arg));
+        let base_depth = self.call_stack.len().saturating_add(self.active_fast_plans);
+        if base_depth >= self.max_recursion_depth {
+            return Err(RookError::RecursionDepthExceeded {
+                limit: u32::try_from(self.max_recursion_depth).unwrap_or(u32::MAX),
+                span: None,
+            }
+            .into());
         }
-        slots.resize_with(plan.slot_names.len(), || None);
+        if let Some(ref sname) = plan.self_name
+            && let Some(&(kid, _)) = self.native_kernel_by_name.get(sname)
+            && let Some(native_val) = self.try_invoke_native_kernel(kid, &matched_args)
+        {
+            return Ok(EvalOutput::vis(native_val));
+        }
+        let mut stack = self.acquire_fast_stack();
+        if let Some(ref self_prog) = plan.unboxed_self_prog
+            && self.is_self_binding_unchanged(cl, plan)
+            && let Some(fast_res) = try_exec_unboxed_i32_self_program(
+                self_prog,
+                &matched_args,
+                &mut stack.i32_regs,
+                base_depth.saturating_add(1),
+                self.max_recursion_depth,
+            )
+        {
+            self.release_fast_stack(stack);
+            return fast_res;
+        }
+        self.active_fast_plans = self.active_fast_plans.saturating_add(1);
+        let res =
+            self.exec_fast_plan_on_stack(cl, plan, matched_args, caller_env, s3_ctx, &mut stack);
+        self.active_fast_plans = self.active_fast_plans.saturating_sub(1);
+        self.release_fast_stack(stack);
+        res
+    }
 
-        let mut regs: Vec<RVal> = vec![RVal::Null; plan.reg_count];
+    /// Inner bytecode execution loop operating over `stack` across zero-allocation `SelfCall` frames.
+    ///
+    /// # Arguments
+    /// * `cl` - Invoked [`ClosureVal`].
+    /// * `plan` - Verified [`CompiledClosurePlan`].
+    /// * `matched_args` - Initial formal parameter values ordered `0..plan.param_count`.
+    /// * `caller_env` - Dynamic caller environment id.
+    /// * `s3_ctx` - Optional S3 dispatch context for the root activation.
+    /// * `stack` - Reusable contiguous [`FastExecStack`].
+    ///
+    /// # Returns
+    /// Closure [`EvalOutput`].
+    ///
+    /// # Errors
+    /// Propagates runtime and control-flow errors.
+    #[allow(clippy::too_many_lines, clippy::similar_names)]
+    fn exec_fast_plan_on_stack(
+        &mut self,
+        cl: &Rc<ClosureVal>,
+        plan: &CompiledClosurePlan,
+        matched_args: Vec<RVal>,
+        caller_env: u32,
+        s3_ctx: Option<&S3ActiveContext>,
+        stack: &mut FastExecStack,
+    ) -> FlowResult {
+        let slot_len = plan.slot_names.len();
+        let reg_len = plan.reg_count;
+        let f64_len = plan.f64_reg_count;
+        let i32_len = plan.i32_reg_count;
+        let bool_len = plan.bool_reg_count;
+        let sv_len = plan.small_vec_count;
+        let mut slot_base: usize = 0;
+        let mut reg_base: usize = 0;
+        let mut f64_base: usize = 0;
+        let mut i32_base: usize = 0;
+        let mut bool_base: usize = 0;
+        let mut sv_base: usize = 0;
+
+        for arg in matched_args {
+            stack.local_slots.push(Some(arg));
+        }
+        stack.local_slots.resize_with(slot_len, || None);
+        stack.virt_regs.resize_with(reg_len, || RVal::Null);
+        stack.f64_regs.resize(f64_len, 0.0);
+        stack.i32_regs.resize(i32_len, 0);
+        stack.bool_regs.resize(bool_len, false);
+        stack.small_vecs.resize(sv_len, SmallF64Slot::default());
+        populate_entry_f64_formals(plan, stack, slot_base, f64_base, bool_base);
+
         let mut for_stack: Vec<ForIterState> = Vec::new();
+        let mut self_valid = self.is_self_binding_unchanged(cl, plan);
         let mut last_vis = true;
         let mut pc: usize = 0;
 
         while let Some(op) = plan.ops.get(pc) {
+            let op_pc = pc;
             pc = pc.saturating_add(1);
             match op {
                 FastRegOp::LoadConst {
@@ -2354,22 +4175,24 @@ impl Vm {
                         .get(usize::from(*const_idx))
                         .cloned()
                         .unwrap_or(RVal::Null);
-                    set_reg(&mut regs, *dst, v);
+                    set_reg_at(&mut stack.virt_regs, reg_base, *dst, v);
                     last_vis = *visible;
                 }
                 FastRegOp::MoveReg { dst, src, visible } => {
-                    let v = take_reg(&mut regs, *src);
-                    set_reg(&mut regs, *dst, v);
+                    let v = take_reg_at(&mut stack.virt_regs, reg_base, *src);
+                    set_reg_at(&mut stack.virt_regs, reg_base, *dst, v);
                     last_vis = *visible;
                 }
                 FastRegOp::LoadLocal { dst, slot } => {
-                    let v = self.read_local_or_enclosing(&slots, *slot, plan, cl.env_id)?;
-                    set_reg(&mut regs, *dst, v);
+                    let slots = frame_slots(&stack.local_slots, slot_base, slot_len);
+                    let v = self.read_local_or_enclosing(slots, *slot, plan, cl.env_id)?;
+                    set_reg_at(&mut stack.virt_regs, reg_base, *dst, v);
                     last_vis = true;
                 }
                 FastRegOp::TakeLocal { dst, slot } => {
-                    let v = self.take_local_or_enclosing(&mut slots, *slot, plan, cl.env_id)?;
-                    set_reg(&mut regs, *dst, v);
+                    let slots = frame_slots_mut(&mut stack.local_slots, slot_base, slot_len);
+                    let v = self.take_local_or_enclosing(slots, *slot, plan, cl.env_id)?;
+                    set_reg_at(&mut stack.virt_regs, reg_base, *dst, v);
                     last_vis = true;
                 }
                 FastRegOp::LoadFree { dst, sym_idx } => {
@@ -2378,19 +4201,22 @@ impl Vm {
                         .get(usize::from(*sym_idx))
                         .map_or("", String::as_str);
                     let v = self.lookup_var(cl.env_id, name, false)?;
-                    set_reg(&mut regs, *dst, v);
+                    set_reg_at(&mut stack.virt_regs, reg_base, *dst, v);
                     last_vis = true;
                 }
                 FastRegOp::StoreLocal { slot, src, dst } => {
-                    let v = take_reg(&mut regs, *src);
+                    let v = take_reg_at(&mut stack.virt_regs, reg_base, *src);
                     if let Some(d) = dst {
-                        set_reg(&mut regs, *d, v.clone());
+                        set_reg_at(&mut stack.virt_regs, reg_base, *d, v.clone());
                     }
-                    let _ = slots.get_mut(slot.index()).map(|s| *s = Some(v));
+                    let _ = stack
+                        .local_slots
+                        .get_mut(slot_base.saturating_add(slot.index()))
+                        .map(|s| *s = Some(v));
                     last_vis = false;
                 }
                 FastRegOp::Unary { dst, kind, src } => {
-                    let arg = take_reg(&mut regs, *src);
+                    let arg = take_reg_at(&mut stack.virt_regs, reg_base, *src);
                     let op_s = kind.as_op_str();
                     if arg.is_object()
                         && let Some((mname, mfn, rem)) =
@@ -2404,12 +4230,13 @@ impl Vm {
                             search_env: cl.env_id,
                         };
                         let out = self.invoke_s3_method_with_ctx(mfn, ctx)?;
-                        set_reg(&mut regs, *dst, out.value);
+                        self_valid = self.is_self_binding_unchanged(cl, plan);
+                        set_reg_at(&mut stack.virt_regs, reg_base, *dst, out.value);
                         last_vis = out.visible;
                     } else {
                         let mut warns = Vec::new();
                         let res = eval_unary_op(op_s, &arg, &mut warns)?;
-                        set_reg(&mut regs, *dst, res);
+                        set_reg_at(&mut stack.virt_regs, reg_base, *dst, res);
                         last_vis = true;
                     }
                 }
@@ -2419,47 +4246,37 @@ impl Vm {
                     lhs,
                     rhs,
                 } => {
-                    let lv = take_reg(&mut regs, *lhs);
-                    let rv = take_reg(&mut regs, *rhs);
+                    let lv = take_reg_at(&mut stack.virt_regs, reg_base, *lhs);
+                    let rv = take_reg_at(&mut stack.virt_regs, reg_base, *rhs);
                     let op_s = kind.as_op_str();
                     if (lv.is_object() || rv.is_object())
                         && let Some(out) = self.try_s3_binary_ops(op_s, &lv, &rv, cl.env_id)?
                     {
-                        set_reg(&mut regs, *dst, out.value);
+                        self_valid = self.is_self_binding_unchanged(cl, plan);
+                        set_reg_at(&mut stack.virt_regs, reg_base, *dst, out.value);
                         last_vis = out.visible;
                     } else {
                         let mut warns = Vec::new();
                         let raw_res = eval_binary_arith_owned(op_s, lv, rv, &mut warns);
                         let res = self.finish_op_with_warns(raw_res, warns, cl.env_id)?;
-                        set_reg(&mut regs, *dst, res);
+                        set_reg_at(&mut stack.virt_regs, reg_base, *dst, res);
                         last_vis = true;
                     }
                 }
                 FastRegOp::Elemental {
                     dst,
-                    kernel: ElementalKernelOp::Fma,
+                    kernel,
                     a,
                     b,
                     c,
                 } => {
-                    let va = take_reg(&mut regs, *a);
-                    let vb = take_reg(&mut regs, *b);
-                    let vc = take_reg(&mut regs, *c);
-                    if va.is_object() || vb.is_object() || vc.is_object() {
-                        let prod = self
-                            .call_builtin("*", vec![(None, va), (None, vb)], cl.env_id)?
-                            .value;
-                        let out =
-                            self.call_builtin("+", vec![(None, prod), (None, vc)], cl.env_id)?;
-                        set_reg(&mut regs, *dst, out.value);
-                        last_vis = out.visible;
-                    } else {
-                        let mut warns = Vec::new();
-                        let raw_res = eval_fma_owned(va, vb, vc, &mut warns);
-                        let res = self.finish_op_with_warns(raw_res, warns, cl.env_id)?;
-                        set_reg(&mut regs, *dst, res);
-                        last_vis = true;
-                    }
+                    let va = take_reg_at(&mut stack.virt_regs, reg_base, *a);
+                    let vb = take_reg_at(&mut stack.virt_regs, reg_base, *b);
+                    let vc = take_reg_at(&mut stack.virt_regs, reg_base, *c);
+                    let out =
+                        self.exec_fast_elemental(*kernel, va, vb, vc, cl, plan, &mut self_valid)?;
+                    set_reg_at(&mut stack.virt_regs, reg_base, *dst, out.value);
+                    last_vis = out.visible;
                 }
                 FastRegOp::Cmp {
                     dst,
@@ -2467,19 +4284,20 @@ impl Vm {
                     lhs,
                     rhs,
                 } => {
-                    let lv = take_reg(&mut regs, *lhs);
-                    let rv = take_reg(&mut regs, *rhs);
+                    let lv = take_reg_at(&mut stack.virt_regs, reg_base, *lhs);
+                    let rv = take_reg_at(&mut stack.virt_regs, reg_base, *rhs);
                     let op_s = kind.as_op_str();
                     if (lv.is_object() || rv.is_object())
                         && let Some(out) = self.try_s3_binary_ops(op_s, &lv, &rv, cl.env_id)?
                     {
-                        set_reg(&mut regs, *dst, out.value);
+                        self_valid = self.is_self_binding_unchanged(cl, plan);
+                        set_reg_at(&mut stack.virt_regs, reg_base, *dst, out.value);
                         last_vis = out.visible;
                     } else {
                         let mut warns = Vec::new();
                         let raw_res = eval_relational(op_s, &lv, &rv, &mut warns);
                         let res = self.finish_op_with_warns(raw_res, warns, cl.env_id)?;
-                        set_reg(&mut regs, *dst, res);
+                        set_reg_at(&mut stack.virt_regs, reg_base, *dst, res);
                         last_vis = true;
                     }
                 }
@@ -2489,27 +4307,28 @@ impl Vm {
                     lhs,
                     rhs,
                 } => {
-                    let lv = take_reg(&mut regs, *lhs);
-                    let rv = take_reg(&mut regs, *rhs);
+                    let lv = take_reg_at(&mut stack.virt_regs, reg_base, *lhs);
+                    let rv = take_reg_at(&mut stack.virt_regs, reg_base, *rhs);
                     let op_s = if *is_or { "|" } else { "&" };
                     if (lv.is_object() || rv.is_object())
                         && let Some(out) = self.try_s3_binary_ops(op_s, &lv, &rv, cl.env_id)?
                     {
-                        set_reg(&mut regs, *dst, out.value);
+                        self_valid = self.is_self_binding_unchanged(cl, plan);
+                        set_reg_at(&mut stack.virt_regs, reg_base, *dst, out.value);
                         last_vis = out.visible;
                     } else {
                         let mut warns = Vec::new();
                         let raw_res = eval_vec_logic(op_s, &lv, &rv, &mut warns);
                         let res = self.finish_op_with_warns(raw_res, warns, cl.env_id)?;
-                        set_reg(&mut regs, *dst, res);
+                        set_reg_at(&mut stack.virt_regs, reg_base, *dst, res);
                         last_vis = true;
                     }
                 }
                 FastRegOp::Colon { dst, start, end } => {
-                    let sa = take_reg(&mut regs, *start);
-                    let sb = take_reg(&mut regs, *end);
+                    let sa = take_reg_at(&mut stack.virt_regs, reg_base, *start);
+                    let sb = take_reg_at(&mut stack.virt_regs, reg_base, *end);
                     let out = self.eval_colon_op(&[(None, sa), (None, sb)], cl.env_id)?;
-                    set_reg(&mut regs, *dst, out.value);
+                    set_reg_at(&mut stack.virt_regs, reg_base, *dst, out.value);
                     last_vis = true;
                 }
                 FastRegOp::Subset1D {
@@ -2518,19 +4337,20 @@ impl Vm {
                     base,
                     index,
                 } => {
-                    let bval = take_reg(&mut regs, *base);
-                    let ival = take_reg(&mut regs, *index);
+                    let bval = take_reg_at(&mut stack.virt_regs, reg_base, *base);
+                    let ival = take_reg_at(&mut stack.virt_regs, reg_base, *index);
                     let op_s = if *is_double_bracket { "[[" } else { "[" };
                     if !*is_double_bracket
                         && let Some(fast_v) = vec_get_scalar_fast(&bval, &ival)
                             .or_else(|| vec_gather_contiguous_int_fast(&bval, &ival))
                     {
-                        set_reg(&mut regs, *dst, fast_v);
+                        set_reg_at(&mut stack.virt_regs, reg_base, *dst, fast_v);
                         last_vis = true;
                     } else if bval.is_object() {
                         let out =
                             self.call_builtin(op_s, vec![(None, bval), (None, ival)], cl.env_id)?;
-                        set_reg(&mut regs, *dst, out.value);
+                        self_valid = self.is_self_binding_unchanged(cl, plan);
+                        set_reg_at(&mut stack.virt_regs, reg_base, *dst, out.value);
                         last_vis = out.visible;
                     } else {
                         let mut warns = Vec::new();
@@ -2540,7 +4360,7 @@ impl Vm {
                             eval_subset_single(&bval, &[ival], true, &mut warns)
                         };
                         let res = self.finish_op_with_warns(raw_res, warns, cl.env_id)?;
-                        set_reg(&mut regs, *dst, res);
+                        set_reg_at(&mut stack.virt_regs, reg_base, *dst, res);
                         last_vis = true;
                     }
                 }
@@ -2551,18 +4371,22 @@ impl Vm {
                     value,
                     dst,
                 } => {
-                    let ival = take_reg(&mut regs, *index);
-                    let rval = take_reg(&mut regs, *value);
+                    let ival = take_reg_at(&mut stack.virt_regs, reg_base, *index);
+                    let rval = take_reg_at(&mut stack.virt_regs, reg_base, *value);
+                    let slots_mut = frame_slots_mut(&mut stack.local_slots, slot_base, slot_len);
                     let mut target =
-                        self.take_local_or_enclosing(&mut slots, *slot, plan, cl.env_id)?;
+                        self.take_local_or_enclosing(slots_mut, *slot, plan, cl.env_id)?;
                     if let Some(d) = dst {
-                        set_reg(&mut regs, *d, rval.clone());
+                        set_reg_at(&mut stack.virt_regs, reg_base, *d, rval.clone());
                     }
                     let setter = if *is_double_bracket { "[[<-" } else { "[<-" };
                     if !*is_double_bracket
                         && vec_set_scalar_fast(&mut target, &ival, &rval, &mut self.cow_copies)
                     {
-                        let _ = slots.get_mut(slot.index()).map(|s| *s = Some(target));
+                        let _ = stack
+                            .local_slots
+                            .get_mut(slot_base.saturating_add(slot.index()))
+                            .map(|s| *s = Some(target));
                     } else if target.is_object() {
                         let updated = self
                             .call_builtin(
@@ -2575,7 +4399,11 @@ impl Vm {
                                 cl.env_id,
                             )?
                             .value;
-                        let _ = slots.get_mut(slot.index()).map(|s| *s = Some(updated));
+                        self_valid = self.is_self_binding_unchanged(cl, plan);
+                        let _ = stack
+                            .local_slots
+                            .get_mut(slot_base.saturating_add(slot.index()))
+                            .map(|s| *s = Some(updated));
                     } else {
                         let mut warns = Vec::new();
                         let raw_res = if *is_double_bracket {
@@ -2595,7 +4423,10 @@ impl Vm {
                                 &mut warns,
                             )
                         };
-                        let _ = slots.get_mut(slot.index()).map(|s| *s = Some(target));
+                        let _ = stack
+                            .local_slots
+                            .get_mut(slot_base.saturating_add(slot.index()))
+                            .map(|s| *s = Some(target));
                         let _ = self.finish_op_with_warns(
                             raw_res.map(|()| RVal::Null),
                             warns,
@@ -2609,21 +4440,39 @@ impl Vm {
                     base,
                     field_sym_idx,
                 } => {
-                    let bval = take_reg(&mut regs, *base);
+                    let bval = take_reg_at(&mut stack.virt_regs, reg_base, *base);
                     let fname = plan
                         .symbols
                         .get(usize::from(*field_sym_idx))
                         .map_or("", String::as_str);
                     let out = self.eval_fast_dollar(bval, fname, cl.env_id)?;
-                    set_reg(&mut regs, *dst, out.value);
+                    self_valid = self.is_self_binding_unchanged(cl, plan);
+                    set_reg_at(&mut stack.virt_regs, reg_base, *dst, out.value);
                     last_vis = out.visible;
                 }
                 FastRegOp::Jump { target_pc } => {
                     pc = usize::try_from(*target_pc).unwrap_or(0);
                 }
                 FastRegOp::JumpIfFalse { cond, target_pc } => {
-                    let cval = take_reg(&mut regs, *cond);
+                    let cval = take_reg_at(&mut stack.virt_regs, reg_base, *cond);
                     if !self.eval_scalar_cond(&cval)? {
+                        pc = usize::try_from(*target_pc).unwrap_or(0);
+                    }
+                }
+                FastRegOp::JumpIfNotCmp {
+                    kind,
+                    lhs,
+                    rhs,
+                    target_pc,
+                } => {
+                    let lv = take_reg_at(&mut stack.virt_regs, reg_base, *lhs);
+                    let rv = take_reg_at(&mut stack.virt_regs, reg_base, *rhs);
+                    let was_obj = lv.is_object() || rv.is_object();
+                    let cond_ok = self.eval_fast_cmp_cond(*kind, &lv, &rv, cl.env_id)?;
+                    if was_obj {
+                        self_valid = self.is_self_binding_unchanged(cl, plan);
+                    }
+                    if !cond_ok {
                         pc = usize::try_from(*target_pc).unwrap_or(0);
                     }
                 }
@@ -2633,7 +4482,11 @@ impl Vm {
                     dst,
                     done_pc,
                 } => {
-                    let lv = to_lgl_vec(regs.get(lhs.index()).unwrap_or(&RVal::Null))?;
+                    let lref = stack
+                        .virt_regs
+                        .get(reg_base.saturating_add(lhs.index()))
+                        .unwrap_or(&RVal::Null);
+                    let lv = to_lgl_vec(lref)?;
                     if lv.len() != 1 {
                         return Err(
                             rt_err("'length(x) = 0 or > 1' in coercion to 'logical(1)'").into()
@@ -2641,7 +4494,7 @@ impl Vm {
                     }
                     let a = lv.first().copied().unwrap_or(RLogical::Na);
                     if (!*is_or && a == RLogical::False) || (*is_or && a == RLogical::True) {
-                        set_reg(&mut regs, *dst, RVal::scalar_lgl(a));
+                        set_reg_at(&mut stack.virt_regs, reg_base, *dst, RVal::scalar_lgl(a));
                         last_vis = true;
                         pc = usize::try_from(*done_pc).unwrap_or(0);
                     }
@@ -2652,8 +4505,8 @@ impl Vm {
                     is_or,
                     dst,
                 } => {
-                    let lval = take_reg(&mut regs, *lhs);
-                    let rval = take_reg(&mut regs, *rhs);
+                    let lval = take_reg_at(&mut stack.virt_regs, reg_base, *lhs);
+                    let rval = take_reg_at(&mut stack.virt_regs, reg_base, *rhs);
                     let a = to_lgl_vec(&lval)
                         .ok()
                         .and_then(|v| v.first().copied())
@@ -2670,7 +4523,7 @@ impl Vm {
                     } else {
                         a.kleene_and(b)
                     };
-                    set_reg(&mut regs, *dst, RVal::scalar_lgl(res));
+                    set_reg_at(&mut stack.virt_regs, reg_base, *dst, RVal::scalar_lgl(res));
                     last_vis = true;
                 }
                 FastRegOp::ForRangeInit {
@@ -2678,10 +4531,11 @@ impl Vm {
                     var_slot,
                     exit_pc,
                 } => {
-                    let seq_val = take_reg(&mut regs, *seq_src);
+                    let seq_val = take_reg_at(&mut stack.virt_regs, reg_base, *seq_src);
                     if seq_val.r_len_u64() == 0 {
-                        let _ = slots
-                            .get_mut(var_slot.index())
+                        let _ = stack
+                            .local_slots
+                            .get_mut(slot_base.saturating_add(var_slot.index()))
                             .map(|s| *s = Some(RVal::Null));
                         pc = usize::try_from(*exit_pc).unwrap_or(0);
                     } else if let RVal::CompactSeq(seq, mode, _) = seq_val {
@@ -2693,43 +4547,50 @@ impl Vm {
                 }
                 FastRegOp::ForRangeStep {
                     var_slot,
+                    write_var,
                     body_pc,
                     exit_pc,
                 } => {
                     let stepped = match for_stack.last_mut() {
                         Some(ForIterState::Compact { seq, idx, mode }) if *idx < seq.len => {
-                            let raw_v = seq.get_zero_based(*idx).unwrap_or(0);
-                            *idx = idx.saturating_add(1);
-                            let _ = slots.get_mut(var_slot.index()).map(|slot_ref| match mode {
-                                CompactSeqMode::Integer => {
-                                    if let Ok(v32) = i32::try_from(raw_v)
-                                        && let Some(ri) = RInteger::from_finite_i32(v32)
-                                    {
-                                        write_slot_int_in_place(slot_ref, ri);
-                                    } else {
-                                        write_slot_dbl_in_place(
-                                            slot_ref,
-                                            RDouble::from_f64(rook_rt::seq::i64_to_f64_approx(
-                                                raw_v,
-                                            )),
-                                        );
-                                    }
-                                }
-                                CompactSeqMode::Double => {
-                                    write_slot_dbl_in_place(
-                                        slot_ref,
-                                        RDouble::from_f64(rook_rt::seq::i64_to_f64_approx(raw_v)),
-                                    );
-                                }
-                            });
+                            if *write_var {
+                                let raw_v = seq.get_zero_based(*idx).unwrap_or(0);
+                                *idx = idx.saturating_add(1);
+                                write_compact_elem_to_slot(
+                                    stack
+                                        .local_slots
+                                        .get_mut(slot_base.saturating_add(var_slot.index())),
+                                    raw_v,
+                                    *mode,
+                                );
+                            } else {
+                                *idx = idx.saturating_add(1);
+                            }
                             true
+                        }
+                        Some(ForIterState::Compact { seq, mode, .. }) => {
+                            if !*write_var {
+                                let last_v =
+                                    seq.get_zero_based(seq.len.saturating_sub(1)).unwrap_or(0);
+                                write_compact_elem_to_slot(
+                                    stack
+                                        .local_slots
+                                        .get_mut(slot_base.saturating_add(var_slot.index())),
+                                    last_v,
+                                    *mode,
+                                );
+                            }
+                            false
                         }
                         Some(ForIterState::Materialized { elems, idx }) if *idx < elems.len() => {
                             let elem = elems
                                 .get_mut(*idx)
                                 .map_or(RVal::Null, |e| core::mem::replace(e, RVal::Null));
                             *idx = idx.saturating_add(1);
-                            let _ = slots.get_mut(var_slot.index()).map(|s| *s = Some(elem));
+                            let _ = stack
+                                .local_slots
+                                .get_mut(slot_base.saturating_add(var_slot.index()))
+                                .map(|s| *s = Some(elem));
                             true
                         }
                         _ => false,
@@ -2742,7 +4603,8 @@ impl Vm {
                     }
                 }
                 FastRegOp::ForRangePop { target_depth } => {
-                    for_stack.truncate(usize::from(*target_depth));
+                    let frame_for_base = stack.self_frames.last().map_or(0, |f| f.prev_for_depth);
+                    for_stack.truncate(frame_for_base.saturating_add(usize::from(*target_depth)));
                 }
                 FastRegOp::CallBuiltin { dst, sym_idx, args } => {
                     let bname = plan
@@ -2752,10 +4614,14 @@ impl Vm {
                         .unwrap_or_default();
                     let mut eval_args = Vec::with_capacity(args.len());
                     for (tag, reg) in args {
-                        eval_args.push((tag.clone(), take_reg(&mut regs, *reg)));
+                        eval_args.push((
+                            tag.clone(),
+                            take_reg_at(&mut stack.virt_regs, reg_base, *reg),
+                        ));
                     }
                     let out = self.call_builtin(&bname, eval_args, cl.env_id)?;
-                    set_reg(&mut regs, *dst, out.value);
+                    self_valid = self.is_self_binding_unchanged(cl, plan);
+                    set_reg_at(&mut stack.virt_regs, reg_base, *dst, out.value);
                     last_vis = out.visible;
                 }
                 FastRegOp::CallDynamic {
@@ -2767,7 +4633,13 @@ impl Vm {
                     let out = self.exec_fast_dynamic_call(
                         cl,
                         plan,
-                        &mut slots,
+                        stack,
+                        FrameBases {
+                            slot: slot_base,
+                            f64_r: f64_base,
+                            i32_r: i32_base,
+                            sv: sv_base,
+                        },
                         DynamicCallSpec {
                             local_callee: *local_callee,
                             sym_idx: *sym_idx,
@@ -2776,19 +4648,1213 @@ impl Vm {
                         caller_env,
                         s3_ctx,
                     )?;
-                    set_reg(&mut regs, *dst, out.value);
+                    self_valid = self.is_self_binding_unchanged(cl, plan);
+                    set_reg_at(&mut stack.virt_regs, reg_base, *dst, out.value);
                     last_vis = out.visible;
                 }
+                FastRegOp::CallNativeKernel { dst, payload } => {
+                    let NativeCallPayload {
+                        kernel_id,
+                        sym_idx,
+                        ref arg_regs,
+                        ref raw_args,
+                    } = **payload;
+                    let mut eval_args = Vec::with_capacity(arg_regs.len());
+                    for &areg in arg_regs {
+                        eval_args.push(take_reg_at(&mut stack.virt_regs, reg_base, areg));
+                    }
+                    if let Some(native_val) = self.try_invoke_native_kernel(kernel_id, &eval_args) {
+                        set_reg_at(&mut stack.virt_regs, reg_base, *dst, native_val);
+                        last_vis = true;
+                    } else {
+                        let out = self.exec_fast_dynamic_call(
+                            cl,
+                            plan,
+                            stack,
+                            FrameBases {
+                                slot: slot_base,
+                                f64_r: f64_base,
+                                i32_r: i32_base,
+                                sv: sv_base,
+                            },
+                            DynamicCallSpec {
+                                local_callee: None,
+                                sym_idx,
+                                raw_args,
+                            },
+                            caller_env,
+                            s3_ctx,
+                        )?;
+                        self_valid = self.is_self_binding_unchanged(cl, plan);
+                        set_reg_at(&mut stack.virt_regs, reg_base, *dst, out.value);
+                        last_vis = out.visible;
+                    }
+                }
+                FastRegOp::MandelbrotRecurrenceLoop { payload } => {
+                    let max_val = take_reg_at(&mut stack.virt_regs, reg_base, payload.max_iter_reg);
+                    if !self.exec_mandelbrot_loop_op(
+                        &mut stack.local_slots,
+                        slot_base,
+                        payload,
+                        &max_val,
+                    ) {
+                        pc = usize::try_from(payload.fallback_pc).unwrap_or(0);
+                    }
+                }
+                FastRegOp::CountLeF64 {
+                    dst,
+                    vec_reg,
+                    lim_reg,
+                    masked_non_nan,
+                } => {
+                    let v_val = take_reg_at(&mut stack.virt_regs, reg_base, *vec_reg);
+                    let l_val = take_reg_at(&mut stack.virt_regs, reg_base, *lim_reg);
+                    let out = self.exec_count_le_f64(
+                        v_val,
+                        l_val,
+                        *masked_non_nan,
+                        cl,
+                        plan,
+                        &mut self_valid,
+                    )?;
+                    set_reg_at(&mut stack.virt_regs, reg_base, *dst, out.value);
+                    last_vis = out.visible;
+                }
+                FastRegOp::SelfCall { dst, payload } => {
+                    let SelfCallPayload {
+                        sym_idx,
+                        ref arg_regs,
+                        ref raw_args,
+                    } = **payload;
+                    if self_valid {
+                        let next_depth = self
+                            .call_stack
+                            .len()
+                            .saturating_add(self.active_fast_plans)
+                            .saturating_add(stack.self_frames.len());
+                        if next_depth >= self.max_recursion_depth {
+                            return Err(RookError::RecursionDepthExceeded {
+                                limit: u32::try_from(self.max_recursion_depth).unwrap_or(u32::MAX),
+                                span: None,
+                            }
+                            .into());
+                        }
+                        let new_slot_base = stack.local_slots.len();
+                        let new_reg_base = stack.virt_regs.len();
+                        let new_f64_base = stack.f64_regs.len();
+                        let new_i32_base = stack.i32_regs.len();
+                        let new_bool_base = stack.bool_regs.len();
+                        let new_sv_base = stack.small_vecs.len();
+                        for &areg in arg_regs {
+                            let aval = take_reg_at(&mut stack.virt_regs, reg_base, areg);
+                            stack.local_slots.push(Some(aval));
+                        }
+                        stack
+                            .local_slots
+                            .resize_with(new_slot_base.saturating_add(slot_len), || None);
+                        stack
+                            .virt_regs
+                            .resize_with(new_reg_base.saturating_add(reg_len), || RVal::Null);
+                        stack
+                            .f64_regs
+                            .resize(new_f64_base.saturating_add(f64_len), 0.0);
+                        stack
+                            .i32_regs
+                            .resize(new_i32_base.saturating_add(i32_len), 0);
+                        stack
+                            .bool_regs
+                            .resize(new_bool_base.saturating_add(bool_len), false);
+                        stack
+                            .small_vecs
+                            .resize(new_sv_base.saturating_add(sv_len), SmallF64Slot::default());
+                        populate_entry_f64_formals(
+                            plan,
+                            stack,
+                            new_slot_base,
+                            new_f64_base,
+                            new_bool_base,
+                        );
+                        let _ = op_pc;
+                        let fname = plan
+                            .symbols
+                            .get(usize::from(sym_idx))
+                            .cloned()
+                            .unwrap_or_default();
+                        stack.self_frames.push(SelfCallFrame {
+                            return_pc: u32::try_from(pc).unwrap_or(0),
+                            dst_reg: *dst,
+                            prev_slot_base: slot_base,
+                            prev_reg_base: reg_base,
+                            prev_f64_base: f64_base,
+                            prev_i32_base: i32_base,
+                            prev_bool_base: bool_base,
+                            prev_sv_base: sv_base,
+                            prev_for_depth: for_stack.len(),
+                            prev_vis: last_vis,
+                            call_expr: RVal::Symbol(fname),
+                        });
+                        slot_base = new_slot_base;
+                        reg_base = new_reg_base;
+                        f64_base = new_f64_base;
+                        i32_base = new_i32_base;
+                        bool_base = new_bool_base;
+                        sv_base = new_sv_base;
+                        last_vis = true;
+                        pc = 0;
+                    } else {
+                        for &areg in arg_regs {
+                            let _ = take_reg_at(&mut stack.virt_regs, reg_base, areg);
+                        }
+                        let out = self.exec_fast_dynamic_call(
+                            cl,
+                            plan,
+                            stack,
+                            FrameBases {
+                                slot: slot_base,
+                                f64_r: f64_base,
+                                i32_r: i32_base,
+                                sv: sv_base,
+                            },
+                            DynamicCallSpec {
+                                local_callee: None,
+                                sym_idx,
+                                raw_args,
+                            },
+                            caller_env,
+                            s3_ctx,
+                        )?;
+                        self_valid = self.is_self_binding_unchanged(cl, plan);
+                        set_reg_at(&mut stack.virt_regs, reg_base, *dst, out.value);
+                        last_vis = out.visible;
+                    }
+                }
+                FastRegOp::TailSelfCall { payload } => {
+                    let SelfCallPayload {
+                        sym_idx,
+                        ref arg_regs,
+                        ref raw_args,
+                    } = **payload;
+                    if self_valid {
+                        let mut next_args = Vec::with_capacity(arg_regs.len());
+                        for &areg in arg_regs {
+                            next_args.push(take_reg_at(&mut stack.virt_regs, reg_base, areg));
+                        }
+                        let slots_mut =
+                            frame_slots_mut(&mut stack.local_slots, slot_base, slot_len);
+                        for (idx, slot_cell) in slots_mut.iter_mut().enumerate() {
+                            *slot_cell = next_args
+                                .get_mut(idx)
+                                .map(|v| core::mem::replace(v, RVal::Null));
+                        }
+                        populate_entry_f64_formals(plan, stack, slot_base, f64_base, bool_base);
+                        last_vis = true;
+                        pc = 0;
+                    } else {
+                        for &areg in arg_regs {
+                            let _ = take_reg_at(&mut stack.virt_regs, reg_base, areg);
+                        }
+                        let out = self.exec_fast_dynamic_call(
+                            cl,
+                            plan,
+                            stack,
+                            FrameBases {
+                                slot: slot_base,
+                                f64_r: f64_base,
+                                i32_r: i32_base,
+                                sv: sv_base,
+                            },
+                            DynamicCallSpec {
+                                local_callee: None,
+                                sym_idx,
+                                raw_args,
+                            },
+                            caller_env,
+                            s3_ctx,
+                        )?;
+                        if let Some(caller_frame) = stack.self_frames.pop() {
+                            stack.local_slots.truncate(slot_base);
+                            stack.virt_regs.truncate(reg_base);
+                            stack.f64_regs.truncate(f64_base);
+                            stack.i32_regs.truncate(i32_base);
+                            stack.bool_regs.truncate(bool_base);
+                            stack.small_vecs.truncate(sv_base);
+                            slot_base = caller_frame.prev_slot_base;
+                            reg_base = caller_frame.prev_reg_base;
+                            f64_base = caller_frame.prev_f64_base;
+                            i32_base = caller_frame.prev_i32_base;
+                            bool_base = caller_frame.prev_bool_base;
+                            sv_base = caller_frame.prev_sv_base;
+                            for_stack.truncate(caller_frame.prev_for_depth);
+                            self_valid = self.is_self_binding_unchanged(cl, plan);
+                            set_reg_at(
+                                &mut stack.virt_regs,
+                                reg_base,
+                                caller_frame.dst_reg,
+                                out.value,
+                            );
+                            last_vis = out.visible;
+                            pc = usize::try_from(caller_frame.return_pc).unwrap_or(0);
+                        } else {
+                            return Ok(out);
+                        }
+                    }
+                }
                 FastRegOp::Return { src } => {
-                    let val = take_reg(&mut regs, *src);
-                    return Ok(EvalOutput {
-                        value: val,
-                        visible: last_vis,
+                    let val = take_reg_at(&mut stack.virt_regs, reg_base, *src);
+                    if let Some(caller_frame) = stack.self_frames.pop() {
+                        stack.local_slots.truncate(slot_base);
+                        stack.virt_regs.truncate(reg_base);
+                        stack.f64_regs.truncate(f64_base);
+                        stack.i32_regs.truncate(i32_base);
+                        stack.bool_regs.truncate(bool_base);
+                        stack.small_vecs.truncate(sv_base);
+                        slot_base = caller_frame.prev_slot_base;
+                        reg_base = caller_frame.prev_reg_base;
+                        f64_base = caller_frame.prev_f64_base;
+                        i32_base = caller_frame.prev_i32_base;
+                        bool_base = caller_frame.prev_bool_base;
+                        sv_base = caller_frame.prev_sv_base;
+                        for_stack.truncate(caller_frame.prev_for_depth);
+                        let _ = caller_frame.prev_vis;
+                        set_reg_at(&mut stack.virt_regs, reg_base, caller_frame.dst_reg, val);
+                        last_vis = true;
+                        pc = usize::try_from(caller_frame.return_pc).unwrap_or(0);
+                    } else {
+                        return Ok(EvalOutput {
+                            value: val,
+                            visible: last_vis,
+                        });
+                    }
+                }
+                FastRegOp::LoadConstF64 { .. }
+                | FastRegOp::LoadConstI32 { .. }
+                | FastRegOp::MoveF64 { .. }
+                | FastRegOp::MoveI32 { .. }
+                | FastRegOp::F64UnaryNeg { .. }
+                | FastRegOp::F64Fma { .. }
+                | FastRegOp::F64SumSq3Eps { .. }
+                | FastRegOp::F64InvR3 { .. }
+                | FastRegOp::ResetZeroSmallF64Vec { .. }
+                | FastRegOp::VecSubPairF64 { .. }
+                | FastRegOp::VecAddScaledProdInPlace { .. }
+                | FastRegOp::SmallF64AxpyLocal { .. } => {
+                    pc = self.exec_unboxed_burst(
+                        plan,
+                        stack,
+                        &mut for_stack,
+                        op_pc,
+                        BurstFrameWindow {
+                            slot_base,
+                            slot_len,
+                            reg_base,
+                            f64_base,
+                            f64_len,
+                            i32_base,
+                            i32_len,
+                            bool_base,
+                            bool_len,
+                            sv_base,
+                            sv_len,
+                        },
+                        &mut last_vis,
+                        cl.env_id,
+                    )?;
+                }
+                FastRegOp::F64Arith {
+                    dst,
+                    kind,
+                    lhs,
+                    rhs,
+                } => {
+                    let a = stack
+                        .f64_regs
+                        .get(f64_base.saturating_add(lhs.index()))
+                        .copied()
+                        .unwrap_or(0.0);
+                    let b = stack
+                        .f64_regs
+                        .get(f64_base.saturating_add(rhs.index()))
+                        .copied()
+                        .unwrap_or(0.0);
+                    let mut warns = Vec::new();
+                    let res = eval_unboxed_f64_arith(*kind, a, b, &mut warns);
+                    if !warns.is_empty() {
+                        self.flush_warnings(warns, cl.env_id)?;
+                    }
+                    set_slice_at(
+                        &mut stack.f64_regs,
+                        f64_base.saturating_add(dst.index()),
+                        res,
+                    );
+                }
+                FastRegOp::F64Math1 { dst, op, src } => {
+                    let v = stack
+                        .f64_regs
+                        .get(f64_base.saturating_add(src.index()))
+                        .copied()
+                        .unwrap_or(0.0);
+                    let mut warns = Vec::new();
+                    let res = op.eval_f64(v, &mut warns);
+                    if !warns.is_empty() {
+                        self.flush_warnings(warns, cl.env_id)?;
+                    }
+                    set_slice_at(
+                        &mut stack.f64_regs,
+                        f64_base.saturating_add(dst.index()),
+                        res,
+                    );
+                }
+                FastRegOp::I32AddImm { dst, src, imm } => {
+                    let v = stack
+                        .i32_regs
+                        .get(i32_base.saturating_add(src.index()))
+                        .copied()
+                        .unwrap_or(0);
+                    let (res, overflowed) = eval_unboxed_i32_add_imm(v, *imm);
+                    if overflowed {
+                        self.flush_warnings(
+                            vec![rook_rt::kernels::INT_OVERFLOW_WARNING],
+                            cl.env_id,
+                        )?;
+                    }
+                    set_slice_at(
+                        &mut stack.i32_regs,
+                        i32_base.saturating_add(dst.index()),
+                        res,
+                    );
+                }
+                FastRegOp::ForIntRangeInit { iv, start, end } => {
+                    let s = stack
+                        .i32_regs
+                        .get(i32_base.saturating_add(start.index()))
+                        .copied()
+                        .unwrap_or(i32::MIN);
+                    let e = stack
+                        .i32_regs
+                        .get(i32_base.saturating_add(end.index()))
+                        .copied()
+                        .unwrap_or(i32::MIN);
+                    if [s, e].contains(&i32::MIN) {
+                        return Err(rt_err("NA/NaN argument").into());
+                    }
+                    let s64 = i64::from(s);
+                    let e64 = i64::from(e);
+                    let step: i64 = if s64 <= e64 { 1 } else { -1 };
+                    let rem = e64.abs_diff(s64).saturating_add(1);
+                    for_stack.push(ForIterState::UnboxedInt {
+                        iv: *iv,
+                        cur: s64,
+                        step,
+                        rem,
                     });
+                }
+                FastRegOp::ForIntRangeStep { body_pc, exit_pc } => {
+                    let stepped = match for_stack.last_mut() {
+                        Some(ForIterState::UnboxedInt { iv, cur, step, rem }) if *rem > 0 => {
+                            let v32 = i32::try_from(*cur).unwrap_or(0);
+                            set_slice_at(
+                                &mut stack.i32_regs,
+                                i32_base.saturating_add(iv.index()),
+                                v32,
+                            );
+                            *cur = cur.saturating_add(*step);
+                            *rem = rem.saturating_sub(1);
+                            true
+                        }
+                        _ => false,
+                    };
+                    if stepped {
+                        pc = usize::try_from(*body_pc).unwrap_or(0);
+                    } else {
+                        let _ = for_stack.pop();
+                        pc = usize::try_from(*exit_pc).unwrap_or(0);
+                    }
+                }
+                FastRegOp::BoxF64 { dst, src } => {
+                    let v = stack
+                        .f64_regs
+                        .get(f64_base.saturating_add(src.index()))
+                        .copied()
+                        .unwrap_or(0.0);
+                    set_reg_at(
+                        &mut stack.virt_regs,
+                        reg_base,
+                        *dst,
+                        RVal::scalar_dbl(RDouble::from_raw_bits(v.to_bits())),
+                    );
+                    last_vis = true;
+                }
+                FastRegOp::BoxI32 { dst, src } => {
+                    let v = stack
+                        .i32_regs
+                        .get(i32_base.saturating_add(src.index()))
+                        .copied()
+                        .unwrap_or(i32::MIN);
+                    let ri = RInteger::from_finite_i32(v).unwrap_or(RInteger::NA);
+                    set_reg_at(&mut stack.virt_regs, reg_base, *dst, RVal::scalar_int(ri));
+                    last_vis = true;
+                }
+                FastRegOp::BoxSmallF64Vec { dst, slot, sv } => {
+                    let inline_v = stack
+                        .small_vecs
+                        .get(sv_base.saturating_add(sv.index()))
+                        .and_then(SmallF64Slot::to_rval);
+                    let val = if let Some(v) = inline_v {
+                        v
+                    } else {
+                        let slots = frame_slots(&stack.local_slots, slot_base, slot_len);
+                        self.read_local_or_enclosing(slots, *slot, plan, cl.env_id)?
+                    };
+                    set_reg_at(&mut stack.virt_regs, reg_base, *dst, val);
+                    last_vis = true;
+                }
+                FastRegOp::UnboxF64Guard { dst, src, deopt_pc } => {
+                    let boxed = take_reg_at(&mut stack.virt_regs, reg_base, *src);
+                    let unboxed = literal_scalar_f64(&boxed)
+                        .map(|d| f64::from_bits(d.to_bits()))
+                        .or_else(|| literal_finite_i32(&boxed).map(f64::from));
+                    if let Some(val) = unboxed {
+                        set_slice_at(
+                            &mut stack.f64_regs,
+                            f64_base.saturating_add(dst.index()),
+                            val,
+                        );
+                    } else {
+                        spill_small_vecs_to_local_slots(plan, stack, slot_base, sv_base);
+                        pc = usize::try_from(*deopt_pc).unwrap_or(0);
+                    }
+                }
+                FastRegOp::ConstructSmallF64Vec {
+                    slot,
+                    sv,
+                    elems,
+                    dst,
+                } => {
+                    let boxed_out = stack
+                        .small_vecs
+                        .get_mut(sv_base.saturating_add(sv.index()))
+                        .and_then(|sv_slot| {
+                            for (lane, freg) in sv_slot.lanes.iter_mut().zip(elems.iter()) {
+                                *lane = stack
+                                    .f64_regs
+                                    .get(f64_base.saturating_add(freg.index()))
+                                    .copied()
+                                    .unwrap_or(0.0);
+                            }
+                            sv_slot.len = u8::try_from(elems.len()).unwrap_or(0);
+                            dst.and_then(|d| sv_slot.to_rval().map(|v| (d, v)))
+                        });
+                    if let Some((d, v)) = boxed_out {
+                        set_reg_at(&mut stack.virt_regs, reg_base, d, v);
+                    }
+                    set_slice_at(
+                        &mut stack.local_slots,
+                        slot_base.saturating_add(slot.index()),
+                        None,
+                    );
+                    last_vis = false;
+                }
+                FastRegOp::VecGetF64ByI32 {
+                    dst,
+                    base_slot,
+                    sv,
+                    idx,
+                } => {
+                    let idx_1 = stack
+                        .i32_regs
+                        .get(i32_base.saturating_add(idx.index()))
+                        .copied()
+                        .unwrap_or(i32::MIN);
+                    let fast_inline = stack
+                        .small_vecs
+                        .get(sv_base.saturating_add(sv.index()))
+                        .and_then(|sv_s| read_inline_small_vec_f64(sv_s, idx_1));
+                    let val = if let Some(v) = fast_inline {
+                        v
+                    } else {
+                        self.read_spilled_vec_f64(
+                            plan, stack, slot_base, slot_len, *base_slot, idx_1, cl.env_id,
+                        )?
+                    };
+                    set_slice_at(
+                        &mut stack.f64_regs,
+                        f64_base.saturating_add(dst.index()),
+                        val,
+                    );
+                }
+                FastRegOp::VecSetF64ByI32InPlace {
+                    slot,
+                    sv,
+                    idx,
+                    val,
+                    dst,
+                } => {
+                    let idx_1 = stack
+                        .i32_regs
+                        .get(i32_base.saturating_add(idx.index()))
+                        .copied()
+                        .unwrap_or(i32::MIN);
+                    let fv = stack
+                        .f64_regs
+                        .get(f64_base.saturating_add(val.index()))
+                        .copied()
+                        .unwrap_or(0.0);
+                    if let Some(d) = dst {
+                        set_reg_at(
+                            &mut stack.virt_regs,
+                            reg_base,
+                            *d,
+                            RVal::scalar_dbl(RDouble::from_raw_bits(fv.to_bits())),
+                        );
+                    }
+                    let inline_ok = stack
+                        .small_vecs
+                        .get_mut(sv_base.saturating_add(sv.index()))
+                        .is_some_and(|sv_s| write_inline_small_vec_f64(sv_s, idx_1, fv));
+                    if !inline_ok {
+                        self.write_spilled_vec_f64(
+                            plan, stack, slot_base, slot_len, sv_base, *slot, idx_1, fv, cl.env_id,
+                        )?;
+                    }
+                    last_vis = false;
                 }
             }
         }
         Ok(EvalOutput::vis(RVal::Null))
+    }
+
+    /// Executes a contiguous burst of unboxed scalar and inline `SmallF64Slot` instructions
+    /// (including `ForRangeStep` `!write_var` backedges!) with disjoint `noalias` register slices
+    /// pinned in hardware registers.
+    ///
+    /// # Arguments
+    /// * `plan` - Active [`CompiledClosurePlan`].
+    /// * `stack` - Active [`FastExecStack`].
+    /// * `for_stack` - Active `for`-loop iterator stack.
+    /// * `start_pc` - First unboxed instruction index.
+    /// * `win` - Active frame [`BurstFrameWindow`] slice bounds.
+    /// * `last_vis` - Mutable visibility flag.
+    /// * `env_id` - Enclosing environment id.
+    ///
+    /// # Returns
+    /// Next instruction offset `pc` to resume in `exec_fast_plan_on_stack`.
+    ///
+    /// # Errors
+    /// Propagates arithmetic or warning handler errors from cold fallback paths.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn exec_unboxed_burst(
+        &mut self,
+        plan: &CompiledClosurePlan,
+        stack: &mut FastExecStack,
+        for_stack: &mut [ForIterState],
+        start_pc: usize,
+        win: BurstFrameWindow,
+        last_vis: &mut bool,
+        env_id: u32,
+    ) -> Result<usize, crate::value::EvalFlow> {
+        let mut cur_pc = start_pc;
+        loop {
+            let stop = {
+                let f64_s = stack
+                    .f64_regs
+                    .get_mut(win.f64_base..win.f64_base.saturating_add(win.f64_len))
+                    .unwrap_or(&mut []);
+                let i32_s = stack
+                    .i32_regs
+                    .get_mut(win.i32_base..win.i32_base.saturating_add(win.i32_len))
+                    .unwrap_or(&mut []);
+                let bool_s = stack
+                    .bool_regs
+                    .get(win.bool_base..win.bool_base.saturating_add(win.bool_len))
+                    .unwrap_or(&[]);
+                let sv_s = stack
+                    .small_vecs
+                    .get_mut(win.sv_base..win.sv_base.saturating_add(win.sv_len))
+                    .unwrap_or(&mut []);
+                run_unboxed_slice_loop(
+                    &plan.ops,
+                    UnboxedFrameSlices {
+                        floats: f64_s,
+                        ints: i32_s,
+                        bools: bool_s,
+                        vecs: sv_s,
+                    },
+                    for_stack,
+                    cur_pc,
+                    last_vis,
+                )
+            };
+            match stop {
+                BurstStop::Done(next_pc) => return Ok(next_pc),
+                BurstStop::InvR3Slow { dst, vr, resume_pc } => {
+                    let res = self.eval_f64_inv_r3_slow(vr, env_id)?;
+                    set_slice_at(
+                        &mut stack.f64_regs,
+                        win.f64_base.saturating_add(dst.index()),
+                        res,
+                    );
+                    cur_pc = resume_pc;
+                }
+                BurstStop::VecSubPairSpilled {
+                    dst,
+                    base_slot,
+                    ia,
+                    ib,
+                    resume_pc,
+                } => {
+                    let slot_opt = stack
+                        .local_slots
+                        .get(win.slot_base.saturating_add(base_slot.index()))
+                        .and_then(Option::as_ref);
+                    let na_f64 = f64::from_bits(RDouble::NA.to_bits());
+                    let va = read_vec_f64_by_i32(slot_opt, ia).unwrap_or(na_f64);
+                    let vb = read_vec_f64_by_i32(slot_opt, ib).unwrap_or(na_f64);
+                    set_slice_at(
+                        &mut stack.f64_regs,
+                        win.f64_base.saturating_add(dst.index()),
+                        eval_unboxed_f64_sub(va, vb),
+                    );
+                    cur_pc = resume_pc;
+                }
+                BurstStop::ScaledProdSpilled {
+                    slot,
+                    i_1,
+                    m_slot,
+                    m_sv,
+                    mi_1,
+                    va,
+                    vb,
+                    negate,
+                    resume_pc,
+                } => {
+                    self.exec_spilled_vec_add_scaled_prod(
+                        plan,
+                        stack,
+                        (win.slot_base, win.sv_base),
+                        (slot, i_1),
+                        (m_slot, m_sv, mi_1),
+                        (va, vb, negate),
+                    );
+                    cur_pc = resume_pc;
+                }
+                BurstStop::AxpyGuardFailed { deopt_pc } => {
+                    spill_small_vecs_to_local_slots(plan, stack, win.slot_base, win.sv_base);
+                    return Ok(deopt_pc);
+                }
+                BurstStop::AxpyBoxedOrSpilled {
+                    dst_slot,
+                    dst_sv,
+                    x_slot,
+                    y_slot,
+                    av,
+                    negate_term,
+                    dst,
+                    inline_ok,
+                    resume_pc,
+                } => {
+                    if inline_ok {
+                        let _ = dst
+                            .and_then(|d| {
+                                stack
+                                    .small_vecs
+                                    .get(win.sv_base.saturating_add(dst_sv.index()))
+                                    .and_then(SmallF64Slot::to_rval)
+                                    .map(|v| (d, v))
+                            })
+                            .map(|(d, v)| set_reg_at(&mut stack.virt_regs, win.reg_base, d, v));
+                    } else {
+                        self.exec_spilled_small_axpy(
+                            plan,
+                            stack,
+                            (win.slot_base, win.slot_len, win.reg_base, win.sv_base),
+                            (dst_slot, x_slot, y_slot),
+                            (av, negate_term, dst),
+                            env_id,
+                        )?;
+                    }
+                    cur_pc = resume_pc;
+                }
+            }
+        }
+    }
+
+    /// Evaluates `1.0 / (vr * sqrt(vr))` on non-positive or `NA`/`NaN` inputs, flushing domain warnings.
+    ///
+    /// # Arguments
+    /// * `vr` - Input `f64` (`<= 0.0` or `NaN`).
+    /// * `env_id` - Enclosing environment id for warning dispatch.
+    ///
+    /// # Returns
+    /// Resulting `f64` (`Inf`, `NaN`, or `NA_real_`).
+    ///
+    /// # Errors
+    /// Propagates any error signaled by an active warning condition handler.
+    #[cold]
+    #[inline(never)]
+    fn eval_f64_inv_r3_slow(
+        &mut self,
+        vr: f64,
+        env_id: u32,
+    ) -> Result<f64, crate::value::EvalFlow> {
+        let mut warns = Vec::new();
+        let sr = FastMath1Op::Sqrt.eval_f64(vr, &mut warns);
+        if !warns.is_empty() {
+            self.flush_warnings(warns, env_id)?;
+        }
+        let den = RDouble::from_raw_bits(vr.to_bits()).r_mul(RDouble::from_raw_bits(sr.to_bits()));
+        Ok(f64::from_bits(RDouble::ONE.r_div(den).to_bits()))
+    }
+
+    /// Reads 1-based element `idx_1` from a spilled `local_slots[base_slot]` vector or generic `[` fallback.
+    ///
+    /// # Arguments
+    /// * `plan` - Active [`CompiledClosurePlan`].
+    /// * `stack` - Active [`FastExecStack`].
+    /// * `slot_base` - Frame base in `local_slots`.
+    /// * `slot_len` - Frame slot count.
+    /// * `base_slot` - Source vector [`LocalSlotIdx`].
+    /// * `idx_1` - 1-based R integer index.
+    /// * `env_id` - Enclosing environment id.
+    ///
+    /// # Returns
+    /// Extracted `f64` value (`NA_real_` on out-of-bounds or `NA`).
+    ///
+    /// # Errors
+    /// Propagates subsetting or condition handler errors.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn read_spilled_vec_f64(
+        &mut self,
+        plan: &CompiledClosurePlan,
+        stack: &FastExecStack,
+        slot_base: usize,
+        slot_len: usize,
+        base_slot: LocalSlotIdx,
+        idx_1: i32,
+        env_id: u32,
+    ) -> Result<f64, crate::value::EvalFlow> {
+        let slot_opt = stack
+            .local_slots
+            .get(slot_base.saturating_add(base_slot.index()))
+            .and_then(Option::as_ref);
+        if let Some(fast_v) = read_vec_f64_by_i32(slot_opt, idx_1) {
+            return Ok(fast_v);
+        }
+        let slots = frame_slots(&stack.local_slots, slot_base, slot_len);
+        let bval = self.read_local_or_enclosing(slots, base_slot, plan, env_id)?;
+        let ri = RInteger::from_finite_i32(idx_1).unwrap_or(RInteger::NA);
+        let mut warns = Vec::new();
+        let sub = self.finish_op_with_warns(
+            eval_subset_single(&bval, &[RVal::scalar_int(ri)], true, &mut warns),
+            warns,
+            env_id,
+        )?;
+        Ok(literal_scalar_f64(&sub).map_or_else(
+            || f64::from_bits(RDouble::NA.to_bits()),
+            |d| f64::from_bits(d.to_bits()),
+        ))
+    }
+
+    /// Spills inline small vectors and writes `fv` into `local_slots[slot]` at `idx_1` (growing or erroring via `apply_subassign_single` if out of bounds).
+    ///
+    /// # Arguments
+    /// * `plan` - Active [`CompiledClosurePlan`].
+    /// * `stack` - Mutable [`FastExecStack`].
+    /// * `slot_base` - Frame base in `local_slots`.
+    /// * `slot_len` - Frame slot count.
+    /// * `sv_base` - Frame base in `small_vecs`.
+    /// * `slot` - Target [`LocalSlotIdx`].
+    /// * `idx_1` - 1-based R integer index.
+    /// * `fv` - Replacement `f64` value.
+    /// * `env_id` - Enclosing environment id.
+    ///
+    /// # Returns
+    /// `Ok(())` when complete.
+    ///
+    /// # Errors
+    /// Propagates subassignment or warning handler errors.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn write_spilled_vec_f64(
+        &mut self,
+        plan: &CompiledClosurePlan,
+        stack: &mut FastExecStack,
+        slot_base: usize,
+        slot_len: usize,
+        sv_base: usize,
+        slot: LocalSlotIdx,
+        idx_1: i32,
+        fv: f64,
+        env_id: u32,
+    ) -> Result<(), crate::value::EvalFlow> {
+        spill_small_vecs_to_local_slots(plan, stack, slot_base, sv_base);
+        let handled = stack
+            .local_slots
+            .get_mut(slot_base.saturating_add(slot.index()))
+            .is_some_and(|slot_ref| {
+                write_vec_f64_by_i32_in_place(slot_ref, idx_1, fv, &mut self.cow_copies)
+            });
+        if !handled {
+            let slots_mut = frame_slots_mut(&mut stack.local_slots, slot_base, slot_len);
+            let mut target = self.take_local_or_enclosing(slots_mut, slot, plan, env_id)?;
+            let ri = RInteger::from_finite_i32(idx_1).unwrap_or(RInteger::NA);
+            let rval = RVal::scalar_dbl(RDouble::from_raw_bits(fv.to_bits()));
+            let mut warns = Vec::new();
+            let raw_res = apply_subassign_single(
+                &mut target,
+                &[RVal::scalar_int(ri)],
+                &rval,
+                &mut self.cow_copies,
+                &mut warns,
+            );
+            set_slice_at(
+                &mut stack.local_slots,
+                slot_base.saturating_add(slot.index()),
+                Some(target),
+            );
+            let _ = self.finish_op_with_warns(raw_res.map(|()| RVal::Null), warns, env_id)?;
+        }
+        Ok(())
+    }
+
+    /// Spills inline small vectors and executes `VecAddScaledProdInPlace` on `local_slots`.
+    ///
+    /// # Arguments
+    /// * `plan` - Active [`CompiledClosurePlan`].
+    /// * `stack` - Mutable [`FastExecStack`].
+    /// * `bases` - `(slot_base, sv_base)` frame offsets.
+    /// * `target` - `(slot, idx_1)` target coordinate.
+    /// * `mult` - `(m_slot, m_sv, m_idx_1)` multiplier coordinate.
+    /// * `factors` - `(va, vb, negate)` scalar factors.
+    #[cold]
+    #[inline(never)]
+    fn exec_spilled_vec_add_scaled_prod(
+        &mut self,
+        plan: &CompiledClosurePlan,
+        stack: &mut FastExecStack,
+        bases: (usize, usize),
+        target: (LocalSlotIdx, i32),
+        mult: (LocalSlotIdx, SmallVecSlotIdx, i32),
+        factors: (f64, f64, bool),
+    ) {
+        let (slot_base, sv_base) = bases;
+        let (slot, i_1) = target;
+        let (m_slot, m_sv, mi_1) = mult;
+        let (va, vb, negate) = factors;
+        let na_f64 = f64::from_bits(RDouble::NA.to_bits());
+        let m_inline = stack
+            .small_vecs
+            .get(sv_base.saturating_add(m_sv.index()))
+            .and_then(|ms| read_inline_small_vec_f64(ms, mi_1));
+        spill_small_vecs_to_local_slots(plan, stack, slot_base, sv_base);
+        let m_val = m_inline
+            .or_else(|| {
+                read_vec_f64_by_i32(
+                    stack
+                        .local_slots
+                        .get(slot_base.saturating_add(m_slot.index()))
+                        .and_then(Option::as_ref),
+                    mi_1,
+                )
+            })
+            .unwrap_or(na_f64);
+        let cur = read_vec_f64_by_i32(
+            stack
+                .local_slots
+                .get(slot_base.saturating_add(slot.index()))
+                .and_then(Option::as_ref),
+            i_1,
+        )
+        .unwrap_or(na_f64);
+        let next = eval_unboxed_scaled_prod_acc(cur, m_val, va, vb, negate);
+        let _ = stack
+            .local_slots
+            .get_mut(slot_base.saturating_add(slot.index()))
+            .map(|slot_ref| {
+                write_vec_f64_by_i32_in_place(slot_ref, i_1, next, &mut self.cow_copies)
+            });
+    }
+
+    /// Spills inline small vectors and executes `SmallF64AxpyLocal` against `local_slots` (falling back to generic vector arithmetic if resized/attributed).
+    ///
+    /// # Arguments
+    /// * `plan` - Active [`CompiledClosurePlan`].
+    /// * `stack` - Mutable [`FastExecStack`].
+    /// * `bases` - `(slot_base, slot_len, reg_base, sv_base)` offsets.
+    /// * `vec_slots` - `(dst_slot, x_slot, y_slot)` indices.
+    /// * `params` - `(alpha, negate_term, optional_dst_reg)`.
+    /// * `env_id` - Enclosing environment id.
+    ///
+    /// # Returns
+    /// `Ok(())` when complete.
+    ///
+    /// # Errors
+    /// Propagates arithmetic or warning handler errors.
+    #[cold]
+    #[inline(never)]
+    fn exec_spilled_small_axpy(
+        &mut self,
+        plan: &CompiledClosurePlan,
+        stack: &mut FastExecStack,
+        bases: (usize, usize, usize, usize),
+        vec_slots: (LocalSlotIdx, LocalSlotIdx, LocalSlotIdx),
+        params: (f64, bool, Option<RegIdx>),
+        env_id: u32,
+    ) -> Result<(), crate::value::EvalFlow> {
+        let (slot_base, slot_len, reg_base, sv_base) = bases;
+        let (dst_slot, x_slot, y_slot) = vec_slots;
+        let (av, negate_term, dst) = params;
+        spill_small_vecs_to_local_slots(plan, stack, slot_base, sv_base);
+        let fslots = frame_slots_mut(&mut stack.local_slots, slot_base, slot_len);
+        if !exec_small_f64_axpy_slots(fslots, dst_slot, x_slot, av, y_slot, negate_term) {
+            let slots = frame_slots(&stack.local_slots, slot_base, slot_len);
+            let xv = self.read_local_or_enclosing(slots, x_slot, plan, env_id)?;
+            let yv = self.read_local_or_enclosing(slots, y_slot, plan, env_id)?;
+            let aval = RVal::scalar_dbl(RDouble::from_raw_bits(av.to_bits()));
+            let mut warns = Vec::new();
+            let scaled = eval_binary_arith_owned("*", aval, yv, &mut warns)?;
+            let add_op = if negate_term { "-" } else { "+" };
+            let comb = eval_binary_arith_owned(add_op, xv, scaled, &mut warns);
+            let res = self.finish_op_with_warns(comb, warns, env_id)?;
+            set_slice_at(
+                &mut stack.local_slots,
+                slot_base.saturating_add(dst_slot.index()),
+                Some(res),
+            );
+        }
+        let _ = dst
+            .and_then(|d| {
+                stack
+                    .local_slots
+                    .get(slot_base.saturating_add(dst_slot.index()))
+                    .cloned()
+                    .flatten()
+                    .map(|v| (d, v))
+            })
+            .map(|(d, v)| set_reg_at(&mut stack.virt_regs, reg_base, d, v));
+        Ok(())
+    }
+
+    /// Executes [`FastRegOp::Elemental`] across all 5 fused vector kernels with S3 `Ops` fallback.
+    ///
+    /// # Arguments
+    /// * `kernel` - Fused [`ElementalKernelOp`].
+    /// * `va` - First operand [`RVal`].
+    /// * `vb` - Second operand [`RVal`].
+    /// * `vc` - Third operand [`RVal`] (unused for `SumSq2`).
+    /// * `cl` - Active [`ClosureVal`].
+    /// * `plan` - Active [`CompiledClosurePlan`].
+    /// * `self_valid` - Mutable self-binding validity cache.
+    ///
+    /// # Returns
+    /// Resulting [`EvalOutput`].
+    ///
+    /// # Errors
+    /// Propagates arithmetic, S3 method, or warning handler errors.
+    #[allow(clippy::too_many_arguments)]
+    fn exec_fast_elemental(
+        &mut self,
+        kernel: ElementalKernelOp,
+        va: RVal,
+        vb: RVal,
+        vc: RVal,
+        cl: &Rc<ClosureVal>,
+        plan: &CompiledClosurePlan,
+        self_valid: &mut bool,
+    ) -> FlowResult {
+        let top = match kernel {
+            ElementalKernelOp::SumSq2 => {
+                if va.is_object() || vb.is_object() {
+                    let a2 = self
+                        .call_builtin("*", vec![(None, va.clone()), (None, va)], cl.env_id)?
+                        .value;
+                    let b2 = self
+                        .call_builtin("*", vec![(None, vb.clone()), (None, vb)], cl.env_id)?
+                        .value;
+                    let out = self.call_builtin("+", vec![(None, a2), (None, b2)], cl.env_id)?;
+                    *self_valid = self.is_self_binding_unchanged(cl, plan);
+                    return Ok(out);
+                }
+                let mut warns = Vec::new();
+                let raw_res = eval_sum_sq2_owned(va, vb, &mut warns);
+                let res = self.finish_op_with_warns(raw_res, warns, cl.env_id)?;
+                return Ok(EvalOutput::vis(res));
+            }
+            ElementalKernelOp::Fma => TernaryF64Op::Fma,
+            ElementalKernelOp::Fms => TernaryF64Op::Fms,
+            ElementalKernelOp::SubAdd => TernaryF64Op::SubAdd,
+            ElementalKernelOp::ScaledMulAdd { scale_bits } => {
+                TernaryF64Op::ScaledMulAdd(scale_bits)
+            }
+        };
+        if va.is_object() || vb.is_object() || vc.is_object() {
+            let out = match top {
+                TernaryF64Op::Fma => {
+                    let p = self
+                        .call_builtin("*", vec![(None, va), (None, vb)], cl.env_id)?
+                        .value;
+                    self.call_builtin("+", vec![(None, p), (None, vc)], cl.env_id)?
+                }
+                TernaryF64Op::Fms => {
+                    let p = self
+                        .call_builtin("*", vec![(None, va), (None, vb)], cl.env_id)?
+                        .value;
+                    self.call_builtin("-", vec![(None, p), (None, vc)], cl.env_id)?
+                }
+                TernaryF64Op::SubAdd => {
+                    let d = self
+                        .call_builtin("-", vec![(None, va), (None, vb)], cl.env_id)?
+                        .value;
+                    self.call_builtin("+", vec![(None, d), (None, vc)], cl.env_id)?
+                }
+                TernaryF64Op::ScaledMulAdd(bits) => {
+                    let sc = RVal::scalar_dbl(RDouble::from_raw_bits(bits));
+                    let sa = self
+                        .call_builtin("*", vec![(None, sc), (None, va)], cl.env_id)?
+                        .value;
+                    let p = self
+                        .call_builtin("*", vec![(None, sa), (None, vb)], cl.env_id)?
+                        .value;
+                    self.call_builtin("+", vec![(None, p), (None, vc)], cl.env_id)?
+                }
+            };
+            *self_valid = self.is_self_binding_unchanged(cl, plan);
+            return Ok(out);
+        }
+        let mut warns = Vec::new();
+        let raw_res = eval_ternary_f64_owned(top, va, vb, vc, &mut warns);
+        let res = self.finish_op_with_warns(raw_res, warns, cl.env_id)?;
+        Ok(EvalOutput::vis(res))
+    }
+
+    /// Executes [`FastRegOp::MandelbrotRecurrenceLoop`] in place when `max_val >= 1` and slot vectors conform.
+    ///
+    /// # Arguments
+    /// * `local_slots` - Frame local slot slab.
+    /// * `slot_base` - Current frame offset in `local_slots`.
+    /// * `payload` - [`MandelbrotLoopPayload`] slot indices and scale bits.
+    /// * `max_val` - Evaluated `max_iter` bound [`RVal`].
+    ///
+    /// # Returns
+    /// `true` when executed in place, `false` to branch to `payload.fallback_pc`.
+    #[allow(clippy::similar_names)]
+    fn exec_mandelbrot_loop_op(
+        &mut self,
+        local_slots: &mut [Option<RVal>],
+        slot_base: usize,
+        payload: &MandelbrotLoopPayload,
+        max_val: &RVal,
+    ) -> bool {
+        let Some(max_i) = literal_finite_i32(max_val) else {
+            return false;
+        };
+        let Ok(trips) = usize::try_from(max_i) else {
+            return false;
+        };
+        if trips == 0 {
+            return false;
+        }
+        let cr_val = local_slots
+            .get(slot_base.saturating_add(payload.cr_slot.index()))
+            .cloned()
+            .flatten()
+            .unwrap_or(RVal::Null);
+        let ci_val = local_slots
+            .get(slot_base.saturating_add(payload.ci_slot.index()))
+            .cloned()
+            .flatten()
+            .unwrap_or(RVal::Null);
+        let mut zr_val = local_slots
+            .get_mut(slot_base.saturating_add(payload.zr_slot.index()))
+            .and_then(Option::take)
+            .unwrap_or(RVal::Null);
+        let mut zi_val = local_slots
+            .get_mut(slot_base.saturating_add(payload.zi_slot.index()))
+            .and_then(Option::take)
+            .unwrap_or(RVal::Null);
+        let ok = eval_mandelbrot_recurrence_in_place(
+            trips,
+            (&mut zr_val, &mut zi_val),
+            (&cr_val, &ci_val),
+            payload.scale_bits,
+            &mut self.cow_copies,
+        );
+        set_slice_at(
+            local_slots,
+            slot_base.saturating_add(payload.zr_slot.index()),
+            Some(zr_val),
+        );
+        set_slice_at(
+            local_slots,
+            slot_base.saturating_add(payload.zi_slot.index()),
+            Some(zi_val),
+        );
+        if ok {
+            set_slice_at(
+                local_slots,
+                slot_base.saturating_add(payload.iv_slot.index()),
+                Some(RVal::scalar_int(RInteger::from_raw_abi(max_i))),
+            );
+        }
+        ok
+    }
+
+    /// Executes [`FastRegOp::CountLeF64`] via streaming SIMD reduction or R builtin fallback.
+    ///
+    /// # Arguments
+    /// * `v_val` - Evaluated vector [`RVal`].
+    /// * `l_val` - Evaluated limit [`RVal`].
+    /// * `masked_non_nan` - `true` when `!is.na(v) & !is.nan(v) & v <= limit`.
+    /// * `cl` - Active [`ClosureVal`].
+    /// * `plan` - Active [`CompiledClosurePlan`].
+    /// * `self_valid` - Mutable self-binding validity cache.
+    ///
+    /// # Returns
+    /// Resulting [`EvalOutput`].
+    ///
+    /// # Errors
+    /// Propagates relational, logical, or `sum` errors from R fallback.
+    #[allow(clippy::similar_names)]
+    fn exec_count_le_f64(
+        &mut self,
+        v_val: RVal,
+        l_val: RVal,
+        masked_non_nan: bool,
+        cl: &Rc<ClosureVal>,
+        plan: &CompiledClosurePlan,
+        self_valid: &mut bool,
+    ) -> FlowResult {
+        if let Some(fast_res) = eval_count_le_f64_fast(&v_val, &l_val, masked_non_nan) {
+            return Ok(EvalOutput::vis(fast_res));
+        }
+        let pred = if masked_non_nan {
+            let na_v = self
+                .call_builtin("is.na", vec![(None, v_val.clone())], cl.env_id)?
+                .value;
+            let not_na = self.call_builtin("!", vec![(None, na_v)], cl.env_id)?.value;
+            let nan_v = self
+                .call_builtin("is.nan", vec![(None, v_val.clone())], cl.env_id)?
+                .value;
+            let not_nan = self
+                .call_builtin("!", vec![(None, nan_v)], cl.env_id)?
+                .value;
+            let m1 = self
+                .call_builtin("&", vec![(None, not_na), (None, not_nan)], cl.env_id)?
+                .value;
+            let le_v = self
+                .call_builtin("<=", vec![(None, v_val), (None, l_val)], cl.env_id)?
+                .value;
+            self.call_builtin("&", vec![(None, m1), (None, le_v)], cl.env_id)?
+                .value
+        } else {
+            self.call_builtin("<=", vec![(None, v_val), (None, l_val)], cl.env_id)?
+                .value
+        };
+        let out = self.call_builtin("sum", vec![(None, pred)], cl.env_id)?;
+        *self_valid = self.is_self_binding_unchanged(cl, plan);
+        Ok(out)
     }
 
     /// Evaluates `base$field` inside a fast-plan execution frame.
@@ -2853,31 +5919,49 @@ impl Vm {
     }
 
     /// Resolves and invokes a dynamic user/local callable from inside [`Self::exec_fast_plan`],
-    /// dispatching fast-plan callees directly or materializing a temporary [`EnvSlot`](crate::vm::EnvSlot)
-    /// + [`CallFrame`] on demand when calling dynamic/NSE closures.
+    /// dispatching fast-plan callees directly or materializing shadow [`EnvSlot`](crate::vm::EnvSlot)
+    /// + [`CallFrame`] records on demand when calling dynamic/NSE closures.
     ///
     /// # Arguments
     /// * `cl` - Active caller [`ClosureVal`].
     /// * `plan` - Active caller [`CompiledClosurePlan`].
-    /// * `slots` - Mutable caller local slots.
+    /// * `stack` - Active [`FastExecStack`] owning current and ancestor self-call frames.
+    /// * `bases` - Active [`FrameBases`] offsets inside `stack`.
     /// * `call_spec` - [`DynamicCallSpec`] call metadata.
-    /// * `caller_env` - Dynamic caller environment id of `cl`.
-    /// * `s3_ctx` - Optional S3 context of `cl`.
+    /// * `caller_env` - Dynamic caller environment id of the root activation.
+    /// * `s3_ctx` - Optional S3 context of the root activation.
     ///
     /// # Returns
     /// Callee [`EvalOutput`].
     ///
     /// # Errors
     /// Propagates lookup, argument-matching, or callee evaluation errors.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn exec_fast_dynamic_call(
         &mut self,
         cl: &Rc<ClosureVal>,
         plan: &CompiledClosurePlan,
-        slots: &mut [Option<RVal>],
+        stack: &mut FastExecStack,
+        bases: FrameBases,
         call_spec: DynamicCallSpec<'_>,
         caller_env: u32,
         s3_ctx: Option<&S3ActiveContext>,
     ) -> FlowResult {
+        let slot_base = bases.slot;
+        sync_unboxed_frame_slots(plan, stack, bases);
+        for sframe in &stack.self_frames.clone() {
+            sync_unboxed_frame_slots(
+                plan,
+                stack,
+                FrameBases {
+                    slot: sframe.prev_slot_base,
+                    f64_r: sframe.prev_f64_base,
+                    i32_r: sframe.prev_i32_base,
+                    sv: sframe.prev_sv_base,
+                },
+            );
+        }
+        let slot_len = plan.slot_names.len();
         let DynamicCallSpec {
             local_callee,
             sym_idx,
@@ -2890,7 +5974,7 @@ impl Vm {
             .unwrap_or_default();
 
         let local_callable = local_callee
-            .and_then(|s| slots.get(s.index()))
+            .and_then(|s| stack.local_slots.get(slot_base.saturating_add(s.index())))
             .and_then(Option::as_ref)
             .filter(|v| matches!(v, RVal::Closure(_) | RVal::Builtin(_)))
             .cloned();
@@ -2899,9 +5983,18 @@ impl Vm {
             None => self.lookup_var(cl.env_id, &fname, true)?,
         };
 
-        // Direct slot-to-slot fast call when `callee` is ALSO an eligible fast-plan closure (or 1-arg S3 generic) and args are pure!
+        // Direct slot-to-slot fast call when `callee` is ALSO an eligible fast-plan closure (or 1-arg S3 generic or non-NSE builtin) and args are pure!
+        let cur_slots = frame_slots(&stack.local_slots, slot_base, slot_len);
+        if let RVal::Builtin(ref bname) = callee
+            && !is_disqualifying_head(bname)
+            && let Some(eval_args) =
+                self.try_eval_pure_fast_args(raw_args, cur_slots, plan, cl.env_id)
+        {
+            return self.call_builtin(bname, eval_args, cl.env_id);
+        }
         if let RVal::Closure(ref target_cl) = callee
-            && let Some(eval_args) = self.try_eval_pure_fast_args(raw_args, slots, plan, cl.env_id)
+            && let Some(eval_args) =
+                self.try_eval_pure_fast_args(raw_args, cur_slots, plan, cl.env_id)
         {
             if let Some(ref sub_plan) = target_cl.fast_plan
                 && self.can_enter_fast_plan(sub_plan, target_cl.env_id)
@@ -2916,18 +6009,47 @@ impl Vm {
             }
         }
 
-        // Materialize caller `slots` into a real `EnvSlot` + `CallFrame` so `parent.frame()`,
-        // `sys.nframe()`, `substitute()`, `missing()`, and `UseMethod()` behave with 100% R fidelity!
+        // Materialize shadow ancestor `SelfCall` frames (if any) + active caller `slots` into real
+        // `EnvSlot` + `CallFrame` entries so `parent.frame()`, `sys.nframe()`, `substitute()`, and
+        // `tryCatch` unwinding behave with 100% R fidelity!
+        let mut materialized_frames: Vec<(usize, u32)> =
+            Vec::with_capacity(stack.self_frames.len().saturating_add(1));
+        let mut prev_caller_env = caller_env;
+        for (depth_idx, sframe) in stack.self_frames.iter().enumerate() {
+            let anc_base = sframe.prev_slot_base;
+            let anc_env = self.alloc_env(Some(cl.env_id));
+            for (idx, name) in plan.slot_names.iter().enumerate() {
+                if let Some(Some(val)) = stack.local_slots.get(anc_base.saturating_add(idx)) {
+                    self.set_var(anc_env, name.clone(), val.clone());
+                }
+            }
+            let anc_caller_num = self
+                .call_stack
+                .iter()
+                .rposition(|f| f.env_id == prev_caller_env)
+                .map_or(0, |pos| pos.saturating_add(1));
+            self.call_stack.push(CallFrame {
+                env_id: anc_env,
+                caller_frame_num: anc_caller_num,
+                func: RVal::Closure(cl.clone()),
+                call_expr: RVal::make_call(sframe.call_expr.clone(), Vec::new()),
+                on_exit: Vec::new(),
+                s3_ctx: (depth_idx == 0).then(|| s3_ctx.cloned()).flatten(),
+            });
+            materialized_frames.push((anc_base, anc_env));
+            prev_caller_env = anc_env;
+        }
+
         let frame_env = self.alloc_env(Some(cl.env_id));
-        for (idx, val_opt) in slots.iter().enumerate() {
-            if let (Some(name), Some(val)) = (plan.slot_names.get(idx), val_opt) {
+        for (idx, name) in plan.slot_names.iter().enumerate() {
+            if let Some(Some(val)) = stack.local_slots.get(slot_base.saturating_add(idx)) {
                 self.set_var(frame_env, name.clone(), val.clone());
             }
         }
         let caller_frame_num = self
             .call_stack
             .iter()
-            .rposition(|f| f.env_id == caller_env)
+            .rposition(|f| f.env_id == prev_caller_env)
             .map_or(0, |pos| pos.saturating_add(1));
         let synth_call = RVal::make_call(RVal::Symbol(fname), raw_args.to_vec());
         self.call_stack.push(CallFrame {
@@ -2936,26 +6058,60 @@ impl Vm {
             func: RVal::Closure(cl.clone()),
             call_expr: synth_call.clone(),
             on_exit: Vec::new(),
-            s3_ctx: s3_ctx.cloned(),
+            s3_ctx: stack
+                .self_frames
+                .is_empty()
+                .then(|| s3_ctx.cloned())
+                .flatten(),
         });
-        let call_res = self.invoke_raw_call(&callee, raw_args, &synth_call, frame_env);
-        let _ = self.call_stack.pop();
+        materialized_frames.push((slot_base, frame_env));
 
-        // Synchronize any bindings mutated via `parent.frame()` / `<<-` back into `slots`!
-        let env_idx = usize::try_from(frame_env).unwrap_or(usize::MAX);
-        for (idx, name) in plan.slot_names.iter().enumerate() {
-            let updated = self
-                .envs
-                .get(env_idx)
-                .and_then(|e| e.bindings.get(name))
-                .and_then(|vs| match vs {
-                    VarSlot::Eager(v) => Some(v.clone()),
-                    VarSlot::Promise { .. } | VarSlot::Missing | VarSlot::Dots(_) => None,
-                });
-            if let Some(v) = updated {
-                let _ = slots.get_mut(idx).map(|s| *s = Some(v));
+        let pin_mark = self.gc_pinned_rvals.len();
+        self.gc_pinned_rvals.extend(
+            stack
+                .virt_regs
+                .iter()
+                .filter(|v| !matches!(v, RVal::Null))
+                .cloned(),
+        );
+        let call_res = self.invoke_raw_call(&callee, raw_args, &synth_call, frame_env);
+        self.gc_pinned_rvals.truncate(pin_mark);
+
+        for _ in 0..materialized_frames.len() {
+            let _ = self.call_stack.pop();
+        }
+
+        // Synchronize any bindings mutated via `parent.frame()` / `<<-` back into `stack.local_slots`!
+        for &(f_base, f_env) in &materialized_frames {
+            let env_idx = usize::try_from(f_env).unwrap_or(usize::MAX);
+            for (idx, name) in plan.slot_names.iter().enumerate() {
+                let updated = self
+                    .envs
+                    .get(env_idx)
+                    .and_then(|e| e.bindings.get(name))
+                    .and_then(|vs| match vs {
+                        VarSlot::Eager(v) => Some(v.clone()),
+                        VarSlot::Promise { .. } | VarSlot::Missing | VarSlot::Dots(_) => None,
+                    });
+                set_slice_at(&mut stack.local_slots, f_base.saturating_add(idx), updated);
             }
         }
+
+        sync_local_slots_to_unboxed(plan, stack, bases);
+        for sframe in &stack.self_frames.clone() {
+            sync_local_slots_to_unboxed(
+                plan,
+                stack,
+                FrameBases {
+                    slot: sframe.prev_slot_base,
+                    f64_r: sframe.prev_f64_base,
+                    i32_r: sframe.prev_i32_base,
+                    sv: sframe.prev_sv_base,
+                },
+            );
+        }
+
+        self.maybe_collect_garbage_with_fast_stack(&call_res, stack);
         call_res
     }
 
@@ -2995,7 +6151,76 @@ impl Vm {
         try_eval_pure_call_arg(expr, self, caller_env).unwrap_or(RVal::Null)
     }
 
-    /// Evaluates `raw_args` without allocating promises when every argument is a literal or local/eager symbol.
+    /// Evaluates a single pure expression (`literal`, `slot`, eager outer variable, or guarded
+    /// untagged arithmetic call) against `slots` without promise or `EnvSlot` allocation.
+    ///
+    /// # Arguments
+    /// * `expr` - Candidate call-site argument expression.
+    /// * `slots` - Active caller local slots.
+    /// * `plan` - Active caller [`CompiledClosurePlan`].
+    /// * `enclosing_env` - Caller closure lexical `env_id`.
+    ///
+    /// # Returns
+    /// `Some(RVal)` when `expr` reduces purely and warning-free, else `None`.
+    fn try_eval_pure_fast_expr(
+        &self,
+        expr: &RVal,
+        slots: &[Option<RVal>],
+        plan: &CompiledClosurePlan,
+        enclosing_env: u32,
+    ) -> Option<RVal> {
+        match expr {
+            RVal::Null
+            | RVal::Atomic(_)
+            | RVal::CompactSeq(..)
+            | RVal::List(_)
+            | RVal::Closure(_)
+            | RVal::Builtin(_)
+            | RVal::Env(_)
+            | RVal::S4(_) => Some(expr.clone()),
+            RVal::Symbol(s) => plan
+                .slot_names
+                .iter()
+                .position(|n| n == s)
+                .and_then(|i| slots.get(i))
+                .and_then(Option::as_ref)
+                .cloned()
+                .or_else(|| {
+                    self.has_eager_var(enclosing_env, s)
+                        .then(|| self.read_eager_var(enclosing_env, s))
+                }),
+            RVal::MissingArg => None,
+            RVal::Call(lc) => {
+                if self.base_guard_epoch != BaseGuardEpoch::INITIAL {
+                    return None;
+                }
+                let op = sym_str(&lc.head);
+                match (op, lc.args.as_slice()) {
+                    ("+" | "-", [(None, a0)]) => {
+                        let v0 = self.try_eval_pure_fast_expr(a0, slots, plan, enclosing_env)?;
+                        if v0.is_object() {
+                            return None;
+                        }
+                        let mut warns = Vec::new();
+                        eval_unary_op(op, &v0, &mut warns).ok()
+                    }
+                    ("+" | "-" | "*" | "/", [(None, a0), (None, a1)]) => {
+                        let lv = self.try_eval_pure_fast_expr(a0, slots, plan, enclosing_env)?;
+                        let rv = self.try_eval_pure_fast_expr(a1, slots, plan, enclosing_env)?;
+                        if lv.is_object() || rv.is_object() {
+                            return None;
+                        }
+                        let mut warns = Vec::new();
+                        let res = eval_binary_arith_owned(op, lv, rv, &mut warns).ok()?;
+                        warns.is_empty().then_some(res)
+                    }
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    /// Evaluates `raw_args` without allocating promises when every argument is pure/eager.
     ///
     /// # Arguments
     /// * `raw_args` - Raw `(tag, expr)` pairs.
@@ -3014,32 +6239,7 @@ impl Vm {
     ) -> Option<Vec<(Option<String>, RVal)>> {
         let mut out = Vec::with_capacity(raw_args.len());
         for (tag, expr) in raw_args {
-            let val = match expr {
-                RVal::Null
-                | RVal::Atomic(_)
-                | RVal::CompactSeq(..)
-                | RVal::List(_)
-                | RVal::Closure(_)
-                | RVal::Builtin(_)
-                | RVal::Env(_)
-                | RVal::S4(_) => expr.clone(),
-                RVal::Symbol(s) => {
-                    if let Some(v) = plan
-                        .slot_names
-                        .iter()
-                        .position(|n| n == s)
-                        .and_then(|i| slots.get(i))
-                        .and_then(Option::as_ref)
-                    {
-                        v.clone()
-                    } else if self.has_eager_var(enclosing_env, s) {
-                        self.read_eager_var(enclosing_env, s)
-                    } else {
-                        return None;
-                    }
-                }
-                RVal::MissingArg | RVal::Call(_) => return None,
-            };
+            let val = self.try_eval_pure_fast_expr(expr, slots, plan, enclosing_env)?;
             out.push((tag.clone(), val));
         }
         Some(out)
@@ -3055,6 +6255,957 @@ struct DynamicCallSpec<'a> {
     sym_idx: u16,
     /// Raw unevaluated `(optional_tag, expr)` call arguments.
     raw_args: &'a [(Option<String>, RVal)],
+}
+
+/// Base offsets of the active closure frame inside [`FastExecStack`].
+#[derive(Clone, Copy)]
+struct FrameBases {
+    /// Base offset in `local_slots`.
+    slot: usize,
+    /// Base offset in `f64_regs`.
+    f64_r: usize,
+    /// Base offset in `i32_regs`.
+    i32_r: usize,
+    /// Base offset in `small_vecs`.
+    sv: usize,
+}
+
+/// Evaluates `plan.entry_f64_formals` once per activation frame, populating `f64_regs` + `bool_regs`.
+///
+/// # Arguments
+/// * `plan` - Active [`CompiledClosurePlan`].
+/// * `stack` - Mutable [`FastExecStack`].
+/// * `slot_base` - Frame base in `local_slots`.
+/// * `f64_base` - Frame base in `f64_regs`.
+/// * `bool_base` - Frame base in `bool_regs`.
+fn populate_entry_f64_formals(
+    plan: &CompiledClosurePlan,
+    stack: &mut FastExecStack,
+    slot_base: usize,
+    f64_base: usize,
+    bool_base: usize,
+) {
+    for &(fslot, freg, breg) in &plan.entry_f64_formals {
+        let unboxed = stack
+            .local_slots
+            .get(slot_base.saturating_add(fslot.index()))
+            .and_then(Option::as_ref)
+            .and_then(|v| {
+                literal_scalar_f64(v)
+                    .map(|d| f64::from_bits(d.to_bits()))
+                    .or_else(|| literal_finite_i32(v).map(f64::from))
+            });
+        let ok = if let Some(val) = unboxed {
+            set_slice_at(
+                &mut stack.f64_regs,
+                f64_base.saturating_add(freg.index()),
+                val,
+            );
+            true
+        } else {
+            false
+        };
+        set_slice_at(
+            &mut stack.bool_regs,
+            bool_base.saturating_add(breg.index()),
+            ok,
+        );
+    }
+}
+
+/// Spills all active inline [`SmallF64Slot`] entries into `stack.local_slots` and sets `len = 0`.
+///
+/// # Arguments
+/// * `plan` - Active [`CompiledClosurePlan`].
+/// * `stack` - Mutable [`FastExecStack`].
+/// * `slot_base` - Frame base in `local_slots`.
+/// * `sv_base` - Frame base in `small_vecs`.
+fn spill_small_vecs_to_local_slots(
+    plan: &CompiledClosurePlan,
+    stack: &mut FastExecStack,
+    slot_base: usize,
+    sv_base: usize,
+) {
+    for &(slot, sync_kind) in &plan.slot_unboxed_sync {
+        if let UnboxedSlotSync::SmallVec(sv) = sync_kind
+            && let Some(rval) = stack
+                .small_vecs
+                .get_mut(sv_base.saturating_add(sv.index()))
+                .and_then(|sv_s| {
+                    let v = sv_s.to_rval()?;
+                    sv_s.len = 0;
+                    Some(v)
+                })
+        {
+            set_slice_at(
+                &mut stack.local_slots,
+                slot_base.saturating_add(slot.index()),
+                Some(rval),
+            );
+        }
+    }
+}
+
+/// Materializes unboxed `f64` / `i32` / `SmallVec` slots into `stack.local_slots` before a dynamic call.
+///
+/// # Arguments
+/// * `plan` - Active [`CompiledClosurePlan`].
+/// * `stack` - Mutable [`FastExecStack`].
+/// * `bases` - Frame [`FrameBases`].
+fn sync_unboxed_frame_slots(
+    plan: &CompiledClosurePlan,
+    stack: &mut FastExecStack,
+    bases: FrameBases,
+) {
+    for &(slot, sync_kind) in &plan.slot_unboxed_sync {
+        let boxed = match sync_kind {
+            UnboxedSlotSync::F64(freg) => {
+                let v = stack
+                    .f64_regs
+                    .get(bases.f64_r.saturating_add(freg.index()))
+                    .copied()
+                    .unwrap_or(0.0);
+                Some(RVal::scalar_dbl(RDouble::from_raw_bits(v.to_bits())))
+            }
+            UnboxedSlotSync::I32(ireg) => {
+                let v = stack
+                    .i32_regs
+                    .get(bases.i32_r.saturating_add(ireg.index()))
+                    .copied()
+                    .unwrap_or(i32::MIN);
+                Some(RVal::scalar_int(
+                    RInteger::from_finite_i32(v).unwrap_or(RInteger::NA),
+                ))
+            }
+            UnboxedSlotSync::SmallVec(sv) => stack
+                .small_vecs
+                .get(bases.sv.saturating_add(sv.index()))
+                .and_then(SmallF64Slot::to_rval),
+        };
+        if let Some(v) = boxed {
+            set_slice_at(
+                &mut stack.local_slots,
+                bases.slot.saturating_add(slot.index()),
+                Some(v),
+            );
+        }
+    }
+}
+
+/// Copies any `parent.frame()`-mutated local slots back into `f64_regs`, `i32_regs`, or `small_vecs`.
+///
+/// # Arguments
+/// * `plan` - Active [`CompiledClosurePlan`].
+/// * `stack` - Mutable [`FastExecStack`].
+/// * `bases` - Frame [`FrameBases`].
+fn sync_local_slots_to_unboxed(
+    plan: &CompiledClosurePlan,
+    stack: &mut FastExecStack,
+    bases: FrameBases,
+) {
+    for &(slot, sync_kind) in &plan.slot_unboxed_sync {
+        let slot_val = stack
+            .local_slots
+            .get(bases.slot.saturating_add(slot.index()))
+            .and_then(Option::as_ref);
+        match sync_kind {
+            UnboxedSlotSync::F64(freg) => {
+                if let Some(rd) = slot_val.and_then(literal_scalar_f64) {
+                    set_slice_at(
+                        &mut stack.f64_regs,
+                        bases.f64_r.saturating_add(freg.index()),
+                        f64::from_bits(rd.to_bits()),
+                    );
+                }
+            }
+            UnboxedSlotSync::I32(ireg) => {
+                if let Some(ri) = slot_val.and_then(literal_finite_i32) {
+                    set_slice_at(
+                        &mut stack.i32_regs,
+                        bases.i32_r.saturating_add(ireg.index()),
+                        ri,
+                    );
+                }
+            }
+            UnboxedSlotSync::SmallVec(sv) => {
+                let next_sv = if let Some(RVal::Atomic(vb)) = slot_val
+                    && vb.attrs.is_completely_empty()
+                    && let AtomicStorage::Double(ds) = &vb.storage
+                    && !ds.is_empty()
+                    && ds.len() <= crate::fast_scalar::MAX_SMALL_F64_VEC_LEN
+                {
+                    let mut s = SmallF64Slot {
+                        lanes: [0.0; crate::fast_scalar::MAX_SMALL_F64_VEC_LEN],
+                        len: u8::try_from(ds.len()).unwrap_or(0),
+                    };
+                    for (dst, src) in s.lanes.iter_mut().zip(ds.iter()) {
+                        *dst = f64::from_bits(src.to_bits());
+                    }
+                    s
+                } else {
+                    SmallF64Slot::default()
+                };
+                set_slice_at(
+                    &mut stack.small_vecs,
+                    bases.sv.saturating_add(sv.index()),
+                    next_sv,
+                );
+            }
+        }
+    }
+}
+
+/// Returns `true` if `expr` contains `break`, `next`, or `return` inside its subtree.
+///
+/// # Arguments
+/// * `expr` - Candidate loop body expression.
+///
+/// # Returns
+/// `true` when unrolling must be skipped to preserve loop control-transfer targets.
+fn expr_has_loop_transfer(expr: &RVal) -> bool {
+    let RVal::Call(lc) = expr else {
+        return false;
+    };
+    let head = sym_str(&lc.head);
+    if matches!(head, "break" | "next" | "return") {
+        return true;
+    }
+    lc.args.iter().any(|(_, a)| expr_has_loop_transfer(a))
+}
+
+/// Returns the argument slice of `expr` (after stripping parentheses) when `expr` is an [`RVal::Call`].
+///
+/// # Arguments
+/// * `expr` - Candidate call expression.
+///
+/// # Returns
+/// Slice of `(Option<String>, RVal)` arguments, or `&[]`.
+#[must_use]
+pub fn call_args_slice(expr: &RVal) -> &[(Option<String>, RVal)] {
+    if let RVal::Call(lc) = unwrap_parens(expr) {
+        &lc.args
+    } else {
+        &[]
+    }
+}
+
+/// Matches a 1-argument untagged call `op(a0)` (stripping outer `(` wrappers).
+///
+/// # Arguments
+/// * `expr` - Candidate unary call expression.
+/// * `op` - Required operator or function head symbol.
+///
+/// # Returns
+/// `Some(a0)` when matched, otherwise `None`.
+fn as_unary_call<'a>(expr: &'a RVal, op: &str) -> Option<&'a RVal> {
+    let RVal::Call(lc) = unwrap_parens(expr) else {
+        return None;
+    };
+    if sym_str(&lc.head) != op {
+        return None;
+    }
+    let [(None, a0)] = lc.args.as_slice() else {
+        return None;
+    };
+    Some(a0)
+}
+
+/// Matches a 2-argument untagged call `op(a0, a1)` (stripping outer `(` wrappers).
+///
+/// # Arguments
+/// * `expr` - Candidate binary call expression.
+/// * `op` - Required operator or function head symbol.
+///
+/// # Returns
+/// `Some((a0, a1))` when matched, otherwise `None`.
+fn as_binary_call<'a>(expr: &'a RVal, op: &str) -> Option<(&'a RVal, &'a RVal)> {
+    let RVal::Call(lc) = unwrap_parens(expr) else {
+        return None;
+    };
+    if sym_str(&lc.head) != op {
+        return None;
+    }
+    let [(None, a0), (None, a1)] = lc.args.as_slice() else {
+        return None;
+    };
+    Some((a0, a1))
+}
+
+/// Matches `(a * a + b * b) + c * c` returning `Some((a, b, c))`.
+///
+/// # Arguments
+/// * `expr` - Candidate sum-of-3-squares expression.
+///
+/// # Returns
+/// `Some((a, b, c))` when matched.
+fn extract_sum_sq3_exprs(expr: &RVal) -> Option<(&RVal, &RVal, &RVal)> {
+    let (ab_sum, c_sq) = as_binary_call(expr, "+")?;
+    let (a_sq, b_sq) = as_binary_call(ab_sum, "+")?;
+    Some((
+        extract_self_square(a_sq)?,
+        extract_self_square(b_sq)?,
+        extract_self_square(c_sq)?,
+    ))
+}
+
+/// Matches `x * x` returning `Some(x)`.
+///
+/// # Arguments
+/// * `expr` - Candidate square expression.
+///
+/// # Returns
+/// `Some(x)` when `expr` is `x * x`.
+fn extract_self_square(expr: &RVal) -> Option<&RVal> {
+    let (l, r) = as_binary_call(expr, "*")?;
+    (l == r).then_some(l)
+}
+
+/// Matches `(r * sqrt(r))` or `r * sqrt(r)` returning `Some(r)`.
+///
+/// # Arguments
+/// * `expr` - Candidate denominator expression.
+///
+/// # Returns
+/// `Some(r)` when matched.
+fn extract_r_times_sqrt_r(expr: &RVal) -> Option<&RVal> {
+    let (r_e, sq_call) = as_binary_call(expr, "*")?;
+    let sq_arg = as_unary_call(sq_call, "sqrt")?;
+    (r_e == sq_arg).then_some(r_e)
+}
+
+/// Evaluates a compile-time `i32` bound expression (`lit`, unrolled `iv` slot, or `iv +/- lit`).
+///
+/// # Arguments
+/// * `expr` - Candidate integer bound expression.
+/// * `slot_names` - Ordered local slot names.
+/// * `const_bindings` - Active unrolled induction-variable constant bindings.
+///
+/// # Returns
+/// `Some(i32)` when statically constant and finite (`!= i32::MIN`).
+#[must_use]
+pub fn eval_compile_time_i32_expr(
+    expr: &RVal,
+    slot_names: &[String],
+    const_bindings: &std::collections::BTreeMap<LocalSlotIdx, i32>,
+) -> Option<i32> {
+    let expr = unwrap_parens(expr);
+    if let Some(lit) = literal_finite_i32(expr) {
+        return Some(lit);
+    }
+    if let RVal::Symbol(s) = expr {
+        let pos = slot_names.iter().position(|n| n == s)?;
+        let slot = u16::try_from(pos).ok().map(LocalSlotIdx::from_raw)?;
+        return const_bindings.get(&slot).copied();
+    }
+    let (is_sub, a0, a1) = if let Some((l, r)) = as_binary_call(expr, "+") {
+        (false, l, r)
+    } else if let Some((l, r)) = as_binary_call(expr, "-") {
+        (true, l, r)
+    } else {
+        return None;
+    };
+    let va = eval_compile_time_i32_expr(a0, slot_names, const_bindings)?;
+    let vb = eval_compile_time_i32_expr(a1, slot_names, const_bindings)?;
+    let out = if is_sub {
+        va.checked_sub(vb)?
+    } else {
+        va.checked_add(vb)?
+    };
+    (out != i32::MIN).then_some(out)
+}
+
+/// Rewrites the destination register of an unboxed `f64`-producing instruction from `old_dst` to `new_dst`.
+///
+/// # Arguments
+/// * `op` - Last emitted [`FastRegOp`].
+/// * `old_dst` - Temporary destination register to replace.
+/// * `new_dst` - Target slot `f64` register.
+///
+/// # Returns
+/// `true` when `op` wrote `old_dst` and was updated in place.
+pub fn rewrite_f64_dst(op: &mut FastRegOp, old_dst: F64RegIdx, new_dst: F64RegIdx) -> bool {
+    let dst_slot = match op {
+        FastRegOp::LoadConstF64 { dst, .. }
+        | FastRegOp::F64UnaryNeg { dst, .. }
+        | FastRegOp::F64Arith { dst, .. }
+        | FastRegOp::F64Fma { dst, .. }
+        | FastRegOp::F64Math1 { dst, .. }
+        | FastRegOp::F64SumSq3Eps { dst, .. }
+        | FastRegOp::F64InvR3 { dst, .. }
+        | FastRegOp::VecGetF64ByI32 { dst, .. }
+        | FastRegOp::VecSubPairF64 { dst, .. } => Some(dst),
+        FastRegOp::LoadConst { .. }
+        | FastRegOp::MoveReg { .. }
+        | FastRegOp::LoadLocal { .. }
+        | FastRegOp::TakeLocal { .. }
+        | FastRegOp::LoadFree { .. }
+        | FastRegOp::StoreLocal { .. }
+        | FastRegOp::Unary { .. }
+        | FastRegOp::BinArith { .. }
+        | FastRegOp::Elemental { .. }
+        | FastRegOp::Cmp { .. }
+        | FastRegOp::VecLogic { .. }
+        | FastRegOp::Colon { .. }
+        | FastRegOp::Subset1D { .. }
+        | FastRegOp::SubassignLocal1D { .. }
+        | FastRegOp::Dollar { .. }
+        | FastRegOp::Jump { .. }
+        | FastRegOp::JumpIfFalse { .. }
+        | FastRegOp::JumpIfNotCmp { .. }
+        | FastRegOp::ShortCircuitJump { .. }
+        | FastRegOp::ShortCircuitCombine { .. }
+        | FastRegOp::ForRangeInit { .. }
+        | FastRegOp::ForRangeStep { .. }
+        | FastRegOp::ForRangePop { .. }
+        | FastRegOp::CallBuiltin { .. }
+        | FastRegOp::CallDynamic { .. }
+        | FastRegOp::CallNativeKernel { .. }
+        | FastRegOp::MandelbrotRecurrenceLoop { .. }
+        | FastRegOp::CountLeF64 { .. }
+        | FastRegOp::SelfCall { .. }
+        | FastRegOp::TailSelfCall { .. }
+        | FastRegOp::Return { .. }
+        | FastRegOp::LoadConstI32 { .. }
+        | FastRegOp::MoveF64 { .. }
+        | FastRegOp::MoveI32 { .. }
+        | FastRegOp::I32AddImm { .. }
+        | FastRegOp::ForIntRangeInit { .. }
+        | FastRegOp::ForIntRangeStep { .. }
+        | FastRegOp::BoxF64 { .. }
+        | FastRegOp::BoxI32 { .. }
+        | FastRegOp::BoxSmallF64Vec { .. }
+        | FastRegOp::UnboxF64Guard { .. }
+        | FastRegOp::ResetZeroSmallF64Vec { .. }
+        | FastRegOp::ConstructSmallF64Vec { .. }
+        | FastRegOp::VecSetF64ByI32InPlace { .. }
+        | FastRegOp::VecAddScaledProdInPlace { .. }
+        | FastRegOp::SmallF64AxpyLocal { .. } => None,
+    };
+    if let Some(dst) = dst_slot
+        && *dst == old_dst
+    {
+        *dst = new_dst;
+        true
+    } else {
+        false
+    }
+}
+
+/// Frame slice offsets passed into [`Vm::exec_unboxed_burst`].
+#[derive(Clone, Copy)]
+struct BurstFrameWindow {
+    /// Base offset in `local_slots`.
+    slot_base: usize,
+    /// Slot count in `local_slots`.
+    slot_len: usize,
+    /// Base offset in `virt_regs`.
+    reg_base: usize,
+    /// Base offset in `f64_regs`.
+    f64_base: usize,
+    /// Register count in `f64_regs`.
+    f64_len: usize,
+    /// Base offset in `i32_regs`.
+    i32_base: usize,
+    /// Register count in `i32_regs`.
+    i32_len: usize,
+    /// Base offset in `bool_regs`.
+    bool_base: usize,
+    /// Register count in `bool_regs`.
+    bool_len: usize,
+    /// Base offset in `small_vecs`.
+    sv_base: usize,
+    /// Slot count in `small_vecs`.
+    sv_len: usize,
+}
+
+/// Disjoint `noalias` frame register slices pinned during [`run_unboxed_slice_loop`].
+struct UnboxedFrameSlices<'a> {
+    /// Unboxed `f64` register slice (`0..f64_len`).
+    floats: &'a mut [f64],
+    /// Unboxed `i32` register slice (`0..i32_len`).
+    ints: &'a mut [i32],
+    /// Unboxed `bool` guard register slice (`0..bool_len`).
+    bools: &'a [bool],
+    /// Inline small-vector slot slice (`0..sv_len`).
+    vecs: &'a mut [SmallF64Slot],
+}
+
+/// Termination reason returned by [`run_unboxed_slice_loop`].
+enum BurstStop {
+    /// Exits burst at `usize` (next opcode requires boxed/VM state or loop ended).
+    Done(
+        /// Resume PC in `exec_fast_plan_on_stack`.
+        usize,
+    ),
+    /// `F64InvR3` encountered non-positive or `NA`/`NaN` input.
+    InvR3Slow {
+        /// Destination `f64` register.
+        dst: F64RegIdx,
+        /// Input `f64` value.
+        vr: f64,
+        /// Instruction PC after `F64InvR3`.
+        resume_pc: usize,
+    },
+    /// `VecSubPairF64` encountered a spilled `SmallF64Slot`.
+    VecSubPairSpilled {
+        /// Destination `f64` register.
+        dst: F64RegIdx,
+        /// Fallback local slot.
+        base_slot: LocalSlotIdx,
+        /// First 1-based index.
+        ia: i32,
+        /// Second 1-based index.
+        ib: i32,
+        /// Instruction PC after `VecSubPairF64`.
+        resume_pc: usize,
+    },
+    /// `VecAddScaledProdInPlace` encountered a spilled `SmallF64Slot`.
+    ScaledProdSpilled {
+        /// Target local slot.
+        slot: LocalSlotIdx,
+        /// Target 1-based index.
+        i_1: i32,
+        /// Multiplier local slot.
+        m_slot: LocalSlotIdx,
+        /// Multiplier `SmallVecSlotIdx`.
+        m_sv: SmallVecSlotIdx,
+        /// Multiplier 1-based index.
+        mi_1: i32,
+        /// First scalar factor.
+        va: f64,
+        /// Second scalar factor.
+        vb: f64,
+        /// Whether to subtract term.
+        negate: bool,
+        /// Instruction PC after `VecAddScaledProdInPlace`.
+        resume_pc: usize,
+    },
+    /// `SmallF64AxpyLocal`'s entry formal guard evaluated to `false`.
+    AxpyGuardFailed {
+        /// Cold fallback target PC.
+        deopt_pc: usize,
+    },
+    /// `SmallF64AxpyLocal` needs boxed output register materialization or spilled fallback.
+    AxpyBoxedOrSpilled {
+        /// Destination local slot.
+        dst_slot: LocalSlotIdx,
+        /// Destination inline small-vector slot.
+        dst_sv: SmallVecSlotIdx,
+        /// Base vector local slot.
+        x_slot: LocalSlotIdx,
+        /// Scaled vector local slot.
+        y_slot: LocalSlotIdx,
+        /// Scalar multiplier.
+        av: f64,
+        /// Whether to subtract term.
+        negate_term: bool,
+        /// Optional boxed output register.
+        dst: Option<RegIdx>,
+        /// Whether inline AXPY already succeeded.
+        inline_ok: bool,
+        /// Instruction PC after `SmallF64AxpyLocal`.
+        resume_pc: usize,
+    },
+}
+
+/// Tight slice-pinned inner interpreter loop executing unboxed scalar and inline `SmallF64Slot`
+/// bursts without `&mut Vm` aliasing.
+///
+/// # Arguments
+/// * `ops` - Instruction stream.
+/// * `slices` - Disjoint [`UnboxedFrameSlices`].
+/// * `for_stack` - Active `for` iterator stack.
+/// * `start_pc` - Initial instruction offset.
+/// * `last_vis` - Mutable visibility flag.
+///
+/// # Returns
+/// [`BurstStop`] describing how to resume in [`Vm::exec_unboxed_burst`].
+#[allow(clippy::too_many_lines)]
+fn run_unboxed_slice_loop(
+    ops: &[FastRegOp],
+    slices: UnboxedFrameSlices<'_>,
+    for_stack: &mut [ForIterState],
+    start_pc: usize,
+    last_vis: &mut bool,
+) -> BurstStop {
+    let UnboxedFrameSlices {
+        floats: f64_s,
+        ints: i32_s,
+        bools: bool_s,
+        vecs: sv_s,
+    } = slices;
+    let mut pc = start_pc;
+    while let Some(op) = ops.get(pc) {
+        let next_pc = pc.saturating_add(1);
+        match op {
+            FastRegOp::LoadConstF64 { dst, bits } => {
+                set_slice_at(f64_s, dst.index(), f64::from_bits(*bits));
+                pc = next_pc;
+            }
+            FastRegOp::LoadConstI32 { dst, raw } => {
+                set_slice_at(i32_s, dst.index(), *raw);
+                pc = next_pc;
+            }
+            FastRegOp::MoveF64 { dst, src } => {
+                let v = f64_s.get(src.index()).copied().unwrap_or(0.0);
+                set_slice_at(f64_s, dst.index(), v);
+                pc = next_pc;
+            }
+            FastRegOp::MoveI32 { dst, src } => {
+                let v = i32_s.get(src.index()).copied().unwrap_or(0);
+                set_slice_at(i32_s, dst.index(), v);
+                pc = next_pc;
+            }
+            FastRegOp::F64UnaryNeg { dst, src } => {
+                let v = f64_s.get(src.index()).copied().unwrap_or(0.0);
+                set_slice_at(f64_s, dst.index(), eval_unboxed_f64_neg(v));
+                pc = next_pc;
+            }
+            FastRegOp::F64Fma { dst, a, b, c } => {
+                let va = f64_s.get(a.index()).copied().unwrap_or(0.0);
+                let vb = f64_s.get(b.index()).copied().unwrap_or(0.0);
+                let vc = f64_s.get(c.index()).copied().unwrap_or(0.0);
+                set_slice_at(f64_s, dst.index(), eval_unboxed_f64_fma(va, vb, vc));
+                pc = next_pc;
+            }
+            FastRegOp::F64SumSq3Eps {
+                dst,
+                a,
+                b,
+                c,
+                eps_bits,
+            } => {
+                let va = f64_s.get(a.index()).copied().unwrap_or(0.0);
+                let vb = f64_s.get(b.index()).copied().unwrap_or(0.0);
+                let vc = f64_s.get(c.index()).copied().unwrap_or(0.0);
+                let res = eval_unboxed_sum_sq3_eps(va, vb, vc, f64::from_bits(*eps_bits));
+                set_slice_at(f64_s, dst.index(), res);
+                pc = next_pc;
+            }
+            FastRegOp::F64InvR3 { dst, src } => {
+                let vr = f64_s.get(src.index()).copied().unwrap_or(0.0);
+                if vr > 0.0 {
+                    set_slice_at(f64_s, dst.index(), 1.0 / (vr * vr.sqrt()));
+                    pc = next_pc;
+                } else {
+                    return BurstStop::InvR3Slow {
+                        dst: *dst,
+                        vr,
+                        resume_pc: next_pc,
+                    };
+                }
+            }
+            FastRegOp::ResetZeroSmallF64Vec { sv, len } => {
+                let _ = sv_s.get_mut(sv.index()).map(|sv_slot| {
+                    if *len == 3 {
+                        let [d0, d1, d2, ..] = &mut sv_slot.lanes;
+                        *d0 = 0.0;
+                        *d1 = 0.0;
+                        *d2 = 0.0;
+                    } else {
+                        for lane in sv_slot.lanes.iter_mut().take(usize::from(*len)) {
+                            *lane = 0.0;
+                        }
+                    }
+                    sv_slot.len = *len;
+                });
+                *last_vis = false;
+                pc = next_pc;
+            }
+            FastRegOp::VecSubPairF64 {
+                dst,
+                base_slot,
+                sv,
+                idx_a,
+                idx_b,
+            } => {
+                let ia = i32_s.get(idx_a.index()).copied().unwrap_or(i32::MIN);
+                let ib = i32_s.get(idx_b.index()).copied().unwrap_or(i32::MIN);
+                let pair = sv_s.get(sv.index()).and_then(|sv_slot| {
+                    read_inline_small_vec_f64(sv_slot, ia)
+                        .zip(read_inline_small_vec_f64(sv_slot, ib))
+                });
+                if let Some((va, vb)) = pair {
+                    set_slice_at(f64_s, dst.index(), eval_unboxed_f64_sub(va, vb));
+                    pc = next_pc;
+                } else {
+                    return BurstStop::VecSubPairSpilled {
+                        dst: *dst,
+                        base_slot: *base_slot,
+                        ia,
+                        ib,
+                        resume_pc: next_pc,
+                    };
+                }
+            }
+            FastRegOp::VecAddScaledProdInPlace {
+                slot,
+                sv,
+                idx,
+                m_slot,
+                m_sv,
+                m_idx,
+                a,
+                b,
+                negate,
+            } => {
+                let i_1 = i32_s.get(idx.index()).copied().unwrap_or(i32::MIN);
+                let mi_1 = i32_s.get(m_idx.index()).copied().unwrap_or(i32::MIN);
+                let va = f64_s.get(a.index()).copied().unwrap_or(0.0);
+                let vb = f64_s.get(b.index()).copied().unwrap_or(0.0);
+                let inline_done = sv_s
+                    .get(m_sv.index())
+                    .and_then(|ms| read_inline_small_vec_f64(ms, mi_1))
+                    .and_then(|m_val| {
+                        sv_s.get_mut(sv.index()).and_then(|sv_slot| {
+                            let cur = read_inline_small_vec_f64(sv_slot, i_1)?;
+                            let next = eval_unboxed_scaled_prod_acc(cur, m_val, va, vb, *negate);
+                            write_inline_small_vec_f64(sv_slot, i_1, next).then_some(())
+                        })
+                    })
+                    .is_some();
+                *last_vis = false;
+                if inline_done {
+                    pc = next_pc;
+                } else {
+                    return BurstStop::ScaledProdSpilled {
+                        slot: *slot,
+                        i_1,
+                        m_slot: *m_slot,
+                        m_sv: *m_sv,
+                        mi_1,
+                        va,
+                        vb,
+                        negate: *negate,
+                        resume_pc: next_pc,
+                    };
+                }
+            }
+            FastRegOp::SmallF64AxpyLocal {
+                dst_slot,
+                dst_sv,
+                x_slot,
+                x_sv,
+                alpha,
+                y_slot,
+                y_sv,
+                negate_term,
+                guard_bool,
+                dst,
+            } => {
+                if let Some((breg, deopt_pc)) = guard_bool
+                    && !bool_s.get(breg.index()).copied().unwrap_or(false)
+                {
+                    return BurstStop::AxpyGuardFailed {
+                        deopt_pc: usize::try_from(*deopt_pc).unwrap_or(0),
+                    };
+                }
+                let av = f64_s.get(alpha.index()).copied().unwrap_or(0.0);
+                let inline_ok =
+                    exec_inline_small_axpy(sv_s, *dst_sv, *x_sv, av, *y_sv, *negate_term);
+                *last_vis = false;
+                if inline_ok && dst.is_none() {
+                    pc = next_pc;
+                } else {
+                    return BurstStop::AxpyBoxedOrSpilled {
+                        dst_slot: *dst_slot,
+                        dst_sv: *dst_sv,
+                        x_slot: *x_slot,
+                        y_slot: *y_slot,
+                        av,
+                        negate_term: *negate_term,
+                        dst: *dst,
+                        inline_ok,
+                        resume_pc: next_pc,
+                    };
+                }
+            }
+            FastRegOp::Jump { target_pc } => {
+                pc = usize::try_from(*target_pc).unwrap_or(0);
+            }
+            FastRegOp::ForRangeStep {
+                write_var: false,
+                body_pc,
+                ..
+            } => {
+                if let Some(ForIterState::Compact { seq, idx, .. }) = for_stack.last_mut()
+                    && *idx < seq.len
+                {
+                    *idx = idx.saturating_add(1);
+                    pc = usize::try_from(*body_pc).unwrap_or(0);
+                } else {
+                    return BurstStop::Done(pc);
+                }
+            }
+            FastRegOp::LoadConst { .. }
+            | FastRegOp::MoveReg { .. }
+            | FastRegOp::LoadLocal { .. }
+            | FastRegOp::TakeLocal { .. }
+            | FastRegOp::LoadFree { .. }
+            | FastRegOp::StoreLocal { .. }
+            | FastRegOp::Unary { .. }
+            | FastRegOp::BinArith { .. }
+            | FastRegOp::Elemental { .. }
+            | FastRegOp::Cmp { .. }
+            | FastRegOp::VecLogic { .. }
+            | FastRegOp::Colon { .. }
+            | FastRegOp::Subset1D { .. }
+            | FastRegOp::SubassignLocal1D { .. }
+            | FastRegOp::Dollar { .. }
+            | FastRegOp::JumpIfFalse { .. }
+            | FastRegOp::JumpIfNotCmp { .. }
+            | FastRegOp::ShortCircuitJump { .. }
+            | FastRegOp::ShortCircuitCombine { .. }
+            | FastRegOp::ForRangeInit { .. }
+            | FastRegOp::ForRangeStep {
+                write_var: true, ..
+            }
+            | FastRegOp::ForRangePop { .. }
+            | FastRegOp::CallBuiltin { .. }
+            | FastRegOp::CallDynamic { .. }
+            | FastRegOp::CallNativeKernel { .. }
+            | FastRegOp::MandelbrotRecurrenceLoop { .. }
+            | FastRegOp::CountLeF64 { .. }
+            | FastRegOp::SelfCall { .. }
+            | FastRegOp::TailSelfCall { .. }
+            | FastRegOp::Return { .. }
+            | FastRegOp::F64Arith { .. }
+            | FastRegOp::F64Math1 { .. }
+            | FastRegOp::I32AddImm { .. }
+            | FastRegOp::ForIntRangeInit { .. }
+            | FastRegOp::ForIntRangeStep { .. }
+            | FastRegOp::BoxF64 { .. }
+            | FastRegOp::BoxI32 { .. }
+            | FastRegOp::BoxSmallF64Vec { .. }
+            | FastRegOp::UnboxF64Guard { .. }
+            | FastRegOp::ConstructSmallF64Vec { .. }
+            | FastRegOp::VecGetF64ByI32 { .. }
+            | FastRegOp::VecSetF64ByI32InPlace { .. } => return BurstStop::Done(pc),
+        }
+    }
+    BurstStop::Done(pc)
+}
+
+/// Matches `sum(v <= lim)` or `sum(!is.na(v) & !is.nan(v) & v <= lim)` returning `(v_expr, lim_expr, masked_non_nan)`.
+///
+/// # Arguments
+/// * `arg` - Single argument expression passed to `sum(...)`.
+///
+/// # Returns
+/// `Some((v_expr, lim_expr, masked_non_nan))` when matched.
+#[allow(clippy::similar_names)]
+fn match_count_le_sum_arg(arg: &RVal) -> Option<(&RVal, &RVal, bool)> {
+    if let Some((v_e, lim_e)) = as_binary_call(arg, "<=") {
+        return Some((v_e, lim_e, false));
+    }
+    let (lhs_and, rhs_le) = as_binary_call(arg, "&")?;
+    let (not_na, not_nan) = as_binary_call(lhs_and, "&")?;
+    let na_call = as_unary_call(not_na, "!")?;
+    let nan_call = as_unary_call(not_nan, "!")?;
+    let v0 = as_unary_call(na_call, "is.na")?;
+    let v1 = as_unary_call(nan_call, "is.nan")?;
+    let (v2, lim_e) = as_binary_call(rhs_le, "<=")?;
+    if let (RVal::Symbol(s0), RVal::Symbol(s1), RVal::Symbol(s2)) = (v0, v1, v2)
+        && s0 == s1
+        && s1 == s2
+    {
+        return Some((v2, lim_e, true));
+    }
+    None
+}
+
+/// Matches a 4-statement coupled Mandelbrot loop body returning `(zr, zi, zr2, zi2, cr, ci, scale_bits)`.
+///
+/// # Arguments
+/// * `vname` - Enclosing `for` induction variable symbol.
+/// * `body_e` - Candidate `{ s1; s2; s3; s4 }` loop body.
+///
+/// # Returns
+/// `Some((zr, zi, zr2, zi2, cr, ci, scale_bits))` when all 4 recurrence assignments match.
+#[allow(clippy::similar_names)]
+fn match_mandelbrot_body<'a>(
+    vname: &str,
+    body_e: &'a RVal,
+) -> Option<(&'a str, &'a str, &'a str, &'a str, &'a str, &'a str, u64)> {
+    let RVal::Call(blk) = unwrap_parens(body_e) else {
+        return None;
+    };
+    if sym_str(&blk.head) != "{" {
+        return None;
+    }
+    let [(_, s1), (_, s2), (_, s3), (_, s4)] = blk.args.as_slice() else {
+        return None;
+    };
+    let (zr2_lhs, s1_rhs) = as_assign_pair(s1)?;
+    let (zi2_lhs, s2_rhs) = as_assign_pair(s2)?;
+    let (zi_lhs, s3_rhs) = as_assign_pair(s3)?;
+    let (zr_lhs, s4_rhs) = as_assign_pair(s4)?;
+    let RVal::Symbol(zr_s) = extract_self_square(s1_rhs)? else {
+        return None;
+    };
+    let RVal::Symbol(zi_s) = extract_self_square(s2_rhs)? else {
+        return None;
+    };
+    let (s3_mul, RVal::Symbol(ci_s)) = as_binary_call(s3_rhs, "+")? else {
+        return None;
+    };
+    let (s3_sc_zr, RVal::Symbol(s3_zi)) = as_binary_call(s3_mul, "*")? else {
+        return None;
+    };
+    let (sc_lit, RVal::Symbol(s3_zr)) = as_binary_call(s3_sc_zr, "*")? else {
+        return None;
+    };
+    let sc_rd = literal_scalar_f64(sc_lit)?;
+    let (s4_sub, RVal::Symbol(cr_s)) = as_binary_call(s4_rhs, "+")? else {
+        return None;
+    };
+    let (RVal::Symbol(s4_zr2), RVal::Symbol(s4_zi2)) = as_binary_call(s4_sub, "-")? else {
+        return None;
+    };
+    if zi_lhs != zi_s
+        || zr_lhs != zr_s
+        || s3_zr != zr_s
+        || s3_zi != zi_s
+        || s4_zr2 != zr2_lhs
+        || s4_zi2 != zi2_lhs
+    {
+        return None;
+    }
+    let names = [
+        vname,
+        zr_s.as_str(),
+        zi_s.as_str(),
+        zr2_lhs,
+        zi2_lhs,
+        cr_s.as_str(),
+        ci_s.as_str(),
+    ];
+    for (i, a) in names.iter().enumerate() {
+        if names.iter().skip(i.saturating_add(1)).any(|b| a == b) {
+            return None;
+        }
+    }
+    Some((zr_s, zi_s, zr2_lhs, zi2_lhs, cr_s, ci_s, sc_rd.to_bits()))
+}
+
+/// Extracts `(lhs_symbol_name, rhs_expr)` from a `<-` / `=` / `:=` assignment expression.
+///
+/// # Arguments
+/// * `stmt` - Candidate assignment statement.
+///
+/// # Returns
+/// `Some((lhs_name, rhs_expr))` when `stmt` assigns directly to a symbol.
+fn as_assign_pair(stmt: &RVal) -> Option<(&str, &RVal)> {
+    let RVal::Call(lc) = unwrap_parens(stmt) else {
+        return None;
+    };
+    if !matches!(sym_str(&lc.head), "<-" | ":=" | "=") {
+        return None;
+    }
+    let [(_, RVal::Symbol(lhs)), (_, rhs)] = lc.args.as_slice() else {
+        return None;
+    };
+    Some((lhs.as_str(), rhs))
 }
 
 /// Ensures `EvalFlow` and `RAttrs` imports remain linked cleanly across module items.

@@ -117,13 +117,12 @@ pub fn to_raw_vec(val: &RVal, warns: &mut Vec<&'static str>) -> RookResult<Vec<u
                         oor = true;
                         0
                     } else {
-                        let t = d.to_f64().trunc();
-                        if (0.0..=255.0).contains(&t) {
-                            format!("{t:.0}").parse::<u8>().unwrap_or(0)
-                        } else {
-                            oor = true;
-                            0
-                        }
+                        f64_trunc_to_rint(d.to_f64())
+                            .and_then(|ri| u8::try_from(ri.raw_abi()).ok())
+                            .unwrap_or_else(|| {
+                                oor = true;
+                                0
+                            })
                     }
                 })
                 .collect(),
@@ -254,8 +253,18 @@ fn f64_trunc_to_rint(v: f64) -> Option<RInteger> {
     if !(-2_147_483_647.0..=2_147_483_647.0).contains(&t) {
         return None;
     }
-    let parsed = format!("{t:.0}").parse::<i32>().unwrap_or(0);
-    RInteger::from_finite_i32(parsed)
+    if t == 0.0 {
+        return Some(RInteger::ZERO);
+    }
+    let bits = t.to_bits();
+    let neg = (bits >> 63) != 0;
+    let exp = u32::try_from((bits >> 52) & 0x7FF)
+        .unwrap_or(0)
+        .saturating_sub(1023);
+    let mant = (bits & 0x000F_FFFF_FFFF_FFFF) | 0x0010_0000_0000_0000;
+    let mag = i32::try_from(mant >> 52_u32.saturating_sub(exp)).unwrap_or(0);
+    let signed = if neg { mag.wrapping_neg() } else { mag };
+    RInteger::from_finite_i32(signed)
 }
 
 /// Coerces `val` into `Vec<RInteger>` (`as.integer`), recording range/parse warnings in `warns`.
@@ -725,60 +734,64 @@ pub fn combine_c(
             for (_, v) in args {
                 buf.extend(to_raw_vec(v, warns).unwrap_or_default());
             }
-            Ok(RVal::Atomic(Rc::new(VecBox {
-                storage: AtomicStorage::Raw(buf),
+            Ok(RVal::Atomic(Rc::new(VecBox::with_no_na(
+                AtomicStorage::Raw(buf),
                 attrs,
-            })))
+                true,
+            ))))
         }
         CoerceRank::Logical => {
             let mut buf = Vec::new();
             for (_, v) in args {
                 buf.extend(to_lgl_vec(v).unwrap_or_default());
             }
-            Ok(RVal::Atomic(Rc::new(VecBox {
-                storage: AtomicStorage::Logical(buf),
+            Ok(RVal::Atomic(Rc::new(VecBox::new(
+                AtomicStorage::Logical(buf),
                 attrs,
-            })))
+            ))))
         }
         CoerceRank::Integer => {
             let mut buf = Vec::new();
             for (_, v) in args {
                 buf.extend(to_int_vec(v, warns)?);
             }
-            Ok(RVal::Atomic(Rc::new(VecBox {
-                storage: AtomicStorage::Integer(buf),
+            Ok(RVal::Atomic(Rc::new(VecBox::new(
+                AtomicStorage::Integer(buf),
                 attrs,
-            })))
+            ))))
         }
         CoerceRank::Double => {
             let mut buf = Vec::new();
+            let mut all_no_na = true;
             for (_, v) in args {
+                all_no_na &= v.is_no_na_dbl();
                 buf.extend(to_dbl_vec(v, warns).unwrap_or_default());
             }
-            Ok(RVal::Atomic(Rc::new(VecBox {
-                storage: AtomicStorage::Double(buf),
+            Ok(RVal::Atomic(Rc::new(VecBox::with_no_na(
+                AtomicStorage::Double(buf),
                 attrs,
-            })))
+                all_no_na,
+            ))))
         }
         CoerceRank::Complex => {
             let mut buf = Vec::new();
             for (_, v) in args {
                 buf.extend(to_cplx_vec(v, warns).unwrap_or_default());
             }
-            Ok(RVal::Atomic(Rc::new(VecBox {
-                storage: AtomicStorage::Complex(buf),
+            Ok(RVal::Atomic(Rc::new(VecBox::new(
+                AtomicStorage::Complex(buf),
                 attrs,
-            })))
+            ))))
         }
         CoerceRank::Character => {
             let mut buf = Vec::new();
             for (_, v) in args {
                 buf.extend(to_chr_vec(v).unwrap_or_default());
             }
-            Ok(RVal::Atomic(Rc::new(VecBox {
-                storage: AtomicStorage::Character(buf),
+            Ok(RVal::Atomic(Rc::new(VecBox::new(
+                AtomicStorage::Character(buf),
                 attrs,
-            })))
+            ))))
         }
         CoerceRank::List | CoerceRank::Expression => {
             let mut buf = Vec::new();

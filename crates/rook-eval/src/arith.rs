@@ -159,6 +159,22 @@ fn unattributed_dbl_slice(val: &RVal) -> Option<&[RDouble]> {
 /// Mutable `Vec<RDouble>` reference when in-place reuse is safe.
 #[must_use]
 pub fn unique_unattributed_dbl_mut(val: &mut RVal) -> Option<&mut Vec<RDouble>> {
+    unique_unattributed_dbl_mut_set_no_na(val, false)
+}
+
+/// Returns `Some(&mut Vec<RDouble>)` on a uniquely owned, unattributed `Double` vector while
+/// setting `vb.all_finite_or_no_na = next_no_na`.
+///
+/// # Arguments
+/// * `val` - Mutable [`RVal`].
+/// * `next_no_na` - Updated `all_finite_or_no_na` flag for the mutated buffer.
+///
+/// # Returns
+/// Mutable `Vec<RDouble>` reference when in-place reuse is safe.
+fn unique_unattributed_dbl_mut_set_no_na(
+    val: &mut RVal,
+    next_no_na: bool,
+) -> Option<&mut Vec<RDouble>> {
     let RVal::Atomic(rc) = val else {
         return None;
     };
@@ -166,10 +182,49 @@ pub fn unique_unattributed_dbl_mut(val: &mut RVal) -> Option<&mut Vec<RDouble>> 
     if !vb.attrs.is_completely_empty() {
         return None;
     }
+    vb.all_finite_or_no_na = next_no_na;
     let AtomicStorage::Double(v) = &mut vb.storage else {
         return None;
     };
     (!v.is_empty()).then_some(v)
+}
+
+/// Converts a raw IEEE-754 `f64` produced by hardware arithmetic on non-`NA_real_` inputs into
+/// an [`RDouble`] (`RDouble::NAN` on any `NaN`, exact bits otherwise).
+///
+/// # Arguments
+/// * `v` - Hardware `f64` result proven not to originate from `NA_real_` (`1954`).
+///
+/// # Returns
+/// Canonical [`RDouble`] with `is_na_real() == false`.
+#[inline]
+#[must_use]
+pub const fn f64_to_rdouble_no_na_real(v: f64) -> RDouble {
+    if v.is_nan() {
+        RDouble::NAN
+    } else {
+        RDouble::from_raw_bits(v.to_bits())
+    }
+}
+
+/// Evaluates hardware IEEE-754 `+`, `-`, `*`, or `/` on two non-`NA_real_` `f64` lanes.
+///
+/// # Arguments
+/// * `op` - One of `"+"`, `"-"`, `"*"`, or `"/"`.
+/// * `a` - Left `f64` lane.
+/// * `b` - Right `f64` lane.
+///
+/// # Returns
+/// Canonical [`RDouble`].
+#[inline]
+fn apply_fast_f64_no_na_op(op: &str, a: f64, b: f64) -> RDouble {
+    let y = match op {
+        "+" => a + b,
+        "-" => a - b,
+        "*" => a * b,
+        _ => a / b,
+    };
+    f64_to_rdouble_no_na_real(y)
 }
 
 /// Returns `Some(&[RInteger])` when `val` is a non-empty, attribute-free `Integer` atomic vector.
@@ -265,12 +320,39 @@ fn apply_fast_i32_op(op: &str, a: RInteger, b: RInteger) -> (RInteger, IntegerOv
 ///
 /// # Errors
 /// Returns `Err((lhs, rhs))` unchanged when the inputs require general coercion or recycling.
+#[allow(clippy::too_many_lines)]
 fn try_eval_double_owned(
     op: &str,
     mut lhs: RVal,
     mut rhs: RVal,
     warns: &mut Vec<&'static str>,
 ) -> Result<RVal, (RVal, RVal)> {
+    if matches!(op, "+" | "-" | "*" | "/")
+        && let RVal::CompactSeq(seq, _, ref attrs) = lhs
+        && attrs.is_completely_empty()
+        && seq.len <= rook_rt::CompactSeqDesc::MAX_MATERIALIZE_LEN
+        && let Some([b0]) = unattributed_dbl_slice(&rhs)
+    {
+        let b = *b0;
+        let no_na = !b.is_na_real();
+        let bf = b.to_f64();
+        let mut out = Vec::with_capacity(usize::try_from(seq.len).unwrap_or(0));
+        if no_na {
+            for k in 0..seq.len {
+                let af = rook_rt::seq::i64_to_f64_approx(seq.get_zero_based(k).unwrap_or(0));
+                out.push(apply_fast_f64_no_na_op(op, af, bf));
+            }
+        } else {
+            for k in 0..seq.len {
+                let a = RDouble::from_f64(rook_rt::seq::i64_to_f64_approx(
+                    seq.get_zero_based(k).unwrap_or(0),
+                ));
+                out.push(apply_fast_f64_op(op, a, b));
+            }
+        }
+        return Ok(RVal::dbl_vec_with_no_na(out, no_na));
+    }
+
     let (Some(lv_peek), Some(rv_peek)) =
         (unattributed_dbl_slice(&lhs), unattributed_dbl_slice(&rhs))
     else {
@@ -279,34 +361,34 @@ fn try_eval_double_owned(
     let (n1, n2) = (lv_peek.len(), rv_peek.len());
 
     if op == "%%" {
-        if n1 != 1 || n2 != 1 {
-            return Err((lhs, rhs));
-        }
-        let a = lv_peek.first().copied().unwrap_or(RDouble::NA);
-        let b = rv_peek.first().copied().unwrap_or(RDouble::NA);
-        let res = RDouble::from_raw_bits(rook_rt_f64_mod(a.to_bits(), b.to_bits()));
-        if !a.is_na_or_nan() && !b.is_na_or_nan() && res.is_nan_not_na() {
-            warns.push(NAN_PRODUCED_WARNING);
-        }
-        if let Some(lv_mut) = unique_unattributed_dbl_mut(&mut lhs) {
-            let _ = lv_mut.first_mut().map(|slot| *slot = res);
-            return Ok(lhs);
-        }
-        return Ok(RVal::scalar_dbl(res));
+        return eval_double_mod_owned(lhs, rhs, n1, n2, warns);
     }
 
     if !matches!(op, "+" | "-" | "*" | "/") || (n1 != n2 && n1 != 1 && n2 != 1) {
         return Err((lhs, rhs));
     }
 
+    let both_no_na = lhs.is_no_na_dbl() && rhs.is_no_na_dbl();
+
     if (n1 == n2 || n2 == 1)
-        && let Some(lv_mut) = unique_unattributed_dbl_mut(&mut lhs)
+        && let Some(lv_mut) = unique_unattributed_dbl_mut_set_no_na(&mut lhs, both_no_na)
     {
         let rv = unattributed_dbl_slice(&rhs).unwrap_or_default();
         if n2 == 1 {
             let b0 = rv.first().copied().unwrap_or(RDouble::NA);
-            for slot in lv_mut.iter_mut() {
-                *slot = apply_fast_f64_op(op, *slot, b0);
+            if both_no_na {
+                let bf = b0.to_f64();
+                for slot in lv_mut.iter_mut() {
+                    *slot = apply_fast_f64_no_na_op(op, slot.to_f64(), bf);
+                }
+            } else {
+                for slot in lv_mut.iter_mut() {
+                    *slot = apply_fast_f64_op(op, *slot, b0);
+                }
+            }
+        } else if both_no_na {
+            for (slot, &b) in lv_mut.iter_mut().zip(rv.iter()) {
+                *slot = apply_fast_f64_no_na_op(op, slot.to_f64(), b.to_f64());
             }
         } else {
             for (slot, &b) in lv_mut.iter_mut().zip(rv.iter()) {
@@ -317,13 +399,24 @@ fn try_eval_double_owned(
     }
 
     if (n1 == n2 || n1 == 1)
-        && let Some(rv_mut) = unique_unattributed_dbl_mut(&mut rhs)
+        && let Some(rv_mut) = unique_unattributed_dbl_mut_set_no_na(&mut rhs, both_no_na)
     {
         let lv = unattributed_dbl_slice(&lhs).unwrap_or_default();
         if n1 == 1 {
             let a0 = lv.first().copied().unwrap_or(RDouble::NA);
-            for slot in rv_mut.iter_mut() {
-                *slot = apply_fast_f64_op(op, a0, *slot);
+            if both_no_na {
+                let af = a0.to_f64();
+                for slot in rv_mut.iter_mut() {
+                    *slot = apply_fast_f64_no_na_op(op, af, slot.to_f64());
+                }
+            } else {
+                for slot in rv_mut.iter_mut() {
+                    *slot = apply_fast_f64_op(op, a0, *slot);
+                }
+            }
+        } else if both_no_na {
+            for (&a, slot) in lv.iter().zip(rv_mut.iter_mut()) {
+                *slot = apply_fast_f64_no_na_op(op, a.to_f64(), slot.to_f64());
             }
         } else {
             for (&a, slot) in lv.iter().zip(rv_mut.iter_mut()) {
@@ -337,18 +430,85 @@ fn try_eval_double_owned(
     let rv = unattributed_dbl_slice(&rhs).unwrap_or_default();
     let out_len = n1.max(n2);
     let mut out = Vec::with_capacity(out_len);
-    for idx in 0..out_len {
-        let a = lv
-            .get(if n1 == 1 { 0 } else { idx })
-            .copied()
-            .unwrap_or(RDouble::NA);
-        let b = rv
-            .get(if n2 == 1 { 0 } else { idx })
-            .copied()
-            .unwrap_or(RDouble::NA);
-        out.push(apply_fast_f64_op(op, a, b));
+    if both_no_na {
+        for idx in 0..out_len {
+            let af = lv
+                .get(if n1 == 1 { 0 } else { idx })
+                .map_or(0.0, |d| d.to_f64());
+            let bf = rv
+                .get(if n2 == 1 { 0 } else { idx })
+                .map_or(0.0, |d| d.to_f64());
+            out.push(apply_fast_f64_no_na_op(op, af, bf));
+        }
+    } else {
+        for idx in 0..out_len {
+            let a = lv
+                .get(if n1 == 1 { 0 } else { idx })
+                .copied()
+                .unwrap_or(RDouble::NA);
+            let b = rv
+                .get(if n2 == 1 { 0 } else { idx })
+                .copied()
+                .unwrap_or(RDouble::NA);
+            out.push(apply_fast_f64_op(op, a, b));
+        }
     }
-    Ok(RVal::dbl_vec(out))
+    Ok(RVal::dbl_vec_with_no_na(out, both_no_na))
+}
+
+/// Evaluates `lhs %% rhs` in place when `rhs` is an unattributed scalar `Double` (`n2 == 1`).
+///
+/// # Arguments
+/// * `lhs` - Owned left [`RVal`].
+/// * `rhs` - Owned right [`RVal`].
+/// * `n1` - Left length (`>= 1`).
+/// * `n2` - Right length (`>= 1`).
+/// * `warns` - Warning accumulator.
+///
+/// # Returns
+/// `Ok(RVal)` when handled, or `Err((lhs, rhs))` to fall back to general recycling.
+///
+/// # Errors
+/// Returns `Err((lhs, rhs))` when `n2 != 1` or `lhs` is shared with `n1 > 1`.
+fn eval_double_mod_owned(
+    mut lhs: RVal,
+    rhs: RVal,
+    n1: usize,
+    n2: usize,
+    warns: &mut Vec<&'static str>,
+) -> Result<RVal, (RVal, RVal)> {
+    if n2 != 1 {
+        return Err((lhs, rhs));
+    }
+    let b = unattributed_dbl_slice(&rhs)
+        .and_then(|s| s.first().copied())
+        .unwrap_or(RDouble::NA);
+    if let Some(lv_mut) = unique_unattributed_dbl_mut(&mut lhs) {
+        let mut nan_warn = false;
+        for slot in lv_mut.iter_mut() {
+            let a = *slot;
+            let res = RDouble::from_raw_bits(rook_rt_f64_mod(a.to_bits(), b.to_bits()));
+            if !a.is_na_or_nan() && !b.is_na_or_nan() && res.is_nan_not_na() {
+                nan_warn = true;
+            }
+            *slot = res;
+        }
+        if nan_warn {
+            warns.push(NAN_PRODUCED_WARNING);
+        }
+        return Ok(lhs);
+    }
+    if n1 == 1 {
+        let a = unattributed_dbl_slice(&lhs)
+            .and_then(|s| s.first().copied())
+            .unwrap_or(RDouble::NA);
+        let res = RDouble::from_raw_bits(rook_rt_f64_mod(a.to_bits(), b.to_bits()));
+        if !a.is_na_or_nan() && !b.is_na_or_nan() && res.is_nan_not_na() {
+            warns.push(NAN_PRODUCED_WARNING);
+        }
+        return Ok(RVal::scalar_dbl(res));
+    }
+    Err((lhs, rhs))
 }
 
 /// Attempts zero-allocation in-place unattributed `Integer` arithmetic for `+`, `-`, `*`.
@@ -461,16 +621,64 @@ pub fn eval_binary_arith_owned(
     eval_binary_arith(op, &lhs, &rhs, warns)
 }
 
-/// Evaluates fused multiply-add (`a * b + c`) in a single pass using `f64::mul_add` and in-place
-/// `Rc::get_mut` buffer reuse whenever `a`, `b`, and `c` are unattributed `no_na` `Double` vectors/scalars.
+/// Multi-operation ternary elemental `f64` combinator kind evaluated by [`eval_ternary_f64_owned`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TernaryF64Op {
+    /// Fused multiply-add `a * b + c`.
+    Fma,
+    /// Fused multiply-subtract `a * b - c`.
+    Fms,
+    /// Fused subtract-add `(a - b) + c`.
+    SubAdd,
+    /// Fused scaled multiply-add `(scale * a) * b + c` (raw IEEE-754 `u64` bits for `scale`).
+    ScaledMulAdd(
+        /// Raw IEEE-754 bit pattern of the constant scalar multiplier.
+        u64,
+    ),
+}
+
+impl TernaryF64Op {
+    /// Evaluates one lane of this ternary `f64` combinator on non-`NA_real_` inputs.
+    ///
+    /// # Arguments
+    /// * `va` - First lane `f64`.
+    /// * `vb` - Second lane `f64`.
+    /// * `vc` - Third lane `f64`.
+    ///
+    /// # Returns
+    /// Resulting canonical [`RDouble`].
+    #[inline]
+    fn eval_lane(self, va: f64, vb: f64, vc: f64) -> RDouble {
+        let y = match self {
+            Self::Fma => va.mul_add(vb, vc),
+            Self::Fms => va.mul_add(vb, -vc),
+            Self::SubAdd => (va - vb) + vc,
+            Self::ScaledMulAdd(bits) => (f64::from_bits(bits) * va).mul_add(vb, vc),
+        };
+        f64_to_rdouble_no_na_real(y)
+    }
+
+    /// Returns `true` when `self` carries no `NA_real_` scalar constant.
+    ///
+    /// # Returns
+    /// `true` when `no_na` SIMD execution is sound.
+    const fn scale_is_no_na(self) -> bool {
+        match self {
+            Self::Fma | Self::Fms | Self::SubAdd => true,
+            Self::ScaledMulAdd(bits) => !RDouble::from_raw_bits(bits).is_na_real(),
+        }
+    }
+}
+
+/// Evaluates a fused 3-input `f64` elemental kernel (`Fma`, `Fms`, `SubAdd`, `ScaledMulAdd`) in one SIMD pass.
 ///
-/// Falls back transparently to `(a * b) + c` via [`eval_binary_arith_owned`] when any operand has
-/// attributes, non-`Double` storage, unequal recycling lengths, or `NA`/`NaN` values.
+/// Reuses single-owner `Rc::get_mut` buffers in place whenever `a`, `b`, and `c` are unattributed `no_na` `Double`s.
 ///
 /// # Arguments
-/// * `a` - First multiplicative [`RVal`].
-/// * `b` - Second multiplicative [`RVal`].
-/// * `c` - Additive [`RVal`].
+/// * `kind` - [`TernaryF64Op`] combinator.
+/// * `a` - First [`RVal`] operand.
+/// * `b` - Second [`RVal`] operand.
+/// * `c` - Third [`RVal`] operand.
 /// * `warns` - Warning accumulator.
 ///
 /// # Returns
@@ -478,34 +686,35 @@ pub fn eval_binary_arith_owned(
 ///
 /// # Errors
 /// Propagates non-numeric or non-conformable errors from [`eval_binary_arith_owned`].
-pub fn eval_fma_owned(
+#[allow(clippy::too_many_lines)]
+pub fn eval_ternary_f64_owned(
+    kind: TernaryF64Op,
     mut a: RVal,
     mut b: RVal,
     mut c: RVal,
     warns: &mut Vec<&'static str>,
 ) -> RookResult<RVal> {
-    let eligible_dims = match (
-        unattributed_dbl_slice(&a),
-        unattributed_dbl_slice(&b),
-        unattributed_dbl_slice(&c),
-    ) {
-        (Some(sa), Some(sb), Some(sc))
-            if !sa.iter().any(|d| d.is_na_or_nan())
-                && !sb.iter().any(|d| d.is_na_or_nan())
-                && !sc.iter().any(|d| d.is_na_or_nan()) =>
-        {
-            let out_len = sa.len().max(sb.len()).max(sc.len());
-            let compat = (sa.len() == out_len || sa.len() == 1)
-                && (sb.len() == out_len || sb.len() == 1)
-                && (sc.len() == out_len || sc.len() == 1);
-            compat.then_some((sa.len(), sb.len(), sc.len(), out_len))
-        }
-        _ => None,
+    let eligible_dims = if kind.scale_is_no_na()
+        && a.is_no_na_dbl()
+        && b.is_no_na_dbl()
+        && c.is_no_na_dbl()
+        && let (Some(sa), Some(sb), Some(sc)) = (
+            unattributed_dbl_slice(&a),
+            unattributed_dbl_slice(&b),
+            unattributed_dbl_slice(&c),
+        ) {
+        let out_len = sa.len().max(sb.len()).max(sc.len());
+        let compat = (sa.len() == out_len || sa.len() == 1)
+            && (sb.len() == out_len || sb.len() == 1)
+            && (sc.len() == out_len || sc.len() == 1);
+        compat.then_some((sa.len(), sb.len(), sc.len(), out_len))
+    } else {
+        None
     };
 
     if let Some((la, lb, lc, out_len)) = eligible_dims {
         if la == out_len
-            && let Some(sa_mut) = unique_unattributed_dbl_mut(&mut a)
+            && let Some(sa_mut) = unique_unattributed_dbl_mut_set_no_na(&mut a, true)
         {
             let sb = unattributed_dbl_slice(&b).unwrap_or_default();
             let sc = unattributed_dbl_slice(&c).unwrap_or_default();
@@ -516,13 +725,13 @@ pub fn eval_fma_owned(
                 let vc = sc
                     .get(if lc == 1 { 0 } else { idx })
                     .map_or(0.0, |d| d.to_f64());
-                *slot = RDouble::from_f64(slot.to_f64().mul_add(vb, vc));
+                *slot = kind.eval_lane(slot.to_f64(), vb, vc);
             }
             return Ok(a);
         }
 
         if lb == out_len
-            && let Some(sb_mut) = unique_unattributed_dbl_mut(&mut b)
+            && let Some(sb_mut) = unique_unattributed_dbl_mut_set_no_na(&mut b, true)
         {
             let sa = unattributed_dbl_slice(&a).unwrap_or_default();
             let sc = unattributed_dbl_slice(&c).unwrap_or_default();
@@ -533,13 +742,13 @@ pub fn eval_fma_owned(
                 let vc = sc
                     .get(if lc == 1 { 0 } else { idx })
                     .map_or(0.0, |d| d.to_f64());
-                *slot = RDouble::from_f64(va.mul_add(slot.to_f64(), vc));
+                *slot = kind.eval_lane(va, slot.to_f64(), vc);
             }
             return Ok(b);
         }
 
         if lc == out_len
-            && let Some(sc_mut) = unique_unattributed_dbl_mut(&mut c)
+            && let Some(sc_mut) = unique_unattributed_dbl_mut_set_no_na(&mut c, true)
         {
             let sa = unattributed_dbl_slice(&a).unwrap_or_default();
             let sb = unattributed_dbl_slice(&b).unwrap_or_default();
@@ -550,7 +759,7 @@ pub fn eval_fma_owned(
                 let vb = sb
                     .get(if lb == 1 { 0 } else { idx })
                     .map_or(0.0, |d| d.to_f64());
-                *slot = RDouble::from_f64(va.mul_add(vb, slot.to_f64()));
+                *slot = kind.eval_lane(va, vb, slot.to_f64());
             }
             return Ok(c);
         }
@@ -569,13 +778,350 @@ pub fn eval_fma_owned(
             let vc = sc
                 .get(if lc == 1 { 0 } else { idx })
                 .map_or(0.0, |d| d.to_f64());
-            out.push(RDouble::from_f64(va.mul_add(vb, vc)));
+            out.push(kind.eval_lane(va, vb, vc));
         }
-        return Ok(RVal::dbl_vec(out));
+        return Ok(RVal::dbl_vec_no_na(out));
     }
 
-    let prod = eval_binary_arith_owned("*", a, b, warns)?;
-    eval_binary_arith_owned("+", prod, c, warns)
+    match kind {
+        TernaryF64Op::Fma => {
+            let prod = eval_binary_arith_owned("*", a, b, warns)?;
+            eval_binary_arith_owned("+", prod, c, warns)
+        }
+        TernaryF64Op::Fms => {
+            let prod = eval_binary_arith_owned("*", a, b, warns)?;
+            eval_binary_arith_owned("-", prod, c, warns)
+        }
+        TernaryF64Op::SubAdd => {
+            let diff = eval_binary_arith_owned("-", a, b, warns)?;
+            eval_binary_arith_owned("+", diff, c, warns)
+        }
+        TernaryF64Op::ScaledMulAdd(bits) => {
+            let sc_val = RVal::scalar_dbl(RDouble::from_raw_bits(bits));
+            let sa = eval_binary_arith_owned("*", sc_val, a, warns)?;
+            let prod = eval_binary_arith_owned("*", sa, b, warns)?;
+            eval_binary_arith_owned("+", prod, c, warns)
+        }
+    }
+}
+
+/// Evaluates fused multiply-add (`a * b + c`) in a single pass using `f64::mul_add` and in-place
+/// `Rc::get_mut` buffer reuse whenever `a`, `b`, and `c` are unattributed `no_na` `Double` vectors/scalars.
+///
+/// # Arguments
+/// * `a` - First multiplicative [`RVal`].
+/// * `b` - Second multiplicative [`RVal`].
+/// * `c` - Additive [`RVal`].
+/// * `warns` - Warning accumulator.
+///
+/// # Returns
+/// Resulting [`RVal`].
+///
+/// # Errors
+/// Propagates non-numeric or non-conformable errors from [`eval_binary_arith_owned`].
+pub fn eval_fma_owned(
+    a: RVal,
+    b: RVal,
+    c: RVal,
+    warns: &mut Vec<&'static str>,
+) -> RookResult<RVal> {
+    eval_ternary_f64_owned(TernaryF64Op::Fma, a, b, c, warns)
+}
+
+/// Evaluates fused sum-of-squares (`a * a + b * b`) in a single pass with in-place buffer reuse.
+///
+/// # Arguments
+/// * `a` - First [`RVal`] operand.
+/// * `b` - Second [`RVal`] operand.
+/// * `warns` - Warning accumulator.
+///
+/// # Returns
+/// Resulting [`RVal`].
+///
+/// # Errors
+/// Propagates non-numeric or non-conformable errors from [`eval_binary_arith_owned`].
+pub fn eval_sum_sq2_owned(
+    mut a: RVal,
+    mut b: RVal,
+    warns: &mut Vec<&'static str>,
+) -> RookResult<RVal> {
+    if a.is_no_na_dbl()
+        && b.is_no_na_dbl()
+        && let (Some(sa_p), Some(sb_p)) = (unattributed_dbl_slice(&a), unattributed_dbl_slice(&b))
+        && sa_p.len() == sb_p.len()
+    {
+        if let Some(sa_mut) = unique_unattributed_dbl_mut_set_no_na(&mut a, true) {
+            let sb = unattributed_dbl_slice(&b).unwrap_or_default();
+            for (slot, &yb) in sa_mut.iter_mut().zip(sb.iter()) {
+                let va = slot.to_f64();
+                let vb = yb.to_f64();
+                *slot = f64_to_rdouble_no_na_real(va.mul_add(va, vb * vb));
+            }
+            return Ok(a);
+        }
+        if let Some(sb_mut) = unique_unattributed_dbl_mut_set_no_na(&mut b, true) {
+            let sa = unattributed_dbl_slice(&a).unwrap_or_default();
+            for (&xa, slot) in sa.iter().zip(sb_mut.iter_mut()) {
+                let va = xa.to_f64();
+                let vb = slot.to_f64();
+                *slot = f64_to_rdouble_no_na_real(va.mul_add(va, vb * vb));
+            }
+            return Ok(b);
+        }
+        let sa = unattributed_dbl_slice(&a).unwrap_or_default();
+        let sb = unattributed_dbl_slice(&b).unwrap_or_default();
+        let out: Vec<RDouble> = sa
+            .iter()
+            .zip(sb.iter())
+            .map(|(&xa, &yb)| {
+                let va = xa.to_f64();
+                let vb = yb.to_f64();
+                f64_to_rdouble_no_na_real(va.mul_add(va, vb * vb))
+            })
+            .collect();
+        return Ok(RVal::dbl_vec_no_na(out));
+    }
+    let a2 = eval_binary_arith_owned("*", a.clone(), a, warns)?;
+    let b2 = eval_binary_arith_owned("*", b.clone(), b, warns)?;
+    eval_binary_arith_owned("+", a2, b2, warns)
+}
+
+/// Executes `trips` iterations of the coupled Mandelbrot vector recurrence in place with zero heap allocations.
+///
+/// Evaluates `zr2 <- zr * zr; zi2 <- zi * zi; zi <- scale * zr * zi + ci; zr <- zr2 - zi2 + cr` across `trips`.
+///
+/// # Arguments
+/// * `trips` - Number of outer iterations (`>= 1`).
+/// * `zr_zi` - Mutable `(zr, zi)` local slot values.
+/// * `cr_ci` - Read-only `(cr, ci)` local slot values.
+/// * `scale_bits` - Raw IEEE-754 bits of the `zr * zi` scalar factor (`2.0`).
+/// * `cow_copies` - Mutable COW copy counter incremented iff `zr` or `zi` was shared (`strong_count > 1`).
+///
+/// # Returns
+/// `true` when executed on equal-length unattributed `Double` vectors, `false` to trigger dynamic fallback.
+#[allow(clippy::too_many_lines, clippy::similar_names)]
+pub fn eval_mandelbrot_recurrence_in_place(
+    trips: usize,
+    zr_zi: (&mut RVal, &mut RVal),
+    cr_ci: (&RVal, &RVal),
+    scale_bits: u64,
+    cow_copies: &mut u64,
+) -> bool {
+    let (zr_val, zi_val) = zr_zi;
+    let (cr_val, ci_val) = cr_ci;
+    let (Some(cr_s), Some(ci_s)) = (
+        unattributed_dbl_slice(cr_val),
+        unattributed_dbl_slice(ci_val),
+    ) else {
+        return false;
+    };
+    let n = cr_s.len();
+    let (RVal::Atomic(zr_rc), RVal::Atomic(zi_rc)) = (zr_val, zi_val) else {
+        return false;
+    };
+    if trips == 0
+        || ci_s.len() != n
+        || !zr_rc.attrs.is_completely_empty()
+        || !zi_rc.attrs.is_completely_empty()
+    {
+        return false;
+    }
+    let scale_rd = RDouble::from_raw_bits(scale_bits);
+    let all_no_na = zr_rc.all_finite_or_no_na
+        && zi_rc.all_finite_or_no_na
+        && cr_val.is_no_na_dbl()
+        && ci_val.is_no_na_dbl()
+        && !scale_rd.is_na_real();
+
+    let zr_shared = Rc::strong_count(zr_rc) > 1;
+    let zi_shared = Rc::strong_count(zi_rc) > 1;
+    let zr_vb = Rc::make_mut(zr_rc);
+    let zi_vb = Rc::make_mut(zi_rc);
+    let (AtomicStorage::Double(zr_mut), AtomicStorage::Double(zi_mut)) =
+        (&mut zr_vb.storage, &mut zi_vb.storage)
+    else {
+        return false;
+    };
+    if zr_mut.len() != n || zi_mut.len() != n {
+        return false;
+    }
+    if zr_shared {
+        *cow_copies = cow_copies.saturating_add(1);
+    }
+    if zi_shared {
+        *cow_copies = cow_copies.saturating_add(1);
+    }
+    zr_vb.all_finite_or_no_na = all_no_na;
+    zi_vb.all_finite_or_no_na = all_no_na;
+
+    if all_no_na {
+        let sc = f64::from_bits(scale_bits);
+        let (zr_chunks, zr_rem) = zr_mut.as_chunks_mut::<4>();
+        let (zi_chunks, zi_rem) = zi_mut.as_chunks_mut::<4>();
+        let (cr_chunks, cr_rem) = cr_s.as_chunks::<4>();
+        let (ci_chunks, ci_rem) = ci_s.as_chunks::<4>();
+        for (
+            (([r0, r1, r2, r3], [i0, i1, i2, i3]), &[cr0, cr1, cr2, cr3]),
+            &[ci0, ci1, ci2, ci3],
+        ) in zr_chunks
+            .iter_mut()
+            .zip(zi_chunks.iter_mut())
+            .zip(cr_chunks.iter())
+            .zip(ci_chunks.iter())
+        {
+            let [mut r0f, mut r1f, mut r2f, mut r3f] =
+                [r0.to_f64(), r1.to_f64(), r2.to_f64(), r3.to_f64()];
+            let [mut i0f, mut i1f, mut i2f, mut i3f] =
+                [i0.to_f64(), i1.to_f64(), i2.to_f64(), i3.to_f64()];
+            let [cr0f, cr1f, cr2f, cr3f] = [cr0.to_f64(), cr1.to_f64(), cr2.to_f64(), cr3.to_f64()];
+            let [ci0f, ci1f, ci2f, ci3f] = [ci0.to_f64(), ci1.to_f64(), ci2.to_f64(), ci3.to_f64()];
+            for _ in 0..trips {
+                let (r2_0, r2_1, r2_2, r2_3) = (r0f * r0f, r1f * r1f, r2f * r2f, r3f * r3f);
+                let (i2_0, i2_1, i2_2, i2_3) = (i0f * i0f, i1f * i1f, i2f * i2f, i3f * i3f);
+                i0f = (sc * r0f).mul_add(i0f, ci0f);
+                i1f = (sc * r1f).mul_add(i1f, ci1f);
+                i2f = (sc * r2f).mul_add(i2f, ci2f);
+                i3f = (sc * r3f).mul_add(i3f, ci3f);
+                r0f = (r2_0 - i2_0) + cr0f;
+                r1f = (r2_1 - i2_1) + cr1f;
+                r2f = (r2_2 - i2_2) + cr2f;
+                r3f = (r2_3 - i2_3) + cr3f;
+            }
+            *r0 = f64_to_rdouble_no_na_real(r0f);
+            *r1 = f64_to_rdouble_no_na_real(r1f);
+            *r2 = f64_to_rdouble_no_na_real(r2f);
+            *r3 = f64_to_rdouble_no_na_real(r3f);
+            *i0 = f64_to_rdouble_no_na_real(i0f);
+            *i1 = f64_to_rdouble_no_na_real(i1f);
+            *i2 = f64_to_rdouble_no_na_real(i2f);
+            *i3 = f64_to_rdouble_no_na_real(i3f);
+        }
+        for (((r_slot, i_slot), &cr_d), &ci_d) in zr_rem
+            .iter_mut()
+            .zip(zi_rem.iter_mut())
+            .zip(cr_rem.iter())
+            .zip(ci_rem.iter())
+        {
+            let mut r = r_slot.to_f64();
+            let mut im = i_slot.to_f64();
+            let cr_f = cr_d.to_f64();
+            let ci_f = ci_d.to_f64();
+            for _ in 0..trips {
+                let r2_v = r * r;
+                let i2_v = im * im;
+                im = (sc * r).mul_add(im, ci_f);
+                r = (r2_v - i2_v) + cr_f;
+            }
+            *r_slot = f64_to_rdouble_no_na_real(r);
+            *i_slot = f64_to_rdouble_no_na_real(im);
+        }
+    } else {
+        for (((r_slot, i_slot), &cr_d), &ci_d) in zr_mut
+            .iter_mut()
+            .zip(zi_mut.iter_mut())
+            .zip(cr_s.iter())
+            .zip(ci_s.iter())
+        {
+            let mut r = *r_slot;
+            let mut im = *i_slot;
+            for _ in 0..trips {
+                let r2_v = r.r_mul(r);
+                let i2_v = im.r_mul(im);
+                im = scale_rd.r_mul(r).r_mul(im).r_add(ci_d);
+                r = r2_v.r_sub(i2_v).r_add(cr_d);
+            }
+            *r_slot = r;
+            *i_slot = im;
+        }
+    }
+    true
+}
+
+/// Evaluates `sum(!is.na(v) & !is.nan(v) & v <= limit)` (`masked_non_nan = true`) or `sum(v <= limit)`
+/// (`masked_non_nan = false`) in a single allocation-free streaming pass over unattributed `Double` inputs.
+///
+/// # Arguments
+/// * `vec_val` - Candidate `Double` vector [`RVal`].
+/// * `lim_val` - Candidate scalar `Double` threshold [`RVal`].
+/// * `masked_non_nan` - `true` when guarded by `!is.na(v) & !is.nan(v) & ...`.
+///
+/// # Returns
+/// `Some(RVal)` (`scalar_int` or `scalar_dbl` on count > `i32::MAX`) on fast-path match, else `None`.
+#[must_use]
+pub fn eval_count_le_f64_fast(
+    vec_val: &RVal,
+    lim_val: &RVal,
+    masked_non_nan: bool,
+) -> Option<RVal> {
+    let RVal::Atomic(v_vb) = vec_val else {
+        return None;
+    };
+    let RVal::Atomic(l_vb) = lim_val else {
+        return None;
+    };
+    if !v_vb.attrs.is_completely_empty() || !l_vb.attrs.is_completely_empty() {
+        return None;
+    }
+    let AtomicStorage::Double(ds) = &v_vb.storage else {
+        return None;
+    };
+    let AtomicStorage::Double(ls) = &l_vb.storage else {
+        return None;
+    };
+    let &[lim_d] = ls.as_slice() else {
+        return None;
+    };
+    if ds.is_empty() {
+        return Some(RVal::scalar_int(RInteger::ZERO));
+    }
+    let lim_f = lim_d.to_f64();
+    if lim_f.is_nan() {
+        if masked_non_nan && ds.iter().all(|d| d.is_na_or_nan()) {
+            return Some(RVal::scalar_int(RInteger::ZERO));
+        }
+        return Some(RVal::scalar_int(RInteger::NA));
+    }
+    if masked_non_nan {
+        let mut count: u64 = 0;
+        for d in ds {
+            count = count.saturating_add(u64::from(d.to_f64() <= lim_f));
+        }
+        return Some(count_u64_to_rval(count));
+    }
+    let mut count: u64 = 0;
+    let mut any_nan = false;
+    for d in ds {
+        let x = d.to_f64();
+        any_nan |= x.is_nan();
+        count = count.saturating_add(u64::from(x <= lim_f));
+    }
+    if any_nan {
+        Some(RVal::scalar_int(RInteger::NA))
+    } else {
+        Some(count_u64_to_rval(count))
+    }
+}
+
+/// Converts an exact non-negative logical sum `count` into R's `integer` (or `double` on `i32` overflow).
+///
+/// # Arguments
+/// * `count` - Non-negative match count.
+///
+/// # Returns
+/// Scalar [`RVal`].
+#[must_use]
+pub fn count_u64_to_rval(count: u64) -> RVal {
+    i32::try_from(count)
+        .ok()
+        .and_then(RInteger::from_finite_i32)
+        .map_or_else(
+            || {
+                RVal::scalar_dbl(RDouble::from_f64(rook_rt::seq::i64_to_f64_approx(
+                    i64::try_from(count).unwrap_or(i64::MAX),
+                )))
+            },
+            RVal::scalar_int,
+        )
 }
 
 /// Evaluates vectorized binary arithmetic (`+`, `-`, `*`, `/`, `^`, `%%`, `%/%`).
@@ -625,6 +1171,7 @@ pub fn eval_binary_arith(
         return Ok(RVal::Atomic(Rc::new(VecBox {
             storage: AtomicStorage::Complex(out),
             attrs,
+            all_finite_or_no_na: false,
         })));
     }
 
@@ -662,6 +1209,7 @@ pub fn eval_binary_arith(
         return Ok(RVal::Atomic(Rc::new(VecBox {
             storage: AtomicStorage::Integer(out),
             attrs,
+            all_finite_or_no_na: false,
         })));
     }
 
@@ -700,6 +1248,7 @@ pub fn eval_binary_arith(
     Ok(RVal::Atomic(Rc::new(VecBox {
         storage: AtomicStorage::Double(out),
         attrs,
+        all_finite_or_no_na: false,
     })))
 }
 
@@ -725,6 +1274,7 @@ pub fn eval_unary_op(op: &str, arg: &RVal, warns: &mut Vec<&'static str>) -> Roo
             return Ok(RVal::Atomic(Rc::new(VecBox {
                 storage: AtomicStorage::Raw(inv),
                 attrs,
+                all_finite_or_no_na: false,
             })));
         }
         if numeric_rank(arg).is_none() {
@@ -738,6 +1288,7 @@ pub fn eval_unary_op(op: &str, arg: &RVal, warns: &mut Vec<&'static str>) -> Roo
                 class: None,
                 ..attrs
             },
+            all_finite_or_no_na: false,
         })));
     }
     let negate = op == "-";
@@ -752,6 +1303,7 @@ pub fn eval_unary_op(op: &str, arg: &RVal, warns: &mut Vec<&'static str>) -> Roo
             Ok(RVal::Atomic(Rc::new(VecBox {
                 storage: AtomicStorage::Integer(mapped),
                 attrs,
+                all_finite_or_no_na: false,
             })))
         }
         Some(CoerceRank::Double) => {
@@ -772,6 +1324,7 @@ pub fn eval_unary_op(op: &str, arg: &RVal, warns: &mut Vec<&'static str>) -> Roo
             Ok(RVal::Atomic(Rc::new(VecBox {
                 storage: AtomicStorage::Double(mapped),
                 attrs,
+                all_finite_or_no_na: false,
             })))
         }
         Some(CoerceRank::Complex) => {
@@ -795,6 +1348,7 @@ pub fn eval_unary_op(op: &str, arg: &RVal, warns: &mut Vec<&'static str>) -> Roo
             Ok(RVal::Atomic(Rc::new(VecBox {
                 storage: AtomicStorage::Complex(mapped),
                 attrs,
+                all_finite_or_no_na: false,
             })))
         }
         Some(
@@ -950,6 +1504,7 @@ pub fn eval_relational(
     Ok(RVal::Atomic(Rc::new(VecBox {
         storage: AtomicStorage::Logical(out),
         attrs,
+        all_finite_or_no_na: false,
     })))
 }
 
@@ -995,6 +1550,7 @@ pub fn eval_vec_logic(
         return Ok(RVal::Atomic(Rc::new(VecBox {
             storage: AtomicStorage::Raw(out),
             attrs,
+            all_finite_or_no_na: false,
         })));
     }
 
@@ -1020,6 +1576,7 @@ pub fn eval_vec_logic(
     Ok(RVal::Atomic(Rc::new(VecBox {
         storage: AtomicStorage::Logical(out),
         attrs,
+        all_finite_or_no_na: false,
     })))
 }
 
@@ -1069,6 +1626,90 @@ pub fn signif_half_even(x: f64, digits: i32) -> f64 {
     round_half_even(x, dec)
 }
 
+/// Evaluates unary math intrinsics consuming owned `arg`, reusing uniquely-owned unattributed
+/// `Double` vector buffers in place when safe.
+///
+/// # Arguments
+/// * `func` - Unary math builtin name (`"floor"`, `"ceiling"`, `"trunc"`, `"sqrt"`, `"abs"`, etc.).
+/// * `arg` - Owned input [`RVal`].
+/// * `warns` - Warning accumulator.
+///
+/// # Returns
+/// Resulting [`RVal`].
+///
+/// # Errors
+/// Propagates non-numeric errors from [`eval_math_unary`].
+pub fn eval_math_unary_owned(
+    func: &str,
+    mut arg: RVal,
+    warns: &mut Vec<&'static str>,
+) -> RookResult<RVal> {
+    if !matches!(func, "Re" | "Im" | "Mod" | "Arg" | "Conj")
+        && let Some(dv_mut) = unique_unattributed_dbl_mut(&mut arg)
+    {
+        let mut nan_warn = false;
+        for slot in dv_mut.iter_mut() {
+            let d = *slot;
+            if !d.is_na_or_nan() {
+                let y = eval_scalar_f64_math(func, d.to_f64());
+                if y.is_nan() {
+                    nan_warn = true;
+                    *slot = RDouble::NAN;
+                } else {
+                    *slot = RDouble::from_f64(y);
+                }
+            } else if d.is_nan_not_na() {
+                *slot = RDouble::NAN;
+            }
+        }
+        if nan_warn {
+            warns.push(NAN_PRODUCED_WARNING);
+        }
+        return Ok(arg);
+    }
+    eval_math_unary(func, &arg, warns)
+}
+
+/// Evaluates a single real `f64` math intrinsic (`sqrt`, `abs`, `sign`, `sin`..`trunc`).
+///
+/// # Arguments
+/// * `func` - Builtin math function name.
+/// * `x` - Non-`NaN` `f64` input.
+///
+/// # Returns
+/// Evaluated `f64` result.
+#[inline]
+fn eval_scalar_f64_math(func: &str, x: f64) -> f64 {
+    match func {
+        "sqrt" => x.sqrt(),
+        "abs" => x.abs(),
+        "sign" => {
+            if x > 0.0 {
+                1.0
+            } else if x < 0.0 {
+                -1.0
+            } else {
+                0.0
+            }
+        }
+        "sin" => x.sin(),
+        "cos" => x.cos(),
+        "tan" => x.tan(),
+        "asin" => x.asin(),
+        "acos" => x.acos(),
+        "atan" => x.atan(),
+        "exp" => x.exp(),
+        "expm1" => x.exp_m1(),
+        "log" => x.ln(),
+        "log1p" => x.ln_1p(),
+        "log2" => x.log2(),
+        "log10" => x.log10(),
+        "floor" => x.floor(),
+        "ceiling" => x.ceil(),
+        _ => x.trunc(),
+    }
+}
+
 /// Evaluates unary mathematical and complex intrinsics (`sqrt`, `log`, `exp`, `sin`, `cos`, `abs`,
 /// `floor`, `ceiling`, `trunc`, `Re`, `Im`, `Mod`, `Arg`, `Conj`, `sign`).
 ///
@@ -1105,6 +1746,7 @@ pub fn eval_math_unary(func: &str, arg: &RVal, warns: &mut Vec<&'static str>) ->
             return Ok(RVal::Atomic(Rc::new(VecBox {
                 storage: AtomicStorage::Complex(out),
                 attrs,
+                all_finite_or_no_na: false,
             })));
         }
         let out = zs
@@ -1131,6 +1773,7 @@ pub fn eval_math_unary(func: &str, arg: &RVal, warns: &mut Vec<&'static str>) ->
         return Ok(RVal::Atomic(Rc::new(VecBox {
             storage: AtomicStorage::Double(out),
             attrs,
+            all_finite_or_no_na: false,
         })));
     }
 
@@ -1151,6 +1794,7 @@ pub fn eval_math_unary(func: &str, arg: &RVal, warns: &mut Vec<&'static str>) ->
             return Ok(RVal::Atomic(Rc::new(VecBox {
                 storage: AtomicStorage::Double(out),
                 attrs,
+                all_finite_or_no_na: false,
             })));
         }
         let out = zs
@@ -1190,6 +1834,7 @@ pub fn eval_math_unary(func: &str, arg: &RVal, warns: &mut Vec<&'static str>) ->
         return Ok(RVal::Atomic(Rc::new(VecBox {
             storage: AtomicStorage::Complex(out),
             attrs,
+            all_finite_or_no_na: false,
         })));
     }
 
@@ -1206,6 +1851,7 @@ pub fn eval_math_unary(func: &str, arg: &RVal, warns: &mut Vec<&'static str>) ->
         return Ok(RVal::Atomic(Rc::new(VecBox {
             storage: AtomicStorage::Integer(out),
             attrs,
+            all_finite_or_no_na: false,
         })));
     }
 
@@ -1220,35 +1866,7 @@ pub fn eval_math_unary(func: &str, arg: &RVal, warns: &mut Vec<&'static str>) ->
             if d.is_nan_not_na() {
                 return RDouble::NAN;
             }
-            let x = d.to_f64();
-            let y = match func {
-                "sqrt" => x.sqrt(),
-                "abs" => x.abs(),
-                "sign" => {
-                    if x > 0.0 {
-                        1.0
-                    } else if x < 0.0 {
-                        -1.0
-                    } else {
-                        0.0
-                    }
-                }
-                "sin" => x.sin(),
-                "cos" => x.cos(),
-                "tan" => x.tan(),
-                "asin" => x.asin(),
-                "acos" => x.acos(),
-                "atan" => x.atan(),
-                "exp" => x.exp(),
-                "expm1" => x.exp_m1(),
-                "log" => x.ln(),
-                "log1p" => x.ln_1p(),
-                "log2" => x.log2(),
-                "log10" => x.log10(),
-                "floor" => x.floor(),
-                "ceiling" => x.ceil(),
-                _ => x.trunc(),
-            };
+            let y = eval_scalar_f64_math(func, d.to_f64());
             if y.is_nan() {
                 nan_warn = true;
                 RDouble::NAN
@@ -1263,6 +1881,7 @@ pub fn eval_math_unary(func: &str, arg: &RVal, warns: &mut Vec<&'static str>) ->
     Ok(RVal::Atomic(Rc::new(VecBox {
         storage: AtomicStorage::Double(out),
         attrs,
+        all_finite_or_no_na: false,
     })))
 }
 
@@ -1550,6 +2169,7 @@ pub fn eval_cumulative(op: &str, arg: &RVal, warns: &mut Vec<&'static str>) -> R
         return Ok(RVal::Atomic(Rc::new(VecBox {
             storage: AtomicStorage::Integer(out),
             attrs,
+            all_finite_or_no_na: false,
         })));
     }
 
@@ -1583,6 +2203,7 @@ pub fn eval_cumulative(op: &str, arg: &RVal, warns: &mut Vec<&'static str>) -> R
     Ok(RVal::Atomic(Rc::new(VecBox {
         storage: AtomicStorage::Double(out),
         attrs,
+        all_finite_or_no_na: false,
     })))
 }
 

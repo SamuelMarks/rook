@@ -5,9 +5,11 @@
 //! `unwrap`, or primitive boolean flags.
 
 use crate::types::{
-    BenchSubcommand, BenchmarkCliArgs, MeasuredRuns, PgoMergeArgs, PgoTrainArgs, RBaselinePolicy,
-    ReleasePlatform, ReleaseReportArgs, ReleaseRunArgs, ReleaseTargetCompleteness, WarmupRuns,
+    BenchSubcommand, BenchmarkCliArgs, GnuRRegressionPolicy, MeasuredRuns, O3MonotonicityPolicy,
+    PgoMergeArgs, PgoTrainArgs, RBaselinePolicy, ReleasePlatform, ReleaseReportArgs,
+    ReleaseRunArgs, ReleaseTargetCompleteness, WarmupRuns,
 };
+use core::num::NonZeroU32;
 use rook_error::{RookError, RookResult};
 use std::path::{Path, PathBuf};
 
@@ -32,6 +34,8 @@ enum CompareValueFlag {
     RscriptBin,
     /// `--hyperfine-bin <path>`
     HyperfineBin,
+    /// `--max-rss-mib <N>`
+    MaxRssMib,
 }
 
 /// Classifies a CLI token into a known [`CompareValueFlag`].
@@ -55,6 +59,7 @@ fn parse_compare_flag(token: &str) -> RookResult<CompareValueFlag> {
         "--rook-bin" => Ok(CompareValueFlag::RookBin),
         "--rscript-bin" => Ok(CompareValueFlag::RscriptBin),
         "--hyperfine-bin" => Ok(CompareValueFlag::HyperfineBin),
+        "--max-rss-mib" => Ok(CompareValueFlag::MaxRssMib),
         other => Err(RookError::BenchmarkCliUsage {
             message: format!("unknown 'rook-bench compare' flag '{other}'"),
         }),
@@ -123,9 +128,20 @@ fn parse_compare_args(rest: &[String], default_root: &Path) -> RookResult<Benchm
     let mut rook_bin: Option<PathBuf> = None;
     let mut rscript_bin: Option<PathBuf> = None;
     let mut hyperfine_bin: Option<PathBuf> = None;
+    let mut o3_monotonicity = O3MonotonicityPolicy::Disabled;
+    let mut max_rss_mib: Option<NonZeroU32> = None;
+    let mut r_speedup_gate = GnuRRegressionPolicy::Disabled;
 
     let mut iter = rest.iter();
     while let Some(arg) = iter.next() {
+        if arg == "--enforce-o3-monotonicity" {
+            o3_monotonicity = O3MonotonicityPolicy::Enforce { tolerance_pct: 15 };
+            continue;
+        }
+        if arg == "--require-faster-than-r" {
+            r_speedup_gate = GnuRRegressionPolicy::RequireFasterThanGnuR;
+            continue;
+        }
         let kind = parse_compare_flag(arg)?;
         let val = take_flag_value(arg, &mut iter)?;
         match kind {
@@ -142,6 +158,13 @@ fn parse_compare_args(rest: &[String], default_root: &Path) -> RookResult<Benchm
             CompareValueFlag::RookBin => rook_bin = Some(PathBuf::from(val)),
             CompareValueFlag::RscriptBin => rscript_bin = Some(PathBuf::from(val)),
             CompareValueFlag::HyperfineBin => hyperfine_bin = Some(PathBuf::from(val)),
+            CompareValueFlag::MaxRssMib => {
+                let raw_mib = parse_u32_flag(arg, val)?;
+                let nz = NonZeroU32::new(raw_mib).ok_or_else(|| RookError::BenchmarkCliUsage {
+                    message: "--max-rss-mib must be >= 1".to_owned(),
+                })?;
+                max_rss_mib = Some(nz);
+            }
         }
     }
 
@@ -156,6 +179,9 @@ fn parse_compare_args(rest: &[String], default_root: &Path) -> RookResult<Benchm
         rook_bin,
         rscript_bin,
         hyperfine_bin,
+        o3_monotonicity,
+        max_rss_mib,
+        r_speedup_gate,
     })
 }
 

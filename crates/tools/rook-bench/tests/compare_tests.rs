@@ -2,15 +2,17 @@
 //! Deterministic 100% function, line, region, and branch coverage tests for `rook-bench`
 //! comparative benchmarking (`types`, `ports`, `json`, `markdown`, `cli`, and `compare`).
 
+use core::num::NonZeroU32;
 use rook_bench::{
     BENCHMARK_TABLE_END, BENCHMARK_TABLE_START, BenchCommandOutput, BenchCommandSpec, BenchFsPort,
     BenchProcessPort, BenchSubcommand, BenchmarkCliArgs, BenchmarkWorkloadRow, ByteCount,
-    CompilerModeMetrics, DurationMicros, MeasuredRuns, OsBenchProcessRunner, ProcessExitStatus,
-    RCompilerVersion, SampleStats, SpeedupVerdict, StdBenchFs, ToolDiscoveryEnv, WarmupRuns,
-    WorkloadStem, collect_filtered_workloads, format_duration_ms, format_kib, format_mib,
-    format_speed_ratio, format_speedup_verdict, parse_bench_cli, parse_hyperfine_json,
-    parse_scaled_u64, probe_official_r_version, render_benchmark_table, run_bench_cli_with_ports,
-    run_comparative_benchmarks, upsert_benchmark_table_in_markdown,
+    CompilerModeMetrics, DurationMicros, GnuRRegressionPolicy, MeasuredRuns, O3MonotonicityPolicy,
+    OsBenchProcessRunner, ProcessExitStatus, RCompilerVersion, SampleStats, SpeedupVerdict,
+    StdBenchFs, ToolDiscoveryEnv, WarmupRuns, WorkloadStem, collect_filtered_workloads,
+    format_duration_ms, format_kib, format_mib, format_speed_ratio, format_speedup_verdict,
+    parse_bench_cli, parse_hyperfine_json, parse_scaled_u64, probe_official_r_version,
+    render_benchmark_table, run_bench_cli_with_ports, run_comparative_benchmarks,
+    upsert_benchmark_table_in_markdown, verify_row_thresholds,
 };
 use rook_codegen::{LlvmToolDriver, OptLevel};
 use rook_error::{RookError, RookResult, ensure};
@@ -578,6 +580,9 @@ fn make_standard_fixture() -> RookResult<(FakeBenchFs, ToolDiscoveryEnv, Benchma
         rook_bin: None,
         rscript_bin: None,
         hyperfine_bin: None,
+        o3_monotonicity: O3MonotonicityPolicy::Disabled,
+        max_rss_mib: None,
+        r_speedup_gate: GnuRRegressionPolicy::Disabled,
     };
     Ok((fs, env, args))
 }
@@ -981,6 +986,10 @@ fn cli_parser_covers_all_subcommands_flags_and_errors() -> RookResult<()> {
         "/bin/Rscript",
         "--hyperfine-bin",
         "/bin/hyperfine",
+        "--enforce-o3-monotonicity",
+        "--max-rss-mib",
+        "32",
+        "--require-faster-than-r",
     ]);
     let parsed = parse_bench_cli(&full_args, root)?;
     ensure(
@@ -995,6 +1004,9 @@ fn cli_parser_covers_all_subcommands_flags_and_errors() -> RookResult<()> {
                 rook_bin: Some(PathBuf::from("/bin/rook")),
                 rscript_bin: Some(PathBuf::from("/bin/Rscript")),
                 hyperfine_bin: Some(PathBuf::from("/bin/hyperfine")),
+                o3_monotonicity: O3MonotonicityPolicy::Enforce { tolerance_pct: 15 },
+                max_rss_mib: NonZeroU32::new(32),
+                r_speedup_gate: GnuRRegressionPolicy::RequireFasterThanGnuR,
             }),
         "all compare flags parsed",
     )?;
@@ -1005,6 +1017,8 @@ fn cli_parser_covers_all_subcommands_flags_and_errors() -> RookResult<()> {
         &["rook-bench", "compare", "--warmup", "abc"],
         &["rook-bench", "compare", "--runs", "xyz"],
         &["rook-bench", "compare", "--runs", "0"],
+        &["rook-bench", "compare", "--max-rss-mib", "0"],
+        &["rook-bench", "compare", "--max-rss-mib", "bad"],
     ];
     for case in bad_cli_cases {
         ensure(
@@ -1079,6 +1093,106 @@ fn comparative_engine_executes_suite_and_updates_markdown() -> RookResult<()> {
         )
         .is_err(),
         "invalid CLI fails in run_bench_cli_with_ports",
+    )
+}
+
+/// Verifies `verify_row_thresholds` across `--max-rss-mib`, `--enforce-o3-monotonicity`, and `--require-faster-than-r`.
+#[test]
+fn verify_row_thresholds_enforces_rss_monotonicity_and_r_speedup() -> RookResult<()> {
+    let (fs, env, args) = make_standard_fixture()?;
+    let runner = ScriptedProcessRunner {
+        fs: &fs,
+        fault: RunnerFault::None,
+    };
+    let sample_row = BenchmarkWorkloadRow {
+        stem: WorkloadStem::try_new("14_recursive_closures_fib28")?,
+        official_r: CompilerModeMetrics {
+            compile: SampleStats {
+                median: DurationMicros::from_micros(200_000),
+                stddev: DurationMicros::from_micros(1_000),
+                peak_rss: ByteCount::from_bytes(80 * 1_048_576),
+            },
+            execution: SampleStats {
+                median: DurationMicros::from_micros(350_000),
+                stddev: DurationMicros::from_micros(2_000),
+                peak_rss: ByteCount::from_bytes(80 * 1_048_576),
+            },
+            artifact_size: ByteCount::from_bytes(10_000),
+        },
+        rook_o2: CompilerModeMetrics {
+            compile: SampleStats {
+                median: DurationMicros::from_micros(70_000),
+                stddev: DurationMicros::from_micros(1_000),
+                peak_rss: ByteCount::from_bytes(10 * 1_048_576),
+            },
+            execution: SampleStats {
+                median: DurationMicros::from_micros(20_000),
+                stddev: DurationMicros::from_micros(500),
+                peak_rss: ByteCount::from_bytes(10 * 1_048_576),
+            },
+            artifact_size: ByteCount::from_bytes(30_000),
+        },
+        rook_o3: CompilerModeMetrics {
+            compile: SampleStats {
+                median: DurationMicros::from_micros(70_000),
+                stddev: DurationMicros::from_micros(1_000),
+                peak_rss: ByteCount::from_bytes(10 * 1_048_576),
+            },
+            execution: SampleStats {
+                median: DurationMicros::from_micros(19_000),
+                stddev: DurationMicros::from_micros(500),
+                peak_rss: ByteCount::from_bytes(10 * 1_048_576),
+            },
+            artifact_size: ByteCount::from_bytes(30_000),
+        },
+    };
+    let mut strict_args = args;
+    strict_args.o3_monotonicity = O3MonotonicityPolicy::Enforce { tolerance_pct: 15 };
+    strict_args.max_rss_mib = NonZeroU32::new(32);
+    strict_args.r_speedup_gate = GnuRRegressionPolicy::RequireFasterThanGnuR;
+    verify_row_thresholds(&sample_row, &strict_args)?;
+    let _ = run_comparative_benchmarks(
+        &BenchmarkCliArgs {
+            suite_filter: Some("01_".to_owned()),
+            ..strict_args.clone()
+        },
+        &env,
+        &fs,
+        &runner,
+    )?;
+    ensure(
+        run_comparative_benchmarks(
+            &BenchmarkCliArgs {
+                suite_filter: Some("01_".to_owned()),
+                max_rss_mib: NonZeroU32::new(1),
+                ..strict_args.clone()
+            },
+            &env,
+            &fs,
+            &runner,
+        )
+        .is_err(),
+        "run_comparative_benchmarks propagates verify_row_thresholds failure",
+    )?;
+
+    let mut rss_fail_row = sample_row.clone();
+    rss_fail_row.rook_o3.execution.peak_rss = ByteCount::from_bytes(64 * 1_048_576);
+    ensure(
+        verify_row_thresholds(&rss_fail_row, &strict_args).is_err(),
+        "RSS > 32 MiB fails",
+    )?;
+    let mut mono_fail_row = sample_row.clone();
+    mono_fail_row.rook_o3.execution.median = DurationMicros::from_micros(50_000);
+    ensure(
+        verify_row_thresholds(&mono_fail_row, &strict_args).is_err(),
+        "O3 >> O2 fails monotonicity",
+    )?;
+    let mut r_reg_row = sample_row;
+    r_reg_row.rook_o2.execution.median = DurationMicros::from_micros(400_000);
+    r_reg_row.rook_o3.execution.median = DurationMicros::from_micros(400_000);
+    ensure(
+        verify_row_thresholds(&r_reg_row, &strict_args).is_err(),
+        "rook slower than R fails speedup gate",
     )
 }
 

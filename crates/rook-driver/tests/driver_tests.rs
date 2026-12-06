@@ -277,8 +277,23 @@ fn cli_parsers_cover_all_flags_opt_levels_and_error_branches() -> RookResult<()>
                     cpu: Some("x86-64-v3".to_owned()),
                     crt_linkage: CrtLinkage::StaticMt,
                 },
+                portable: false,
             },
         "build command with MSVC target overrides",
+    )?;
+    let portable_flag_cmd = parse_rook_args(&argv(&[
+        "rook",
+        "build",
+        "--portable",
+        "in.R",
+        "-o",
+        "out.bin",
+    ]))?;
+    let portable_ext_cmd = parse_rook_args(&argv(&["rook", "build", "in.R", "-o", "out.rookb"]))?;
+    ensure(
+        matches!(portable_flag_cmd, RookCommand::Build { portable: true, .. })
+            && matches!(portable_ext_cmd, RookCommand::Build { portable: true, .. }),
+        "build --portable and .rookb auto-detection",
     )?;
     let r_cmd = parse_rook_args(&argv(&[
         "rook",
@@ -346,10 +361,21 @@ fn cli_parsers_cover_all_flags_opt_levels_and_error_branches() -> RookResult<()>
     ensure(
         eb_cmd
             == RookCommand::ExecBundle {
+                input: None,
                 opt_level: OptLevel::O3,
                 trailing_args: vec!["argA".to_owned(), "argB".to_owned()],
             },
         "exec-bundle command",
+    )?;
+    let eb_file = parse_rook_args(&argv(&["rook", "exec-bundle", "prog.rookb", "--", "x"]))?;
+    ensure(
+        eb_file
+            == RookCommand::ExecBundle {
+                input: Some(PathBuf::from("prog.rookb")),
+                opt_level: OptLevel::O2,
+                trailing_args: vec!["x".to_owned()],
+            },
+        "exec-bundle file command",
     )?;
 
     for bad_rook in [
@@ -371,6 +397,7 @@ fn cli_parsers_cover_all_flags_opt_levels_and_error_branches() -> RookResult<()>
         &["rook", "fmt", "a.R", "b.R"][..],
         &["rook", "repl", "extra"][..],
         &["rook", "exec-bundle", "--bad"][..],
+        &["rook", "exec-bundle", "a.rookb", "b.rookb"][..],
         &["rook", "build", "in.R", "-o", "out", "--target"][..],
         &["rook", "build", "in.R", "-o", "out", "--msvc-crt", "bogus"][..],
         &["rook", "run", "in.R", "--target-cpu"][..],
@@ -489,6 +516,7 @@ fn fc1_and_rook_pipelines_aot_jit_fmt_repl_and_binaries_succeed() -> RookResult<
         vec!["rook-fc1", "--emit-hlrir", &bad_hl_str],
         vec!["rook-fc1", "--emit-rir", &bad_rir_str],
         vec!["rook-fc1", "--emit-mlir", &bad_r_str],
+        vec!["rook-fc1", "--emit-mlir", &bad_rir_str],
         vec!["rook-fc1", "--emit-llvm", &bad_r_str],
         vec!["rook-fc1", "--emit-asm", &bad_r_str],
         vec![
@@ -790,6 +818,130 @@ fn fc1_and_rook_pipelines_aot_jit_fmt_repl_and_binaries_succeed() -> RookResult<
         )?;
     }
 
+    // Portable `.rookb` build (`--portable` & `.rookb` extension), `rook run <out.rookb>`, and `rook exec-bundle <out.rookb>`!
+    let rookb_path = tmp.join("sample.rookb");
+    let rookb_str = rookb_path.to_string_lossy().into_owned();
+    run_rook_cli(
+        &argv(&[
+            "rook",
+            "build",
+            "--portable",
+            &r_str,
+            "-o",
+            &rookb_str,
+            "-O3",
+        ]),
+        &clang,
+        None,
+        &mut empty_in,
+        &mut Vec::new(),
+    )?;
+    let rookb_bytes = fs::read(&rookb_path)?;
+    ensure(
+        rookb_bytes.len() <= 2048 && rookb_bytes.starts_with(rook_eval::BUNDLE_MAGIC),
+        "portable .rookb is compact ROOKAOT v2",
+    )?;
+    let mut rookb_run_out = Vec::new();
+    run_rook_cli(
+        &argv(&["rook", "run", &rookb_str, "--", "u", "v"]),
+        &clang,
+        None,
+        &mut empty_in,
+        &mut rookb_run_out,
+    )?;
+    ensure(
+        String::from_utf8_lossy(&rookb_run_out).contains("[1] 52"),
+        "rook run sample.rookb printed [1] 52",
+    )?;
+    let mut rookb_eb_out = Vec::new();
+    run_rook_cli(
+        &argv(&["rook", "exec-bundle", &rookb_str, "--", "u"]),
+        &clang,
+        None,
+        &mut empty_in,
+        &mut rookb_eb_out,
+    )?;
+    ensure(
+        String::from_utf8_lossy(&rookb_eb_out).contains("[1] 51"),
+        "rook exec-bundle sample.rookb printed [1] 51",
+    )?;
+    let bad_rookb = tmp.join("corrupt.rookb");
+    fs::write(&bad_rookb, b"bad_bundle")?;
+    let bad_rookb_str = bad_rookb.to_string_lossy().into_owned();
+    ensure(
+        run_rook_cli(
+            &argv(&[
+                "rook",
+                "build",
+                "--portable",
+                "/nonexistent_p.R",
+                "-o",
+                &rookb_str,
+            ]),
+            &clang,
+            None,
+            &mut empty_in,
+            &mut Vec::new(),
+        )
+        .is_err()
+            && run_rook_cli(
+                &argv(&["rook", "build", "--portable", &bad_r_str, "-o", &rookb_str]),
+                &clang,
+                None,
+                &mut empty_in,
+                &mut Vec::new(),
+            )
+            .is_err()
+            && run_rook_cli(
+                &argv(&[
+                    "rook",
+                    "build",
+                    "--portable",
+                    &r_str,
+                    "-o",
+                    &tmp.to_string_lossy(),
+                ]),
+                &clang,
+                None,
+                &mut empty_in,
+                &mut Vec::new(),
+            )
+            .is_err()
+            && run_rook_cli(
+                &argv(&["rook", "run", "/nonexistent_bundle.rookb"]),
+                &clang,
+                None,
+                &mut empty_in,
+                &mut Vec::new(),
+            )
+            .is_err()
+            && run_rook_cli(
+                &argv(&["rook", "run", &bad_rookb_str]),
+                &clang,
+                None,
+                &mut empty_in,
+                &mut Vec::new(),
+            )
+            .is_err()
+            && run_rook_cli(
+                &argv(&["rook", "run", &rookb_str]),
+                &clang,
+                None,
+                &mut empty_in,
+                &mut FailingWriter { remaining_ok: 0 },
+            )
+            .is_err()
+            && run_rook_cli(
+                &argv(&["rook", "exec-bundle", "/nonexistent_eb.rookb"]),
+                &clang,
+                None,
+                &mut empty_in,
+                &mut Vec::new(),
+            )
+            .is_err(),
+        "portable .rookb build/run/exec-bundle error paths",
+    )?;
+
     // `rook exec-bundle` success and error paths (FailingReader, corrupt bundle, FailingWriter)
     let valid_bundle = rook_eval::PreloweredBundle::compile_source(
         rook_core::FileId::MIN,
@@ -1055,5 +1207,128 @@ fn all_twelve_conformance_and_lit_domains_pass_end_to_end() -> RookResult<()> {
             "negative_syntax file must fail `rook check`",
         )?;
     }
+    Ok(())
+}
+
+/// Dummy `extern "C"` entrypoint registered through `rook_driver_exec_bundle_with_kernels_c`.
+///
+/// # Arguments
+/// * `x` - Input `i32` lane.
+///
+/// # Returns
+/// `x * 3`.
+const extern "C" fn driver_test_i32_kernel(x: i32) -> i32 {
+    x.saturating_mul(3)
+}
+
+/// Tests `rook_driver_exec_bundle_with_kernels_c`, `exec_bundle_with_kernels_status`, and all 7
+/// exported `#[unsafe(no_mangle)]` `rook_rt_*` C-ABI symbols in `rook_driver`.
+#[test]
+fn driver_c_abi_native_kernels_and_rt_exports_cover_all_branches() -> RookResult<()> {
+    use rook_driver::{
+        exec_bundle_with_kernels_status, rook_driver_exec_bundle_with_kernels_c, rook_rt_alloc_vec,
+        rook_rt_buf_len, rook_rt_ensure_unique, rook_rt_fill_zero, rook_rt_matmul_blas,
+        rook_rt_release, rook_rt_retain,
+    };
+    use rook_rt::{
+        NativeKernelDescriptor, NativeKernelFn, NativeKernelSig, NativeParamAbi, NativeRetAbi,
+    };
+
+    let bundle = rook_eval::bundle::AotBundle::compile_source(
+        rook_core::FileId::MIN,
+        "tri <- function(n) n * 3L\nx <- tri(7L)\n",
+        rook_eval::OptLevelTag::O3,
+    )?
+    .encode();
+    let sig = NativeKernelSig::new(vec![NativeParamAbi::I32], NativeRetAbi::I32);
+    let sym = b"tri";
+    let fn_ptr = NativeKernelFn::I32Unary(driver_test_i32_kernel).raw_ptr();
+    let descs = [
+        NativeKernelDescriptor {
+            symbol_name_ptr: sym.as_ptr(),
+            symbol_name_len: sym.len(),
+            fn_ptr,
+            arity: 1,
+            sig_hash: sig.sig_hash(),
+            required_base_epoch: 0,
+        },
+        NativeKernelDescriptor {
+            symbol_name_ptr: core::ptr::null(),
+            symbol_name_len: 0,
+            fn_ptr: core::ptr::null(),
+            arity: 0,
+            sig_hash: 0,
+            required_base_epoch: 0,
+        },
+    ];
+    let arg0 = std::ffi::CString::new("rook_app").map_err(|e| RookError::Runtime {
+        message: e.to_string(),
+        span: None,
+    })?;
+    let arg1 = std::ffi::CString::new("--flag").map_err(|e| RookError::Runtime {
+        message: e.to_string(),
+        span: None,
+    })?;
+    let argv_ptrs: [*const core::ffi::c_char; 3] =
+        [arg0.as_ptr(), arg1.as_ptr(), core::ptr::null()];
+
+    // SAFETY: `bundle`, `descs`, and `argv_ptrs` all reference valid initialized stack/heap memory.
+    let rc_ok = unsafe {
+        rook_driver_exec_bundle_with_kernels_c(
+            bundle.as_ptr(),
+            bundle.len(),
+            descs.as_ptr(),
+            descs.len(),
+            3,
+            argv_ptrs.as_ptr(),
+        )
+    };
+    ensure(
+        rc_ok == 0,
+        "rook_driver_exec_bundle_with_kernels_c exited 0",
+    )?;
+
+    // Also exercise null bundle + non-zero `kernels_len` with null `kernels_ptr` + failing writer
+    // SAFETY: `bundle_len == 0` and `kernels_ptr` is null (guarded before slice creation).
+    let rc_bad = unsafe {
+        rook_driver_exec_bundle_with_kernels_c(
+            core::ptr::null(),
+            0,
+            core::ptr::null(),
+            2,
+            0,
+            core::ptr::null(),
+        )
+    };
+    ensure(rc_bad == 1, "empty bundle returns status 1")?;
+
+    let print_bundle = rook_eval::bundle::AotBundle::compile_source(
+        rook_core::FileId::MIN,
+        "print(1L)\n",
+        rook_eval::OptLevelTag::O3,
+    )?
+    .encode();
+    let mut err_buf = Vec::new();
+    let st_fail_w = exec_bundle_with_kernels_status(
+        &print_bundle,
+        &[],
+        Vec::new(),
+        &mut FailingWriter { remaining_ok: 0 },
+        &mut err_buf,
+    );
+    ensure(st_fail_w == 1, "writer failure returns status 1")?;
+
+    // Exercise all 7 exported `rook_rt_*` wrappers on `rook_driver`
+    let p1 = rook_rt_alloc_vec(4, 5, true);
+    let p2 = rook_rt_alloc_vec(4, 5, true);
+    ensure(rook_rt_buf_len(p1) == 4, "driver rook_rt_buf_len")?;
+    rook_rt_fill_zero(p1);
+    rook_rt_retain(p1);
+    let p1_u = rook_rt_ensure_unique(p1);
+    let pm = rook_rt_matmul_blas(p1_u, p2);
+    rook_rt_release(pm);
+    rook_rt_release(p1_u);
+    rook_rt_release(p1);
+    rook_rt_release(p2);
     Ok(())
 }

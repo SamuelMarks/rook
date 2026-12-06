@@ -15,7 +15,8 @@ use rook_core::{Unresolved, Verified};
 use rook_error::{RookError, RookResult, render_diagnostic};
 use rook_eval::{OptLevelTag, PreloweredBundle, RSession};
 use rook_hlrir::{
-    HlModule, lower_sema_module, optimize_hlrir, parse_hlrir, print_hlrir, verify_hlrir,
+    HlModule, lower_sema_module, optimize_hlrir, parse_hlrir, print_hlrir, scalarize_small_vectors,
+    verify_hlrir,
 };
 use rook_lexer::{format_token_stream, lex_source};
 use rook_parser::parse_source;
@@ -182,14 +183,22 @@ fn lower_to_optimized_mlir(
     ctx: &CodegenContext,
 ) -> RookResult<MlirModule> {
     let mut interner = SymbolInterner::new();
-    let rir_stage = if fmt == InputFormat::RirText {
-        PassStage::Raw
+    let opt_lvl = ctx.opt_level;
+    let opt_rir = if fmt == InputFormat::RirText {
+        lower_to_rir(fmt, file_id, src, PassStage::Raw, &mut interner)?
     } else {
-        PassStage::Optimized
+        lower_to_hlrir(fmt, file_id, src, PassStage::Optimized, &mut interner)
+            .and_then(|hl| {
+                if opt_lvl >= OptLevel::O2 {
+                    scalarize_small_vectors(hl)
+                } else {
+                    Ok(hl)
+                }
+            })
+            .and_then(|opt_hl| bufferize_hlrir(&opt_hl, &mut interner))
+            .and_then(optimize_rir)?
     };
-    lower_to_rir(fmt, file_id, src, rir_stage, &mut interner)
-        .and_then(|rir| lower_rir_to_mlir(ctx, &rir, &interner))
-        .and_then(|raw_mlir| run_mlir_passes(ctx, &raw_mlir))
+    lower_rir_to_mlir(ctx, &opt_rir, &interner).and_then(|raw_mlir| run_mlir_passes(ctx, &raw_mlir))
 }
 
 /// Ensures frontend-only flags (`--emit-tokens`, `--emit-ast`, `--unparse`, `--emit-sema`) receive `.R` input.
@@ -359,11 +368,21 @@ fn compile_aot_bundle_and_mlir(
     let mut interner = SymbolInterner::new();
     parse_source(file_id, src, &mut interner).and_then(|ast| {
         rook_eval::lower_ast::lower_ast_module(&ast, &interner)
-            .map(|stmts| PreloweredBundle::new(opt_level_to_tag(ctx.opt_level), stmts))
+            .map(|mut stmts| {
+                rook_eval::precompile_bundle_closures(&mut stmts);
+                PreloweredBundle::new(opt_level_to_tag(ctx.opt_level), stmts)
+            })
             .and_then(|bundle| {
                 analyze_module(Unresolved::new(ast), &mut interner)
                     .and_then(|sema| lower_sema_module(&sema, &mut interner))
                     .and_then(optimize_hlrir)
+                    .and_then(|hl| {
+                        if ctx.opt_level >= OptLevel::O2 {
+                            scalarize_small_vectors(hl)
+                        } else {
+                            Ok(hl)
+                        }
+                    })
                     .and_then(|opt_hl| bufferize_hlrir(&opt_hl, &mut interner))
                     .and_then(optimize_rir)
                     .and_then(|rir| lower_rir_to_mlir(ctx, &rir, &interner))
@@ -371,6 +390,66 @@ fn compile_aot_bundle_and_mlir(
                     .map(|mlir| (bundle.encode(), mlir))
             })
     })
+}
+
+/// Executes serialized `ROOKAOT` `bundle_bytes` in a fresh [`RSession`] and writes stdout to `out_writer`.
+///
+/// # Arguments
+/// * `bundle_bytes` - Raw `ROOKAOT` bundle bytes.
+/// * `trailing_args` - Script `commandArgs()` slice.
+/// * `out_writer` - Destination stdout stream.
+///
+/// # Returns
+/// `Ok(())` on success.
+///
+/// # Errors
+/// Propagates [`RookError::AotBundleCorrupt`], runtime errors, or stdout write errors.
+fn exec_bundle_to_writer(
+    bundle_bytes: &[u8],
+    trailing_args: &[String],
+    out_writer: &mut dyn Write,
+) -> RookResult<()> {
+    let mut session = RSession::new(trailing_args.to_vec());
+    let _ = session.eval_prelowered_bundle(bundle_bytes)?;
+    let stdout = session.take_stdout();
+    out_writer
+        .write_all(stdout.as_bytes())
+        .map_err(RookError::from)
+}
+
+/// Formats or verifies `input` according to `mode` for `rook fmt`.
+///
+/// # Arguments
+/// * `input` - `.R` script path.
+/// * `mode` - [`FmtMode`].
+/// * `out_writer` - Destination stdout stream for `PrintStdout`.
+///
+/// # Returns
+/// `Ok(())` on success.
+///
+/// # Errors
+/// Propagates I/O, parse, or formatting mismatch errors.
+fn execute_fmt_command(input: &Path, mode: FmtMode, out_writer: &mut dyn Write) -> RookResult<()> {
+    let (file_id, src) = load_disk_source(input)?;
+    let mut interner = SymbolInterner::new();
+    let formatted = parse_source(file_id, &src, &mut interner)
+        .and_then(|module| verify_ast_roundtrip(&module, &interner))?;
+    match mode {
+        FmtMode::PrintStdout => out_writer
+            .write_all(formatted.as_bytes())
+            .map_err(RookError::from),
+        FmtMode::WriteInPlace => fs::write(input, formatted).map_err(RookError::from),
+        FmtMode::CheckFormatted => {
+            if src == formatted {
+                Ok(())
+            } else {
+                Err(driver_err(
+                    "rook",
+                    format!("{} is not canonically formatted", input.display()),
+                ))
+            }
+        }
+    }
 }
 
 /// Executes a validated [`RookCommand`] (`build`, `run`, `check`, `fmt`, `repl`, or `exec-bundle`).
@@ -411,7 +490,15 @@ pub fn execute_rook_command(
             output,
             opt_level,
             target,
+            portable,
         } => {
+            if *portable {
+                let (file_id, src) = load_disk_source(input)?;
+                let bundle =
+                    PreloweredBundle::compile_source(file_id, &src, opt_level_to_tag(*opt_level))?;
+                return fs::write(output, bundle.encode())
+                    .map_err(|e| RookError::io_with_path(output, e));
+            }
             let ctx = CodegenContext::from_validated_target(target.resolve()?, *opt_level);
             let (file_id, src) = load_disk_source(input)?;
             let (bundle_bytes, opt_mlir) = compile_aot_bundle_and_mlir(file_id, &src, &ctx)?;
@@ -428,6 +515,11 @@ pub fn execute_rook_command(
             target,
             trailing_args,
         } => {
+            if input.extension().and_then(|e| e.to_str()) == Some("rookb") {
+                let bundle_bytes =
+                    fs::read(input).map_err(|e| RookError::io_with_path(input, e))?;
+                return exec_bundle_to_writer(&bundle_bytes, trailing_args, out_writer);
+            }
             let ctx = CodegenContext::from_validated_target(target.resolve()?, *opt_level);
             let (file_id, src) = load_disk_source(input)?;
             let mut jit = JitEngine::new(ctx);
@@ -454,43 +546,23 @@ pub fn execute_rook_command(
             )
             .map_err(RookError::from)
         }
-        RookCommand::Fmt { input, mode } => {
-            let (file_id, src) = load_disk_source(input)?;
-            let mut interner = SymbolInterner::new();
-            let formatted = parse_source(file_id, &src, &mut interner)
-                .and_then(|module| verify_ast_roundtrip(&module, &interner))?;
-            match mode {
-                FmtMode::PrintStdout => out_writer
-                    .write_all(formatted.as_bytes())
-                    .map_err(RookError::from),
-                FmtMode::WriteInPlace => fs::write(input, formatted).map_err(RookError::from),
-                FmtMode::CheckFormatted => {
-                    if src == formatted {
-                        Ok(())
-                    } else {
-                        Err(driver_err(
-                            "rook",
-                            format!("{} is not canonically formatted", input.display()),
-                        ))
-                    }
-                }
-            }
-        }
+        RookCommand::Fmt { input, mode } => execute_fmt_command(input, *mode, out_writer),
         RookCommand::Repl { opt_level } => run_repl(*opt_level, repl_in, out_writer),
         RookCommand::ExecBundle {
+            input,
             opt_level: _,
             trailing_args,
         } => {
-            let mut bundle_bytes = Vec::new();
-            repl_in
-                .read_to_end(&mut bundle_bytes)
-                .map_err(RookError::from)?;
-            let mut session = RSession::new(trailing_args.clone());
-            let _ = session.eval_prelowered_bundle(&bundle_bytes)?;
-            let stdout = session.take_stdout();
-            out_writer
-                .write_all(stdout.as_bytes())
-                .map_err(RookError::from)
+            let bundle_bytes = if let Some(path) = input {
+                fs::read(path).map_err(|e| RookError::io_with_path(path, e))?
+            } else {
+                let mut stdin_bytes = Vec::new();
+                repl_in
+                    .read_to_end(&mut stdin_bytes)
+                    .map_err(RookError::from)?;
+                stdin_bytes
+            };
+            exec_bundle_to_writer(&bundle_bytes, trailing_args, out_writer)
         }
     }
 }

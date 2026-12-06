@@ -12,8 +12,8 @@ use crate::markdown::{
 };
 use crate::ports::{BenchCommandSpec, BenchFsPort, BenchProcessPort, ToolDiscoveryEnv};
 use crate::types::{
-    BenchmarkCliArgs, BenchmarkWorkloadRow, ByteCount, CompilerModeMetrics, RCompilerVersion,
-    SampleStats, WorkloadStem,
+    BenchmarkCliArgs, BenchmarkWorkloadRow, ByteCount, CompilerModeMetrics, GnuRRegressionPolicy,
+    O3MonotonicityPolicy, RCompilerVersion, SampleStats, WorkloadStem,
 };
 use rook_error::{RookError, RookResult};
 use rook_lit::{parse_lit_directives, verify_filecheck};
@@ -513,7 +513,7 @@ fn benchmark_single_workload(
         ports,
     )?;
 
-    Ok(BenchmarkWorkloadRow {
+    let row = BenchmarkWorkloadRow {
         stem: stem.clone(),
         official_r: CompilerModeMetrics {
             compile: ref_cmp,
@@ -530,7 +530,90 @@ fn benchmark_single_workload(
             execution: o3_run,
             artifact_size: o3_size,
         },
-    })
+    };
+    verify_row_thresholds(&row, args)?;
+    Ok(row)
+}
+
+/// Validates optional Peak `RSS` (`--max-rss-mib`), `-O3` vs `-O2` monotonicity
+/// (`--enforce-o3-monotonicity`), and GNU R speedup (`--require-faster-than-r`) thresholds on `row`.
+///
+/// # Arguments
+/// * `row` - Measured [`BenchmarkWorkloadRow`].
+/// * `args` - [`BenchmarkCliArgs`] containing configured regression policies.
+///
+/// # Returns
+/// `Ok(())` when all enabled regression thresholds hold.
+///
+/// # Errors
+/// Returns [`RookError::ToolQualityGate`] when Peak `RSS`, `-O3` monotonicity, or GNU R speedup regresses.
+pub fn verify_row_thresholds(
+    row: &BenchmarkWorkloadRow,
+    args: &BenchmarkCliArgs,
+) -> RookResult<()> {
+    if let Some(limit_mib) = args.max_rss_mib {
+        let limit_bytes = u64::from(limit_mib.get()).saturating_mul(1_048_576);
+        let peak_bytes = row
+            .rook_o2
+            .execution
+            .peak_rss
+            .max_bytes(row.rook_o3.execution.peak_rss)
+            .bytes();
+        if peak_bytes > limit_bytes {
+            return Err(RookError::ToolQualityGate {
+                tool: "rook-bench",
+                message: format!(
+                    "workload '{}' Peak RSS ({} bytes) exceeded --max-rss-mib {} ({} bytes)",
+                    row.stem.as_str(),
+                    peak_bytes,
+                    limit_mib.get(),
+                    limit_bytes,
+                ),
+            });
+        }
+    }
+    if let O3MonotonicityPolicy::Enforce { tolerance_pct } = args.o3_monotonicity {
+        let o2_us = u128::from(row.rook_o2.execution.median.micros());
+        let o3_us = u128::from(row.rook_o3.execution.median.micros());
+        let noise_us = u128::from(
+            row.rook_o2
+                .execution
+                .stddev
+                .micros()
+                .saturating_add(row.rook_o3.execution.stddev.micros()),
+        );
+        let mult = 100_u128.saturating_add(u128::from(tolerance_pct));
+        // Include a 5 ms (`5_000 us`) OS `fork`/`exec`/`dyld` spawn-jitter floor for sub-15 ms CLI runs.
+        let allowed_us = (o2_us.saturating_mul(mult) / 100)
+            .saturating_add(noise_us)
+            .saturating_add(5_000);
+        if o3_us > allowed_us {
+            return Err(RookError::ToolQualityGate {
+                tool: "rook-bench",
+                message: format!(
+                    "workload '{}' violated -O3 monotonicity: -O3={} us > allowed {} us (-O2={} us)",
+                    row.stem.as_str(),
+                    o3_us,
+                    allowed_us,
+                    o2_us,
+                ),
+            });
+        }
+    }
+    if args.r_speedup_gate == GnuRRegressionPolicy::RequireFasterThanGnuR
+        && row.rook_o3.execution.median.micros() > row.official_r.execution.median.micros()
+    {
+        return Err(RookError::ToolQualityGate {
+            tool: "rook-bench",
+            message: format!(
+                "workload '{}' regressed behind official GNU R: rook -O3={} us > R={} us",
+                row.stem.as_str(),
+                row.rook_o3.execution.median.micros(),
+                row.official_r.execution.median.micros(),
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// Discovers sorted `.R` benchmark files in `suite_dir` matching optional `filter`.
@@ -603,6 +686,9 @@ pub fn run_comparative_benchmarks(
         rook_bin: args.rook_bin.clone(),
         rscript_bin: args.rscript_bin.clone(),
         hyperfine_bin: args.hyperfine_bin.clone(),
+        o3_monotonicity: args.o3_monotonicity,
+        max_rss_mib: args.max_rss_mib,
+        r_speedup_gate: args.r_speedup_gate,
     };
     let existing_md = fs.read_to_string(&resolved_args.markdown_out)?;
     let (md_before, md_after) = split_benchmark_table_markers(&existing_md)?;

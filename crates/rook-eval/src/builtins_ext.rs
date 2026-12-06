@@ -5,8 +5,8 @@
 
 use crate::arrays::{
     eval_aperm, eval_array, eval_backsolve_r, eval_cbind_rbind, eval_chol_r, eval_crossprod_r,
-    eval_det_r, eval_diag, eval_drop, eval_eigen_r, eval_matrix, eval_qr_r, eval_row_col_stat,
-    eval_solve_r, eval_svd_r, eval_transpose, eval_tri_mask,
+    eval_det_r, eval_diag, eval_drop, eval_eigen_r, eval_matrix_owned, eval_qr_q_r, eval_qr_r,
+    eval_qr_r_r, eval_row_col_stat, eval_solve_r, eval_svd_r, eval_transpose, eval_tri_mask,
 };
 use crate::coerce::{
     CoerceRank, combine_c, rank_of, to_chr_vec, to_dbl_vec, to_int_vec, to_lgl_vec, to_list_elems,
@@ -21,7 +21,15 @@ use crate::vm::Vm;
 use core::fmt::Write as _;
 use regex::Regex;
 use rook_core::{RDouble, RInteger, RLogical};
-use rook_rt::CompactSeqDesc;
+use rook_rt::hash_index::{
+    DoubleFirstPosTable, StringFirstPosTable, chr_any_duplicated, chr_duplicated,
+    dbl_any_duplicated, dbl_duplicated, in_int_compact_seq, in_int_slice, int_any_duplicated,
+    int_duplicated, match_int_in_compact_seq, match_int_slice, tabulate_int,
+};
+use rook_rt::{
+    CompactSeqDesc, NaSortPolicy, SortDirection, radix_order_f64, radix_order_i32, radix_sort_f64,
+    radix_sort_i32,
+};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -49,14 +57,14 @@ impl Vm {
             "seq" | "seq.int" | "seq_len" | "seq_along" | "rep" | "rep.int" | "rep_len" | "rev"
             | "head" | "tail" | "unlist" => self.eval_seq_rep_builtin(name, &args, env_id),
             "sort" | "order" | "unique" | "duplicated" | "anyDuplicated" | "match" | "%in%"
-            | "which" | "which.min" | "which.max" | "ifelse" => {
+            | "tabulate" | "which" | "which.min" | "which.max" | "ifelse" => {
                 self.eval_sort_match_builtin(name, &args, env_id)
             }
             "matrix" | "array" | "cbind" | "rbind" | "t" | "aperm" | "drop" | "crossprod"
             | "tcrossprod" | "outer" | "%o%" | "rowSums" | "colSums" | "rowMeans" | "colMeans"
             | "diag" | "diag<-" | "upper.tri" | "lower.tri" | "sweep" | "apply" | "lapply"
             | "sapply" | "vapply" | "solve" | "det" | "backsolve" | "chol" | "qr" | "qr.Q"
-            | "qr.R" | "eigen" | "svd" => self.eval_array_linalg_builtin(name, &args, env_id),
+            | "qr.R" | "eigen" | "svd" => self.eval_array_linalg_builtin(name, args, env_id),
             "paste" | "paste0" | "sprintf" | "nchar" | "substr" | "substring" | "toupper"
             | "tolower" | "trimws" | "grep" | "grepl" | "sub" | "gsub" | "strsplit" => {
                 self.eval_string_builtin(name, &args, env_id)
@@ -153,6 +161,7 @@ impl Vm {
                     RVal::CompactSeq(..)
                 ))))
             }
+            ".RookCall" => self.eval_rook_call(&args),
             _ => Err(rt_err(format!("could not find builtin '{name}'")).into()),
         }
     }
@@ -251,20 +260,19 @@ impl Vm {
                     if len_out == 1 {
                         return Ok(EvalOutput::vis(RVal::scalar_dbl(RDouble::from_f64(from_v))));
                     }
-                    let denom = len_out
-                        .saturating_sub(1)
-                        .to_string()
-                        .parse::<f64>()
-                        .unwrap_or(1.0);
+                    let denom = rook_rt::seq::i64_to_f64_approx(
+                        i64::try_from(len_out.saturating_sub(1)).unwrap_or(1),
+                    );
                     let step = by_v_opt
                         .unwrap_or_else(|| to_v_opt.map_or(1.0, |tv| (tv - from_v) / denom));
+                    let no_na = !from_v.is_nan() && !step.is_nan();
                     let out = (0..len_out)
                         .map(|k| {
-                            let kf = k.to_string().parse::<f64>().unwrap_or(0.0);
+                            let kf = rook_rt::seq::i64_to_f64_approx(i64::try_from(k).unwrap_or(0));
                             RDouble::from_f64(kf.mul_add(step, from_v))
                         })
                         .collect();
-                    return Ok(EvalOutput::vis(RVal::dbl_vec(out)));
+                    return Ok(EvalOutput::vis(RVal::dbl_vec_with_no_na(out, no_na)));
                 }
 
                 let to_v = to_v_opt.unwrap_or(1.0);
@@ -316,13 +324,14 @@ impl Vm {
                         .collect();
                     return Ok(EvalOutput::vis(RVal::int_vec(ints)));
                 }
+                let no_na = !from_v.is_nan() && !step.is_nan();
                 let out = (0..count)
                     .map(|k| {
-                        let kf = k.to_string().parse::<f64>().unwrap_or(0.0);
+                        let kf = rook_rt::seq::i64_to_f64_approx(i64::try_from(k).unwrap_or(0));
                         RDouble::from_f64(kf.mul_add(step, from_v))
                     })
                     .collect();
-                Ok(EvalOutput::vis(RVal::dbl_vec(out)))
+                Ok(EvalOutput::vis(RVal::dbl_vec_with_no_na(out, no_na)))
             }
             "rep" | "rep.int" | "rep_len" => {
                 let x = Self::arg_by_tag_or_pos(args, "x", 0).unwrap_or(&RVal::Null);
@@ -359,6 +368,45 @@ impl Vm {
                 )?;
                 let times_arg = Self::arg_by_tag_or_pos(args, "times", 1);
                 let mut warns = Vec::new();
+                if len_out.is_none()
+                    && let RVal::Atomic(vb) = x
+                    && vb.attrs.is_completely_empty()
+                    && let AtomicStorage::Double(slice) = &vb.storage
+                    && times_arg.is_none_or(|tv| tv.r_len_u64() == 1)
+                {
+                    let t = if let Some(tv) = times_arg {
+                        let counts = to_int_vec(tv, &mut warns)?;
+                        usize::try_from(
+                            counts.first().and_then(|i| i.to_finite_i32()).unwrap_or(-1),
+                        )
+                        .map_err(|_| rt_err("invalid 'times' argument"))?
+                    } else {
+                        1
+                    };
+                    let total = src_len.saturating_mul(each).saturating_mul(t);
+                    if u64::try_from(total).unwrap_or(u64::MAX)
+                        > CompactSeqDesc::MAX_MATERIALIZE_LEN
+                    {
+                        return Err(rt_err("result would be too long a vector").into());
+                    }
+                    let mut out = Vec::with_capacity(total);
+                    if each == 1 {
+                        for _ in 0..t {
+                            out.extend_from_slice(slice);
+                        }
+                    } else {
+                        for _ in 0..t {
+                            for &v in slice {
+                                out.extend(core::iter::repeat_n(v, each));
+                            }
+                        }
+                    }
+                    self.flush_warnings(warns, env_id)?;
+                    return Ok(EvalOutput::vis(RVal::dbl_vec_with_no_na(
+                        out,
+                        vb.all_finite_or_no_na,
+                    )));
+                }
                 let mut idx_1based: Vec<RInteger> = Vec::new();
 
                 if let Some(tv) = times_arg {
@@ -580,167 +628,19 @@ impl Vm {
     ) -> FlowResult {
         let mut warns = Vec::new();
         let res = match name {
-            "sort" | "order" => {
-                let x = Self::arg_by_tag_or_pos(args, "x", 0).unwrap_or(&RVal::Null);
-                let decreasing = Self::arg_by_tag_or_pos(args, "decreasing", 1)
-                    .map(|v| self.eval_scalar_cond(v))
-                    .transpose()?
-                    .unwrap_or(false);
-                if rank_of(x)? == CoerceRank::Character {
-                    let chrs = to_chr_vec(x).unwrap_or_default();
-                    let mut indices: Vec<usize> = (0..chrs.len()).collect();
-                    if name == "sort" {
-                        indices.retain(|&i| chrs.get(i).and_then(Option::as_ref).is_some());
-                    }
-                    indices.sort_by(|&a, &b| {
-                        match (
-                            chrs.get(a).and_then(Option::as_deref),
-                            chrs.get(b).and_then(Option::as_deref),
-                        ) {
-                            (Some(sa), Some(sb)) => {
-                                if decreasing {
-                                    sb.cmp(sa)
-                                } else {
-                                    sa.cmp(sb)
-                                }
-                            }
-                            (Some(_), None) => core::cmp::Ordering::Less,
-                            (None, Some(_)) => core::cmp::Ordering::Greater,
-                            (None, None) => core::cmp::Ordering::Equal,
-                        }
-                    });
-                    let idx_1: Vec<RInteger> = indices
-                        .into_iter()
-                        .map(|i| {
-                            RInteger::from_finite_i32(
-                                i32::try_from(i.saturating_add(1)).unwrap_or(1),
-                            )
-                            .unwrap_or(RInteger::NA)
-                        })
-                        .collect();
-                    if name == "order" {
-                        RVal::int_vec(idx_1)
-                    } else {
-                        eval_subset_single(x, &[RVal::int_vec(idx_1)], false, &mut warns)
-                            .unwrap_or(RVal::Null)
-                    }
-                } else {
-                    let dbls = to_dbl_vec(x, &mut warns)?;
-                    let mut indices: Vec<usize> = (0..dbls.len()).collect();
-                    if name == "sort" {
-                        indices.retain(|&i| dbls.get(i).is_some_and(|d| !d.is_na_or_nan()));
-                    }
-                    indices.sort_by(|&a, &b| {
-                        let da = dbls.get(a).copied().unwrap_or(RDouble::NA);
-                        let db = dbls.get(b).copied().unwrap_or(RDouble::NA);
-                        match (da.is_na_or_nan(), db.is_na_or_nan()) {
-                            (false, false) => {
-                                let ord = da
-                                    .to_f64()
-                                    .partial_cmp(&db.to_f64())
-                                    .unwrap_or(core::cmp::Ordering::Equal);
-                                if decreasing { ord.reverse() } else { ord }
-                            }
-                            (false, true) => core::cmp::Ordering::Less,
-                            (true, false) => core::cmp::Ordering::Greater,
-                            (true, true) => core::cmp::Ordering::Equal,
-                        }
-                    });
-                    let idx_1: Vec<RInteger> = indices
-                        .into_iter()
-                        .map(|i| {
-                            RInteger::from_finite_i32(
-                                i32::try_from(i.saturating_add(1)).unwrap_or(1),
-                            )
-                            .unwrap_or(RInteger::NA)
-                        })
-                        .collect();
-                    if name == "order" {
-                        RVal::int_vec(idx_1)
-                    } else {
-                        eval_subset_single(x, &[RVal::int_vec(idx_1)], false, &mut warns)
-                            .unwrap_or(RVal::Null)
-                    }
-                }
-            }
+            "sort" => self.eval_sort_builtin(args, &mut warns)?,
+            "order" => self.eval_order_builtin(args, &mut warns)?,
             "unique" | "duplicated" | "anyDuplicated" => {
                 let x = args.first().map_or(&RVal::Null, |(_, v)| v);
-                let items = to_list_elems(x)?;
-                let mut seen: Vec<RVal> = Vec::new();
-                let mut is_dup = Vec::with_capacity(items.len());
-                for (idx, item) in items.into_iter().enumerate() {
-                    let found = seen.iter().any(|prev| self.r_identical(prev, &item));
-                    if found {
-                        if name == "anyDuplicated" {
-                            let p1 = i32::try_from(idx.saturating_add(1)).unwrap_or(0);
-                            return Ok(EvalOutput::vis(RVal::scalar_int(
-                                RInteger::from_finite_i32(p1).unwrap_or(RInteger::ZERO),
-                            )));
-                        }
-                        is_dup.push(RLogical::True);
-                    } else {
-                        seen.push(item);
-                        is_dup.push(RLogical::False);
-                    }
-                }
-                if name == "anyDuplicated" {
-                    RVal::scalar_int(RInteger::ZERO)
-                } else if name == "duplicated" {
-                    RVal::lgl_vec(is_dup)
-                } else {
-                    let keep: Vec<RLogical> =
-                        is_dup.into_iter().map(RLogical::kleene_not).collect();
-                    eval_subset_single(x, &[RVal::lgl_vec(keep)], false, &mut warns)?
-                }
+                return self.eval_unique_dup_builtin(name, x);
             }
-            "match" | "%in%" => {
-                let x = Self::arg_by_tag_or_pos(args, "x", 0).unwrap_or(&RVal::Null);
-                let table = Self::arg_by_tag_or_pos(args, "table", 1).unwrap_or(&RVal::Null);
-                let nomatch = Self::arg_by_tag_or_pos(args, "nomatch", 2)
-                    .and_then(|v| to_int_vec(v, &mut warns).ok())
-                    .and_then(|v| v.first().copied())
-                    .unwrap_or(RInteger::NA);
-                let max_r = rank_of(x)?.max(rank_of(table)?);
-                let positions: Vec<Option<usize>> = if max_r == CoerceRank::Character {
-                    let xv = to_chr_vec(x).unwrap_or_default();
-                    let tv = to_chr_vec(table).unwrap_or_default();
-                    xv.into_iter()
-                        .map(|xk| tv.iter().position(|tk| *tk == xk))
-                        .collect()
-                } else {
-                    let xv = to_dbl_vec(x, &mut warns)?;
-                    let tv = to_dbl_vec(table, &mut warns)?;
-                    xv.into_iter()
-                        .map(|xd| {
-                            tv.iter().position(|td| {
-                                (xd.is_na_real() && td.is_na_real())
-                                    || (xd.is_nan_not_na() && td.is_nan_not_na())
-                                    || (!xd.is_na_or_nan()
-                                        && !td.is_na_or_nan()
-                                        && (xd.to_f64() - td.to_f64()).abs() == 0.0)
-                            })
-                        })
-                        .collect()
-                };
-                if name == "%in%" {
-                    RVal::lgl_vec(
-                        positions
-                            .into_iter()
-                            .map(|p| RLogical::from_bool(p.is_some()))
-                            .collect(),
-                    )
-                } else {
-                    RVal::int_vec(
-                        positions
-                            .into_iter()
-                            .map(|p| {
-                                p.and_then(|idx| i32::try_from(idx.saturating_add(1)).ok())
-                                    .and_then(RInteger::from_finite_i32)
-                                    .unwrap_or(nomatch)
-                            })
-                            .collect(),
-                    )
-                }
+            "match" | "%in%" => eval_match_in_fast(name == "%in%", args, &mut warns)?,
+            "tabulate" => {
+                let bin_v = Self::arg_by_tag_or_pos(args, "bin", 0).unwrap_or(&RVal::Null);
+                let nbins =
+                    self.opt_usize_arg(Self::arg_by_tag_or_pos(args, "nbins", 1), env_id)?;
+                let bins = to_int_vec(bin_v, &mut warns)?;
+                RVal::int_vec(tabulate_int(&bins, nbins))
             }
             "which" => {
                 let x = args.first().map_or(&RVal::Null, |(_, v)| v);
@@ -837,352 +737,356 @@ impl Vm {
     fn eval_array_linalg_builtin(
         &mut self,
         name: &str,
-        args: &[(Option<String>, RVal)],
+        mut args: Vec<(Option<String>, RVal)>,
         env_id: u32,
     ) -> FlowResult {
         let mut warns = Vec::new();
-        let res = match name {
-            "matrix" => {
-                let data = Self::arg_by_tag_or_pos(args, "data", 0)
-                    .cloned()
-                    .unwrap_or_else(|| RVal::scalar_lgl(RLogical::Na));
-                let nr = self.opt_usize_arg(Self::arg_by_tag_or_pos(args, "nrow", 1), env_id)?;
-                let nc = self.opt_usize_arg(Self::arg_by_tag_or_pos(args, "ncol", 2), env_id)?;
-                let byrow = Self::arg_by_tag_or_pos(args, "byrow", 3)
-                    .map(|v| self.eval_scalar_cond(v))
-                    .transpose()?
-                    .unwrap_or(false);
-                let dn = Self::arg_by_tag_or_pos(args, "dimnames", 4).unwrap_or(&RVal::Null);
-                eval_matrix(&data, nr, nc, byrow, dn, &mut warns)?
-            }
-            "array" => {
-                let data = Self::arg_by_tag_or_pos(args, "data", 0)
-                    .cloned()
-                    .unwrap_or_else(|| RVal::scalar_lgl(RLogical::Na));
-                let dim_v = Self::arg_by_tag_or_pos(args, "dim", 1);
-                let dims: Vec<usize> = if let Some(dv) = dim_v {
-                    to_int_vec(dv, &mut warns)?
-                        .into_iter()
-                        .map(|i| {
-                            i.to_finite_i32()
-                                .and_then(|n| usize::try_from(n).ok())
-                                .ok_or_else(|| rt_err("invalid 'dim' argument"))
-                        })
-                        .collect::<Result<_, _>>()?
-                } else {
-                    vec![usize::try_from(data.r_len_u64()).unwrap_or(1).max(1)]
-                };
-                let dn = Self::arg_by_tag_or_pos(args, "dimnames", 2).unwrap_or(&RVal::Null);
-                eval_array(&data, dims, dn, &mut warns)?
-            }
-            "cbind" | "rbind" => eval_cbind_rbind(args, name == "cbind", &mut warns)?,
-            "t" => eval_transpose(args.first().map_or(&RVal::Null, |(_, v)| v), &mut warns)?,
-            "aperm" => {
-                let a = Self::arg_by_tag_or_pos(args, "a", 0).unwrap_or(&RVal::Null);
-                let perm = if let Some(pv) = Self::arg_by_tag_or_pos(args, "perm", 1) {
-                    if matches!(pv, RVal::Null) {
-                        Vec::new()
-                    } else {
-                        to_int_vec(pv, &mut warns)?
+        let res = if name == "matrix" {
+            let nr = self.opt_usize_arg(Self::arg_by_tag_or_pos(&args, "nrow", 1), env_id)?;
+            let nc = self.opt_usize_arg(Self::arg_by_tag_or_pos(&args, "ncol", 2), env_id)?;
+            let byrow = Self::arg_by_tag_or_pos(&args, "byrow", 3)
+                .map(|v| self.eval_scalar_cond(v))
+                .transpose()?
+                .unwrap_or(false);
+            let dn = Self::arg_by_tag_or_pos(&args, "dimnames", 4)
+                .cloned()
+                .unwrap_or(RVal::Null);
+            let data = if let Some((_, slot)) =
+                args.iter_mut().find(|(t, _)| t.as_deref() == Some("data"))
+            {
+                core::mem::replace(slot, RVal::Null)
+            } else if let Some((_, slot)) = args
+                .iter_mut()
+                .find(|(t, _)| t.as_deref().is_none_or(str::is_empty))
+            {
+                core::mem::replace(slot, RVal::Null)
+            } else {
+                RVal::scalar_lgl(RLogical::Na)
+            };
+            eval_matrix_owned(data, nr, nc, byrow, &dn, &mut warns)?
+        } else {
+            let args = args.as_slice();
+            match name {
+                "array" => {
+                    let data = Self::arg_by_tag_or_pos(args, "data", 0)
+                        .cloned()
+                        .unwrap_or_else(|| RVal::scalar_lgl(RLogical::Na));
+                    let dim_v = Self::arg_by_tag_or_pos(args, "dim", 1);
+                    let dims: Vec<usize> = if let Some(dv) = dim_v {
+                        to_int_vec(dv, &mut warns)?
                             .into_iter()
                             .map(|i| {
                                 i.to_finite_i32()
                                     .and_then(|n| usize::try_from(n).ok())
-                                    .ok_or_else(|| rt_err("invalid 'perm' argument"))
+                                    .ok_or_else(|| rt_err("invalid 'dim' argument"))
                             })
                             .collect::<Result<_, _>>()?
-                    }
-                } else {
-                    Vec::new()
-                };
-                eval_aperm(a, &perm, &mut warns)?
-            }
-            "drop" => eval_drop(args.first().map_or(&RVal::Null, |(_, v)| v)),
-            "crossprod" | "tcrossprod" => {
-                let x = Self::arg_by_tag_or_pos(args, "x", 0).unwrap_or(&RVal::Null);
-                let y = Self::arg_by_tag_or_pos(args, "y", 1).filter(|v| !matches!(v, RVal::Null));
-                eval_crossprod_r(x, y, name == "tcrossprod", &mut warns)?
-            }
-            "outer" | "%o%" => {
-                let Some(x) = Self::arg_by_tag_or_pos(args, "X", 0) else {
-                    return Err(rt_err("argument \"X\" is missing, with no default").into());
-                };
-                let Some(y) = Self::arg_by_tag_or_pos(args, "Y", 1) else {
-                    return Err(rt_err("argument \"Y\" is missing, with no default").into());
-                };
-                let fun_arg = Self::arg_by_tag_or_pos(args, "FUN", 2)
-                    .cloned()
-                    .unwrap_or_else(|| RVal::scalar_str("*"));
-                let fun = self.resolve_fun_arg(fun_arg, env_id)?;
-                let nx = usize::try_from(x.r_len_u64()).unwrap_or(0);
-                let ny = usize::try_from(y.r_len_u64()).unwrap_or(0);
-                let x_rep = self
-                    .eval_seq_rep_builtin(
-                        "rep",
-                        &[
-                            (Some("x".to_owned()), x.clone()),
-                            (
-                                Some("times".to_owned()),
-                                RVal::scalar_int(
-                                    RInteger::from_finite_i32(i32::try_from(ny).unwrap_or(0))
-                                        .unwrap_or(RInteger::ZERO),
-                                ),
-                            ),
-                        ],
-                        env_id,
-                    )?
-                    .value;
-                let y_rep = self
-                    .eval_seq_rep_builtin(
-                        "rep",
-                        &[
-                            (Some("x".to_owned()), y.clone()),
-                            (
-                                Some("each".to_owned()),
-                                RVal::scalar_int(
-                                    RInteger::from_finite_i32(i32::try_from(nx).unwrap_or(0))
-                                        .unwrap_or(RInteger::ZERO),
-                                ),
-                            ),
-                        ],
-                        env_id,
-                    )?
-                    .value;
-                let mut prod = self
-                    .invoke_evaluated_callable(fun, vec![(None, x_rep), (None, y_rep)], env_id)?
-                    .value;
-                let mut out_dims = x
-                    .attrs()
-                    .and_then(|a| a.dim.clone())
-                    .unwrap_or_else(|| vec![nx]);
-                out_dims.extend(
-                    y.attrs()
-                        .and_then(|a| a.dim.clone())
-                        .unwrap_or_else(|| vec![ny]),
-                );
-                let mut out_dn: Vec<Option<Vec<Option<String>>>> = Vec::new();
-                if let Some(xdn) = x.attrs().and_then(|a| a.dimnames.clone()) {
-                    out_dn.extend(xdn);
-                } else {
-                    out_dn.push(x.attrs().and_then(|a| a.names.clone()));
-                }
-                if let Some(ydn) = y.attrs().and_then(|a| a.dimnames.clone()) {
-                    out_dn.extend(ydn);
-                } else {
-                    out_dn.push(y.attrs().and_then(|a| a.names.clone()));
-                }
-                let at = prod.attrs_mut(&mut self.cow_copies)?;
-                at.names = None;
-                at.dim = Some(out_dims);
-                at.dimnames = out_dn.iter().any(Option::is_some).then_some(out_dn);
-                prod
-            }
-            "rowSums" | "colSums" | "rowMeans" | "colMeans" => {
-                let x = Self::arg_by_tag_or_pos(args, "x", 0).unwrap_or(&RVal::Null);
-                let na_rm = Self::arg_by_tag_or_pos(args, "na.rm", 1)
-                    .map(|v| self.eval_scalar_cond(v))
-                    .transpose()?
-                    .unwrap_or(false);
-                eval_row_col_stat(
-                    x,
-                    name.starts_with("row"),
-                    name.ends_with("Means"),
-                    na_rm,
-                    &mut warns,
-                )?
-            }
-            "diag" => {
-                let x = Self::arg_by_tag_or_pos(args, "x", 0)
-                    .cloned()
-                    .unwrap_or_else(|| RVal::scalar_int(RInteger::ONE));
-                let nr = self.opt_usize_arg(Self::arg_by_tag_or_pos(args, "nrow", 1), env_id)?;
-                let nc = self.opt_usize_arg(Self::arg_by_tag_or_pos(args, "ncol", 2), env_id)?;
-                eval_diag(&x, nr, nc, &mut warns)?
-            }
-            "diag<-" => {
-                let mut x = args.first().map_or(RVal::Null, |(_, v)| v.clone());
-                let rhs = args.last().map_or(&RVal::Null, |(_, v)| v);
-                let Some(dims) = x.attrs().and_then(|a| a.dim.clone()) else {
-                    return Err(rt_err("only matrix diagonals can be replaced").into());
-                };
-                if dims.len() != 2 {
-                    return Err(rt_err("only matrix diagonals can be replaced").into());
-                }
-                let nr = dims.first().copied().unwrap_or(0);
-                let nc = dims.get(1).copied().unwrap_or(0);
-                let k = nr.min(nc);
-                let diag_idx: Vec<RInteger> = (0..k)
-                    .map(|i| {
-                        let p1 = i.saturating_mul(nr).saturating_add(i).saturating_add(1);
-                        RInteger::from_finite_i32(i32::try_from(p1).unwrap_or(1))
-                            .unwrap_or(RInteger::NA)
-                    })
-                    .collect();
-                apply_subassign_single(
-                    &mut x,
-                    &[RVal::int_vec(diag_idx)],
-                    rhs,
-                    &mut self.cow_copies,
-                    &mut warns,
-                )?;
-                self.flush_warnings(warns, env_id)?;
-                return Ok(EvalOutput::invis(x));
-            }
-            "upper.tri" | "lower.tri" => {
-                let x = Self::arg_by_tag_or_pos(args, "x", 0).unwrap_or(&RVal::Null);
-                let diag = Self::arg_by_tag_or_pos(args, "diag", 1)
-                    .map(|v| self.eval_scalar_cond(v))
-                    .transpose()?
-                    .unwrap_or(false);
-                eval_tri_mask(x, name == "upper.tri", diag)?
-            }
-            "sweep" => {
-                let x = Self::arg_by_tag_or_pos(args, "x", 0).unwrap_or(&RVal::Null);
-                let margin = self
-                    .opt_usize_arg(Self::arg_by_tag_or_pos(args, "MARGIN", 1), env_id)?
-                    .unwrap_or(1);
-                let stats = Self::arg_by_tag_or_pos(args, "STATS", 2).unwrap_or(&RVal::Null);
-                let fun_arg = Self::arg_by_tag_or_pos(args, "FUN", 3)
-                    .cloned()
-                    .unwrap_or_else(|| RVal::scalar_str("-"));
-                let fun = self.resolve_fun_arg(fun_arg, env_id)?;
-                let Some(dims) = x.attrs().and_then(|a| a.dim.as_ref()) else {
-                    return Err(rt_err("'x' must be an array").into());
-                };
-                let nr = dims.first().copied().unwrap_or(0);
-                let nc = dims.get(1).copied().unwrap_or(0);
-                let expanded_stats = if margin == 1 {
-                    self.eval_seq_rep_builtin(
-                        "rep",
-                        &[
-                            (Some("x".to_owned()), stats.clone()),
-                            (
-                                Some("times".to_owned()),
-                                RVal::scalar_int(
-                                    RInteger::from_finite_i32(i32::try_from(nc).unwrap_or(0))
-                                        .unwrap_or(RInteger::ZERO),
-                                ),
-                            ),
-                        ],
-                        env_id,
-                    )?
-                    .value
-                } else {
-                    self.eval_seq_rep_builtin(
-                        "rep",
-                        &[
-                            (Some("x".to_owned()), stats.clone()),
-                            (
-                                Some("each".to_owned()),
-                                RVal::scalar_int(
-                                    RInteger::from_finite_i32(i32::try_from(nr).unwrap_or(0))
-                                        .unwrap_or(RInteger::ZERO),
-                                ),
-                            ),
-                        ],
-                        env_id,
-                    )?
-                    .value
-                };
-                self.invoke_evaluated_callable(
-                    fun,
-                    vec![(None, x.clone()), (None, expanded_stats)],
-                    env_id,
-                )?
-                .value
-            }
-            "apply" => {
-                let x = Self::arg_by_tag_or_pos(args, "X", 0).unwrap_or(&RVal::Null);
-                let margin = self
-                    .opt_usize_arg(Self::arg_by_tag_or_pos(args, "MARGIN", 1), env_id)?
-                    .unwrap_or(1);
-                let fun_arg = Self::arg_by_tag_or_pos(args, "FUN", 2)
-                    .cloned()
-                    .ok_or_else(|| rt_err("argument \"FUN\" is missing"))?;
-                let fun = self.resolve_fun_arg(fun_arg, env_id)?;
-                let Some(dims) = x.attrs().and_then(|a| a.dim.clone()) else {
-                    return Err(rt_err("dim(X) must have a positive length").into());
-                };
-                let nr = dims.first().copied().unwrap_or(0);
-                let nc = dims.get(1).copied().unwrap_or(0);
-                let count = if margin == 1 { nr } else { nc };
-                let mut results: Vec<(Option<String>, RVal)> = Vec::with_capacity(count);
-                for k in 1..=count {
-                    let k_ri = RVal::scalar_int(
-                        RInteger::from_finite_i32(i32::try_from(k).unwrap_or(1))
-                            .unwrap_or(RInteger::ONE),
-                    );
-                    let subs = if margin == 1 {
-                        vec![k_ri, RVal::MissingArg]
                     } else {
-                        vec![RVal::MissingArg, k_ri]
+                        vec![usize::try_from(data.r_len_u64()).unwrap_or(1).max(1)]
                     };
-                    let slice = eval_subset_single(x, &subs, true, &mut warns)?;
-                    let r = self
-                        .invoke_evaluated_callable(fun.clone(), vec![(None, slice)], env_id)?
-                        .value;
-                    results.push((None, r));
+                    let dn = Self::arg_by_tag_or_pos(args, "dimnames", 2).unwrap_or(&RVal::Null);
+                    eval_array(&data, dims, dn, &mut warns)?
                 }
-                combine_c(&results, &mut warns)?
-            }
-            "lapply" | "sapply" | "vapply" => {
-                let x = Self::arg_by_tag_or_pos(args, "X", 0).unwrap_or(&RVal::Null);
-                let fun_arg = Self::arg_by_tag_or_pos(args, "FUN", 1)
-                    .cloned()
-                    .ok_or_else(|| rt_err("argument \"FUN\" is missing"))?;
-                let fun = self.resolve_fun_arg(fun_arg, env_id)?;
-                let elems = to_list_elems(x)?;
-                let nms = x.attrs().and_then(|a| a.names.clone());
-                let mut out_elems = Vec::with_capacity(elems.len());
-                for el in elems {
-                    let r = self
-                        .invoke_evaluated_callable(fun.clone(), vec![(None, el)], env_id)?
-                        .value;
-                    out_elems.push(r);
+                "cbind" | "rbind" => eval_cbind_rbind(args, name == "cbind", &mut warns)?,
+                "t" => eval_transpose(args.first().map_or(&RVal::Null, |(_, v)| v), &mut warns)?,
+                "aperm" => {
+                    let a = Self::arg_by_tag_or_pos(args, "a", 0).unwrap_or(&RVal::Null);
+                    let perm = if let Some(pv) = Self::arg_by_tag_or_pos(args, "perm", 1) {
+                        if matches!(pv, RVal::Null) {
+                            Vec::new()
+                        } else {
+                            to_int_vec(pv, &mut warns)?
+                                .into_iter()
+                                .map(|i| {
+                                    i.to_finite_i32()
+                                        .and_then(|n| usize::try_from(n).ok())
+                                        .ok_or_else(|| rt_err("invalid 'perm' argument"))
+                                })
+                                .collect::<Result<_, _>>()?
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    eval_aperm(a, &perm, &mut warns)?
                 }
-                if name == "lapply" {
-                    RVal::list_with_names(out_elems, nms)
-                } else {
-                    let pairs: Vec<(Option<String>, RVal)> = out_elems
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, v)| {
-                            let tag = nms.as_ref().and_then(|n| n.get(i)).cloned().flatten();
-                            (tag, v)
+                "drop" => eval_drop(args.first().map_or(&RVal::Null, |(_, v)| v)),
+                "crossprod" | "tcrossprod" => {
+                    let x = Self::arg_by_tag_or_pos(args, "x", 0).unwrap_or(&RVal::Null);
+                    let y =
+                        Self::arg_by_tag_or_pos(args, "y", 1).filter(|v| !matches!(v, RVal::Null));
+                    eval_crossprod_r(x, y, name == "tcrossprod", &mut warns)?
+                }
+                "outer" | "%o%" => {
+                    let Some(x) = Self::arg_by_tag_or_pos(args, "X", 0) else {
+                        return Err(rt_err("argument \"X\" is missing, with no default").into());
+                    };
+                    let Some(y) = Self::arg_by_tag_or_pos(args, "Y", 1) else {
+                        return Err(rt_err("argument \"Y\" is missing, with no default").into());
+                    };
+                    let fun_arg = Self::arg_by_tag_or_pos(args, "FUN", 2)
+                        .cloned()
+                        .unwrap_or_else(|| RVal::scalar_str("*"));
+                    let fun = self.resolve_fun_arg(fun_arg, env_id)?;
+                    let nx = usize::try_from(x.r_len_u64()).unwrap_or(0);
+                    let ny = usize::try_from(y.r_len_u64()).unwrap_or(0);
+                    let x_rep = self
+                        .eval_seq_rep_builtin(
+                            "rep",
+                            &[
+                                (Some("x".to_owned()), x.clone()),
+                                (
+                                    Some("times".to_owned()),
+                                    RVal::scalar_int(
+                                        RInteger::from_finite_i32(i32::try_from(ny).unwrap_or(0))
+                                            .unwrap_or(RInteger::ZERO),
+                                    ),
+                                ),
+                            ],
+                            env_id,
+                        )?
+                        .value;
+                    let y_rep = self
+                        .eval_seq_rep_builtin(
+                            "rep",
+                            &[
+                                (Some("x".to_owned()), y.clone()),
+                                (
+                                    Some("each".to_owned()),
+                                    RVal::scalar_int(
+                                        RInteger::from_finite_i32(i32::try_from(nx).unwrap_or(0))
+                                            .unwrap_or(RInteger::ZERO),
+                                    ),
+                                ),
+                            ],
+                            env_id,
+                        )?
+                        .value;
+                    let mut prod = self
+                        .invoke_evaluated_callable(fun, vec![(None, x_rep), (None, y_rep)], env_id)?
+                        .value;
+                    let mut out_dims = x
+                        .attrs()
+                        .and_then(|a| a.dim.clone())
+                        .unwrap_or_else(|| vec![nx]);
+                    out_dims.extend(
+                        y.attrs()
+                            .and_then(|a| a.dim.clone())
+                            .unwrap_or_else(|| vec![ny]),
+                    );
+                    let mut out_dn: Vec<Option<Vec<Option<String>>>> = Vec::new();
+                    if let Some(xdn) = x.attrs().and_then(|a| a.dimnames.clone()) {
+                        out_dn.extend(xdn);
+                    } else {
+                        out_dn.push(x.attrs().and_then(|a| a.names.clone()));
+                    }
+                    if let Some(ydn) = y.attrs().and_then(|a| a.dimnames.clone()) {
+                        out_dn.extend(ydn);
+                    } else {
+                        out_dn.push(y.attrs().and_then(|a| a.names.clone()));
+                    }
+                    let at = prod.attrs_mut(&mut self.cow_copies)?;
+                    at.names = None;
+                    at.dim = Some(out_dims);
+                    at.dimnames = out_dn.iter().any(Option::is_some).then_some(out_dn);
+                    prod
+                }
+                "rowSums" | "colSums" | "rowMeans" | "colMeans" => {
+                    let x = Self::arg_by_tag_or_pos(args, "x", 0).unwrap_or(&RVal::Null);
+                    let na_rm = Self::arg_by_tag_or_pos(args, "na.rm", 1)
+                        .map(|v| self.eval_scalar_cond(v))
+                        .transpose()?
+                        .unwrap_or(false);
+                    eval_row_col_stat(
+                        x,
+                        name.starts_with("row"),
+                        name.ends_with("Means"),
+                        na_rm,
+                        &mut warns,
+                    )?
+                }
+                "diag" => {
+                    let x = Self::arg_by_tag_or_pos(args, "x", 0)
+                        .cloned()
+                        .unwrap_or_else(|| RVal::scalar_int(RInteger::ONE));
+                    let nr =
+                        self.opt_usize_arg(Self::arg_by_tag_or_pos(args, "nrow", 1), env_id)?;
+                    let nc =
+                        self.opt_usize_arg(Self::arg_by_tag_or_pos(args, "ncol", 2), env_id)?;
+                    eval_diag(&x, nr, nc, &mut warns)?
+                }
+                "diag<-" => {
+                    let mut x = args.first().map_or(RVal::Null, |(_, v)| v.clone());
+                    let rhs = args.last().map_or(&RVal::Null, |(_, v)| v);
+                    let Some(dims) = x.attrs().and_then(|a| a.dim.clone()) else {
+                        return Err(rt_err("only matrix diagonals can be replaced").into());
+                    };
+                    if dims.len() != 2 {
+                        return Err(rt_err("only matrix diagonals can be replaced").into());
+                    }
+                    let nr = dims.first().copied().unwrap_or(0);
+                    let nc = dims.get(1).copied().unwrap_or(0);
+                    let k = nr.min(nc);
+                    let diag_idx: Vec<RInteger> = (0..k)
+                        .map(|i| {
+                            let p1 = i.saturating_mul(nr).saturating_add(i).saturating_add(1);
+                            RInteger::from_finite_i32(i32::try_from(p1).unwrap_or(1))
+                                .unwrap_or(RInteger::NA)
                         })
                         .collect();
-                    combine_c(&pairs, &mut warns)?
+                    apply_subassign_single(
+                        &mut x,
+                        &[RVal::int_vec(diag_idx)],
+                        rhs,
+                        &mut self.cow_copies,
+                        &mut warns,
+                    )?;
+                    self.flush_warnings(warns, env_id)?;
+                    return Ok(EvalOutput::invis(x));
                 }
+                "upper.tri" | "lower.tri" => {
+                    let x = Self::arg_by_tag_or_pos(args, "x", 0).unwrap_or(&RVal::Null);
+                    let diag = Self::arg_by_tag_or_pos(args, "diag", 1)
+                        .map(|v| self.eval_scalar_cond(v))
+                        .transpose()?
+                        .unwrap_or(false);
+                    eval_tri_mask(x, name == "upper.tri", diag)?
+                }
+                "sweep" => {
+                    let x = Self::arg_by_tag_or_pos(args, "x", 0).unwrap_or(&RVal::Null);
+                    let margin = self
+                        .opt_usize_arg(Self::arg_by_tag_or_pos(args, "MARGIN", 1), env_id)?
+                        .unwrap_or(1);
+                    let stats = Self::arg_by_tag_or_pos(args, "STATS", 2).unwrap_or(&RVal::Null);
+                    let fun_arg = Self::arg_by_tag_or_pos(args, "FUN", 3)
+                        .cloned()
+                        .unwrap_or_else(|| RVal::scalar_str("-"));
+                    let fun = self.resolve_fun_arg(fun_arg, env_id)?;
+                    let Some(dims) = x.attrs().and_then(|a| a.dim.as_ref()) else {
+                        return Err(rt_err("'x' must be an array").into());
+                    };
+                    let nr = dims.first().copied().unwrap_or(0);
+                    let nc = dims.get(1).copied().unwrap_or(0);
+                    let expanded_stats = if margin == 1 {
+                        self.eval_seq_rep_builtin(
+                            "rep",
+                            &[
+                                (Some("x".to_owned()), stats.clone()),
+                                (
+                                    Some("times".to_owned()),
+                                    RVal::scalar_int(
+                                        RInteger::from_finite_i32(i32::try_from(nc).unwrap_or(0))
+                                            .unwrap_or(RInteger::ZERO),
+                                    ),
+                                ),
+                            ],
+                            env_id,
+                        )?
+                        .value
+                    } else {
+                        self.eval_seq_rep_builtin(
+                            "rep",
+                            &[
+                                (Some("x".to_owned()), stats.clone()),
+                                (
+                                    Some("each".to_owned()),
+                                    RVal::scalar_int(
+                                        RInteger::from_finite_i32(i32::try_from(nr).unwrap_or(0))
+                                            .unwrap_or(RInteger::ZERO),
+                                    ),
+                                ),
+                            ],
+                            env_id,
+                        )?
+                        .value
+                    };
+                    self.invoke_evaluated_callable(
+                        fun,
+                        vec![(None, x.clone()), (None, expanded_stats)],
+                        env_id,
+                    )?
+                    .value
+                }
+                "apply" => {
+                    let x = Self::arg_by_tag_or_pos(args, "X", 0).unwrap_or(&RVal::Null);
+                    let margin = self
+                        .opt_usize_arg(Self::arg_by_tag_or_pos(args, "MARGIN", 1), env_id)?
+                        .unwrap_or(1);
+                    let fun_arg = Self::arg_by_tag_or_pos(args, "FUN", 2)
+                        .cloned()
+                        .ok_or_else(|| rt_err("argument \"FUN\" is missing"))?;
+                    let fun = self.resolve_fun_arg(fun_arg, env_id)?;
+                    let Some(dims) = x.attrs().and_then(|a| a.dim.clone()) else {
+                        return Err(rt_err("dim(X) must have a positive length").into());
+                    };
+                    let nr = dims.first().copied().unwrap_or(0);
+                    let nc = dims.get(1).copied().unwrap_or(0);
+                    let count = if margin == 1 { nr } else { nc };
+                    let mut results: Vec<(Option<String>, RVal)> = Vec::with_capacity(count);
+                    for k in 1..=count {
+                        let k_ri = RVal::scalar_int(
+                            RInteger::from_finite_i32(i32::try_from(k).unwrap_or(1))
+                                .unwrap_or(RInteger::ONE),
+                        );
+                        let subs = if margin == 1 {
+                            vec![k_ri, RVal::MissingArg]
+                        } else {
+                            vec![RVal::MissingArg, k_ri]
+                        };
+                        let slice = eval_subset_single(x, &subs, true, &mut warns)?;
+                        let r = self
+                            .invoke_evaluated_callable(fun.clone(), vec![(None, slice)], env_id)?
+                            .value;
+                        results.push((None, r));
+                    }
+                    combine_c(&results, &mut warns)?
+                }
+                "lapply" | "sapply" | "vapply" => {
+                    let x = Self::arg_by_tag_or_pos(args, "X", 0).unwrap_or(&RVal::Null);
+                    let fun_arg = Self::arg_by_tag_or_pos(args, "FUN", 1)
+                        .cloned()
+                        .ok_or_else(|| rt_err("argument \"FUN\" is missing"))?;
+                    let fun = self.resolve_fun_arg(fun_arg, env_id)?;
+                    let elems = to_list_elems(x)?;
+                    let nms = x.attrs().and_then(|a| a.names.clone());
+                    let mut out_elems = Vec::with_capacity(elems.len());
+                    for el in elems {
+                        let r = self
+                            .invoke_evaluated_callable(fun.clone(), vec![(None, el)], env_id)?
+                            .value;
+                        out_elems.push(r);
+                    }
+                    if name == "lapply" {
+                        RVal::list_with_names(out_elems, nms)
+                    } else {
+                        let pairs: Vec<(Option<String>, RVal)> = out_elems
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, v)| {
+                                let tag = nms.as_ref().and_then(|n| n.get(i)).cloned().flatten();
+                                (tag, v)
+                            })
+                            .collect();
+                        combine_c(&pairs, &mut warns)?
+                    }
+                }
+                "solve" => {
+                    let a = Self::arg_by_tag_or_pos(args, "a", 0).unwrap_or(&RVal::Null);
+                    let b = Self::arg_by_tag_or_pos(args, "b", 1);
+                    eval_solve_r(a, b, &mut warns)?
+                }
+                "det" => eval_det_r(args.first().map_or(&RVal::Null, |(_, v)| v), &mut warns)?,
+                "backsolve" => {
+                    let r = Self::arg_by_tag_or_pos(args, "r", 0).unwrap_or(&RVal::Null);
+                    let x = Self::arg_by_tag_or_pos(args, "x", 1).unwrap_or(&RVal::Null);
+                    eval_backsolve_r(r, x, &mut warns)?
+                }
+                "chol" => eval_chol_r(args.first().map_or(&RVal::Null, |(_, v)| v), &mut warns)?,
+                "qr" => eval_qr_r(args.first().map_or(&RVal::Null, |(_, v)| v), &mut warns)?,
+                "qr.Q" => eval_qr_q_r(args.first().map_or(&RVal::Null, |(_, v)| v), &mut warns)?,
+                "qr.R" => eval_qr_r_r(args.first().map_or(&RVal::Null, |(_, v)| v), &mut warns)?,
+                "eigen" => eval_eigen_r(args.first().map_or(&RVal::Null, |(_, v)| v), &mut warns)?,
+                _ => eval_svd_r(args.first().map_or(&RVal::Null, |(_, v)| v), &mut warns)?,
             }
-            "solve" => {
-                let a = Self::arg_by_tag_or_pos(args, "a", 0).unwrap_or(&RVal::Null);
-                let b = Self::arg_by_tag_or_pos(args, "b", 1);
-                eval_solve_r(a, b, &mut warns)?
-            }
-            "det" => eval_det_r(args.first().map_or(&RVal::Null, |(_, v)| v), &mut warns)?,
-            "backsolve" => {
-                let r = Self::arg_by_tag_or_pos(args, "r", 0).unwrap_or(&RVal::Null);
-                let x = Self::arg_by_tag_or_pos(args, "x", 1).unwrap_or(&RVal::Null);
-                eval_backsolve_r(r, x, &mut warns)?
-            }
-            "chol" => eval_chol_r(args.first().map_or(&RVal::Null, |(_, v)| v), &mut warns)?,
-            "qr" => eval_qr_r(args.first().map_or(&RVal::Null, |(_, v)| v), &mut warns)?,
-            "qr.Q" | "qr.R" => {
-                let qf = args.first().map_or(&RVal::Null, |(_, v)| v);
-                let field = if name == "qr.Q" { "q" } else { "r" };
-                let RVal::List(lb) = qf else {
-                    return Err(rt_err("argument is not a QR object").into());
-                };
-                let pos = lb
-                    .attrs
-                    .names
-                    .as_ref()
-                    .and_then(|n| n.iter().position(|c| c.as_deref() == Some(field)))
-                    .ok_or_else(|| rt_err("malformed QR object"))?;
-                lb.elems.get(pos).cloned().unwrap_or(RVal::Null)
-            }
-            "eigen" => eval_eigen_r(args.first().map_or(&RVal::Null, |(_, v)| v), &mut warns)?,
-            _ => eval_svd_r(args.first().map_or(&RVal::Null, |(_, v)| v), &mut warns)?,
         };
         self.flush_warnings(warns, env_id)?;
         Ok(EvalOutput::vis(res))
@@ -2532,4 +2436,813 @@ impl Vm {
         self.flush_warnings(warns, env_id)?;
         Ok(EvalOutput::vis(RVal::raw_vec(bytes)))
     }
+
+    /// Parses R's three-valued `na.last` argument (`NA` -> `Omit`, `TRUE` -> `Last`, `FALSE` -> `First`).
+    ///
+    /// # Arguments
+    /// * `arg_opt` - Optional `na.last` [`RVal`].
+    /// * `default_policy` - Default [`NaSortPolicy`] when `arg_opt` is `None`.
+    ///
+    /// # Returns
+    /// Resolved [`NaSortPolicy`].
+    ///
+    /// # Errors
+    /// Returns [`EvalFlow::Error`] if `na.last` cannot be coerced to a length-1 logical value.
+    fn parse_na_sort_policy(
+        arg_opt: Option<&RVal>,
+        default_policy: NaSortPolicy,
+    ) -> FlowResult<NaSortPolicy> {
+        let Some(v) = arg_opt else {
+            return Ok(default_policy);
+        };
+        let lv = to_lgl_vec(v)?;
+        let [only] = lv.as_slice() else {
+            return Err(rt_err("invalid 'na.last' argument").into());
+        };
+        Ok(match only {
+            RLogical::Na => NaSortPolicy::Omit,
+            RLogical::True => NaSortPolicy::Last,
+            RLogical::False => NaSortPolicy::First,
+        })
+    }
+
+    /// Evaluates `sort(x, decreasing = FALSE, na.last = NA)` using `O(1)` `CompactSeq` reversal,
+    /// direct `radix_sort_i32` / `radix_sort_f64` for unattributed vectors, or index subsetting when attributed.
+    ///
+    /// # Arguments
+    /// * `args` - `(optional_tag, RVal)` call arguments.
+    /// * `warns` - Warning accumulator.
+    ///
+    /// # Returns
+    /// Sorted [`RVal`].
+    ///
+    /// # Errors
+    /// Propagates non-vector or invalid flag errors.
+    fn eval_sort_builtin(
+        &self,
+        args: &[(Option<String>, RVal)],
+        warns: &mut Vec<&'static str>,
+    ) -> FlowResult<RVal> {
+        let x = Self::arg_by_tag_or_pos(args, "x", 0).unwrap_or(&RVal::Null);
+        let decreasing = Self::arg_by_tag_or_pos(args, "decreasing", 1)
+            .map(|v| self.eval_scalar_cond(v))
+            .transpose()?
+            .unwrap_or(false);
+        let na_policy = Self::parse_na_sort_policy(
+            Self::arg_by_tag_or_pos(args, "na.last", 2),
+            NaSortPolicy::Omit,
+        )?;
+        let dir = SortDirection::from_decreasing(decreasing);
+
+        if matches!(x, RVal::Null) {
+            return Ok(RVal::Null);
+        }
+        if let RVal::CompactSeq(seq, mode, attrs) = x
+            && attrs.is_completely_empty()
+            && seq.len <= CompactSeqDesc::MAX_MATERIALIZE_LEN
+        {
+            let already_ordered = (seq.step > 0 && !decreasing) || (seq.step < 0 && decreasing);
+            if already_ordered {
+                return Ok(x.clone());
+            }
+            let rev_start = seq.get_one_based(seq.len).unwrap_or(seq.start);
+            let rev = CompactSeqDesc {
+                start: rev_start,
+                step: seq.step.wrapping_neg(),
+                len: seq.len,
+                refcount: rook_rt::RefCountWord::UNIQUE,
+            };
+            return Ok(RVal::CompactSeq(rev, *mode, Rc::new(RAttrs::default())));
+        }
+        if let RVal::Atomic(vb) = x
+            && vb.attrs.is_completely_empty()
+        {
+            match &vb.storage {
+                AtomicStorage::Integer(ints) => {
+                    return Ok(RVal::int_vec(radix_sort_i32(ints, dir, na_policy)));
+                }
+                AtomicStorage::Double(dbls) => {
+                    return Ok(RVal::dbl_vec(radix_sort_f64(dbls, dir, na_policy)));
+                }
+                AtomicStorage::Raw(_)
+                | AtomicStorage::Logical(_)
+                | AtomicStorage::Complex(_)
+                | AtomicStorage::Character(_) => {}
+            }
+        }
+        let idx_1 = single_key_order_indices(x, dir, na_policy, warns)?;
+        Ok(eval_subset_single(x, &[RVal::int_vec(idx_1)], false, warns).unwrap_or(RVal::Null))
+    }
+
+    /// Evaluates `order(..., na.last = TRUE, decreasing = FALSE)` supporting `O(1)` `CompactSeq`
+    /// permutations, single-key LSD radix `order`, and multi-key lexicographic tie-breaking.
+    ///
+    /// # Arguments
+    /// * `args` - `(optional_tag, RVal)` call arguments.
+    /// * `warns` - Warning accumulator.
+    ///
+    /// # Returns
+    /// 1-based permutation [`RVal`] (`NULL` when zero keys supplied).
+    ///
+    /// # Errors
+    /// Propagates mismatched key lengths, non-vector types, or invalid flag errors.
+    fn eval_order_builtin(
+        &self,
+        args: &[(Option<String>, RVal)],
+        warns: &mut Vec<&'static str>,
+    ) -> FlowResult<RVal> {
+        let mut decreasing_arg = None;
+        let mut na_last_arg = None;
+        let mut key_vecs: Vec<&RVal> = Vec::new();
+        for (tag, val) in args {
+            match tag.as_deref() {
+                Some("decreasing") => decreasing_arg = Some(val),
+                Some("na.last") => na_last_arg = Some(val),
+                Some("method") => {}
+                _ => key_vecs.push(val),
+            }
+        }
+        let decreasing = decreasing_arg
+            .map(|v| self.eval_scalar_cond(v))
+            .transpose()?
+            .unwrap_or(false);
+        let na_policy = Self::parse_na_sort_policy(na_last_arg, NaSortPolicy::Last)?;
+        let dir = SortDirection::from_decreasing(decreasing);
+
+        let Some(&first_x) = key_vecs.first() else {
+            return Ok(RVal::Null);
+        };
+        if key_vecs.len() == 1 {
+            if matches!(first_x, RVal::Null) {
+                return Ok(RVal::Null);
+            }
+            if let RVal::CompactSeq(seq, ..) = first_x
+                && seq.len <= CompactSeqDesc::MAX_MATERIALIZE_LEN
+            {
+                let n_i64 = i64::try_from(seq.len).unwrap_or(1);
+                let forward = (seq.step > 0 && !decreasing) || (seq.step < 0 && decreasing);
+                let ord_seq = CompactSeqDesc {
+                    start: if forward { 1 } else { n_i64 },
+                    step: if forward { 1 } else { -1 },
+                    len: seq.len,
+                    refcount: rook_rt::RefCountWord::UNIQUE,
+                };
+                return Ok(RVal::CompactSeq(
+                    ord_seq,
+                    CompactSeqMode::Integer,
+                    Rc::new(RAttrs::default()),
+                ));
+            }
+            let idx_1 = single_key_order_indices(first_x, dir, na_policy, warns)?;
+            return Ok(RVal::int_vec(idx_1));
+        }
+        Ok(RVal::int_vec(multi_key_order_indices(
+            &key_vecs, dir, na_policy, warns,
+        )?))
+    }
+
+    /// Evaluates `unique(x)`, `duplicated(x)`, and `anyDuplicated(x)` using `O(1)` `CompactSeq`
+    /// properties and `O(n)` open-addressed primitive hash sets (falling back to `r_identical` for lists/complex).
+    ///
+    /// # Arguments
+    /// * `name` - `"unique"`, `"duplicated"`, or `"anyDuplicated"`.
+    /// * `x` - Input [`RVal`].
+    ///
+    /// # Returns
+    /// Deduplicated vector, logical duplicate mask, or 1-based duplicate index [`EvalOutput`].
+    ///
+    /// # Errors
+    /// Propagates non-vector coercion errors.
+    fn eval_unique_dup_builtin(&self, name: &str, x: &RVal) -> FlowResult {
+        if let RVal::CompactSeq(seq, ..) = x
+            && seq.len <= CompactSeqDesc::MAX_MATERIALIZE_LEN
+        {
+            return match name {
+                "anyDuplicated" => Ok(EvalOutput::vis(RVal::scalar_int(RInteger::ZERO))),
+                "duplicated" => {
+                    let n = usize::try_from(seq.len).unwrap_or(0);
+                    Ok(EvalOutput::vis(RVal::lgl_vec(vec![RLogical::False; n])))
+                }
+                _ => Ok(EvalOutput::vis(x.clone())),
+            };
+        }
+
+        let mut warns = Vec::new();
+        if let RVal::Atomic(vb) = x
+            && let Some(res) = try_atomic_dup_op(name, x, vb, &mut warns)
+        {
+            return Ok(EvalOutput::vis(res));
+        }
+
+        let items = to_list_elems(x)?;
+        let mut seen: Vec<RVal> = Vec::new();
+        let mut is_dup = Vec::with_capacity(items.len());
+        for (idx, item) in items.into_iter().enumerate() {
+            if seen.iter().any(|prev| self.r_identical(prev, &item)) {
+                if name == "anyDuplicated" {
+                    let p1 = i32::try_from(idx.saturating_add(1)).unwrap_or(0);
+                    return Ok(EvalOutput::vis(RVal::scalar_int(
+                        RInteger::from_finite_i32(p1).unwrap_or(RInteger::ZERO),
+                    )));
+                }
+                is_dup.push(RLogical::True);
+            } else {
+                seen.push(item);
+                is_dup.push(RLogical::False);
+            }
+        }
+        let res = match name {
+            "anyDuplicated" => RVal::scalar_int(RInteger::ZERO),
+            "duplicated" => RVal::lgl_vec(is_dup),
+            _ => {
+                let keep: Vec<RLogical> = is_dup.into_iter().map(RLogical::kleene_not).collect();
+                eval_subset_single(x, &[RVal::lgl_vec(keep)], false, &mut warns)?
+            }
+        };
+        Ok(EvalOutput::vis(res))
+    }
+}
+
+/// Attempts `O(n)` primitive deduplication on an atomic [`crate::value::VecBox`] (`None` for `Complex`).
+///
+/// # Arguments
+/// * `name` - `"anyDuplicated"`, `"duplicated"`, or `"unique"`.
+/// * `x` - Original [`RVal`].
+/// * `vb` - Underlying [`crate::value::VecBox`].
+/// * `warns` - Warning accumulator.
+///
+/// # Returns
+/// `Some(RVal)` for `Integer`, `Double`, `Character`, `Logical`, and `Raw`, or `None` for `Complex`.
+fn try_atomic_dup_op(
+    name: &str,
+    x: &RVal,
+    vb: &crate::value::VecBox,
+    warns: &mut Vec<&'static str>,
+) -> Option<RVal> {
+    match &vb.storage {
+        AtomicStorage::Integer(ints) => Some(finish_primitive_dup_op(
+            name,
+            x,
+            vb,
+            &|| int_any_duplicated(ints),
+            &|| int_duplicated(ints),
+            warns,
+        )),
+        AtomicStorage::Double(dbls) => Some(finish_primitive_dup_op(
+            name,
+            x,
+            vb,
+            &|| dbl_any_duplicated(dbls),
+            &|| dbl_duplicated(dbls),
+            warns,
+        )),
+        AtomicStorage::Character(chrs) => Some(finish_primitive_dup_op(
+            name,
+            x,
+            vb,
+            &|| chr_any_duplicated(chrs),
+            &|| chr_duplicated(chrs),
+            warns,
+        )),
+        AtomicStorage::Logical(lgls) => {
+            let ints: Vec<RInteger> = lgls
+                .iter()
+                .map(|&l| match l {
+                    RLogical::False => RInteger::ZERO,
+                    RLogical::True => RInteger::ONE,
+                    RLogical::Na => RInteger::NA,
+                })
+                .collect();
+            Some(finish_primitive_dup_op(
+                name,
+                x,
+                vb,
+                &|| int_any_duplicated(&ints),
+                &|| int_duplicated(&ints),
+                warns,
+            ))
+        }
+        AtomicStorage::Raw(raws) => {
+            let ints: Vec<RInteger> = raws
+                .iter()
+                .map(|&b| RInteger::from_finite_i32(i32::from(b)).unwrap_or(RInteger::ZERO))
+                .collect();
+            Some(finish_primitive_dup_op(
+                name,
+                x,
+                vb,
+                &|| int_any_duplicated(&ints),
+                &|| int_duplicated(&ints),
+                warns,
+            ))
+        }
+        AtomicStorage::Complex(_) => None,
+    }
+}
+
+/// Completes a primitive `anyDuplicated` / `duplicated` / `unique` query using `O(n)` callbacks.
+///
+/// # Arguments
+/// * `name` - `"anyDuplicated"`, `"duplicated"`, or `"unique"`.
+/// * `x` - Original [`RVal`].
+/// * `vb` - Underlying [`crate::value::VecBox`].
+/// * `any_dup_fn` - Callback computing 1-based first duplicate index (`0` if none).
+/// * `dup_mask_fn` - Callback computing `Vec<RLogical>` duplicate mask.
+/// * `warns` - Warning accumulator.
+///
+/// # Returns
+/// Resulting [`RVal`].
+fn finish_primitive_dup_op(
+    name: &str,
+    x: &RVal,
+    vb: &crate::value::VecBox,
+    any_dup_fn: &dyn Fn() -> i32,
+    dup_mask_fn: &dyn Fn() -> Vec<RLogical>,
+    warns: &mut Vec<&'static str>,
+) -> RVal {
+    if name == "anyDuplicated" {
+        let p1 = any_dup_fn();
+        return RVal::scalar_int(RInteger::from_finite_i32(p1).unwrap_or(RInteger::ZERO));
+    }
+    let mask = dup_mask_fn();
+    if name == "duplicated" {
+        return RVal::lgl_vec(mask);
+    }
+    if vb.attrs.is_completely_empty() {
+        match &vb.storage {
+            AtomicStorage::Integer(ints) => {
+                let uniq = ints
+                    .iter()
+                    .zip(mask.iter())
+                    .filter_map(|(&v, &d)| (d == RLogical::False).then_some(v))
+                    .collect();
+                return RVal::int_vec(uniq);
+            }
+            AtomicStorage::Double(dbls) => {
+                let uniq = dbls
+                    .iter()
+                    .zip(mask.iter())
+                    .filter_map(|(&v, &d)| (d == RLogical::False).then_some(v))
+                    .collect();
+                return RVal::dbl_vec(uniq);
+            }
+            AtomicStorage::Character(chrs) => {
+                let uniq = chrs
+                    .iter()
+                    .zip(mask.iter())
+                    .filter(|&(_, &d)| d == RLogical::False)
+                    .map(|(v, _)| v.clone())
+                    .collect();
+                return RVal::chr_vec(uniq);
+            }
+            AtomicStorage::Raw(_) | AtomicStorage::Logical(_) | AtomicStorage::Complex(_) => {}
+        }
+    }
+    let keep: Vec<RLogical> = mask.into_iter().map(RLogical::kleene_not).collect();
+    eval_subset_single(x, &[RVal::lgl_vec(keep)], false, warns).unwrap_or(RVal::Null)
+}
+
+/// Computes 1-based `order` indices for a single vector `x` under `dir` and `na_policy`.
+///
+/// # Arguments
+/// * `x` - Input vector [`RVal`].
+/// * `dir` - [`SortDirection`].
+/// * `na_policy` - [`NaSortPolicy`].
+/// * `warns` - Warning accumulator.
+///
+/// # Returns
+/// 1-based permutation indices (`Vec<RInteger>`).
+///
+/// # Errors
+/// Propagates non-vector or astronomical `CompactSeq` materialization errors.
+fn single_key_order_indices(
+    x: &RVal,
+    dir: SortDirection,
+    na_policy: NaSortPolicy,
+    warns: &mut Vec<&'static str>,
+) -> rook_error::RookResult<Vec<RInteger>> {
+    let r = rank_of(x)?;
+    if r == CoerceRank::Character {
+        let chrs = to_chr_vec(x).unwrap_or_default();
+        return Ok(chr_order_indices(&chrs, dir, na_policy));
+    }
+    if matches!(
+        r,
+        CoerceRank::Integer | CoerceRank::Logical | CoerceRank::Raw
+    ) {
+        if let RVal::Atomic(vb) = x
+            && let AtomicStorage::Integer(ints) = &vb.storage
+        {
+            return Ok(radix_order_i32(ints, dir, na_policy));
+        }
+        let ints = to_int_vec(x, warns)?;
+        return Ok(radix_order_i32(&ints, dir, na_policy));
+    }
+    if let RVal::Atomic(vb) = x
+        && let AtomicStorage::Double(dbls) = &vb.storage
+    {
+        return Ok(radix_order_f64(dbls, dir, na_policy));
+    }
+    let dbls = to_dbl_vec(x, warns)?;
+    Ok(radix_order_f64(&dbls, dir, na_policy))
+}
+
+/// Computes 1-based `order` indices for a `Character` slice under `dir` and `na_policy`.
+///
+/// # Arguments
+/// * `chrs` - Input `Option<String>` slice.
+/// * `dir` - [`SortDirection`].
+/// * `na_policy` - [`NaSortPolicy`].
+///
+/// # Returns
+/// 1-based permutation indices (`Vec<RInteger>`).
+fn chr_order_indices(
+    chrs: &[Option<String>],
+    dir: SortDirection,
+    na_policy: NaSortPolicy,
+) -> Vec<RInteger> {
+    let mut non_na: Vec<(usize, &str)> = Vec::with_capacity(chrs.len());
+    let mut na_idx: Vec<usize> = Vec::new();
+    for (i, opt) in chrs.iter().enumerate() {
+        if let Some(s) = opt.as_deref() {
+            non_na.push((i, s));
+        } else if na_policy != NaSortPolicy::Omit {
+            na_idx.push(i);
+        }
+    }
+    non_na.sort_by(|&(ia, sa), &(ib, sb)| {
+        let cmp = match dir {
+            SortDirection::Ascending => sa.cmp(sb),
+            SortDirection::Descending => sb.cmp(sa),
+        };
+        cmp.then_with(|| ia.cmp(&ib))
+    });
+    let mut out = Vec::with_capacity(non_na.len().saturating_add(na_idx.len()));
+    let push_one = |dst: &mut Vec<RInteger>, z: usize| {
+        let p = z
+            .checked_add(1)
+            .and_then(|o| i32::try_from(o).ok())
+            .and_then(RInteger::from_finite_i32)
+            .unwrap_or(RInteger::NA);
+        dst.push(p);
+    };
+    if na_policy == NaSortPolicy::First {
+        for &z in &na_idx {
+            push_one(&mut out, z);
+        }
+    }
+    for (z, _) in non_na {
+        push_one(&mut out, z);
+    }
+    if na_policy == NaSortPolicy::Last {
+        for z in na_idx {
+            push_one(&mut out, z);
+        }
+    }
+    out
+}
+
+/// Pre-extracted column representation for multi-key `order(x, y, ...)`.
+enum OrderColumn {
+    /// Character key column.
+    Char(
+        /// Coerced character elements.
+        Vec<Option<String>>,
+    ),
+    /// Numeric key column.
+    Double(
+        /// Coerced double elements.
+        Vec<RDouble>,
+    ),
+}
+
+impl OrderColumn {
+    /// Returns the column length.
+    ///
+    /// # Returns
+    /// Element count.
+    const fn len(&self) -> usize {
+        match self {
+            Self::Char(v) => v.len(),
+            Self::Double(v) => v.len(),
+        }
+    }
+
+    /// Returns `true` if row `idx` is `NA` / `NaN` in this column.
+    ///
+    /// # Arguments
+    /// * `idx` - 0-based row index.
+    ///
+    /// # Returns
+    /// `true` when missing.
+    fn is_na_at(&self, idx: usize) -> bool {
+        match self {
+            Self::Char(v) => v.get(idx).and_then(Option::as_ref).is_none(),
+            Self::Double(v) => v.get(idx).is_none_or(|d| d.is_na_or_nan()),
+        }
+    }
+
+    /// Compares rows `a` and `b` in this column under `dir` and `na_policy`.
+    ///
+    /// # Arguments
+    /// * `a` - Left 0-based row index.
+    /// * `b` - Right 0-based row index.
+    /// * `dir` - [`SortDirection`].
+    /// * `na_policy` - [`NaSortPolicy`].
+    ///
+    /// # Returns
+    /// [`core::cmp::Ordering`].
+    fn cmp_rows(
+        &self,
+        a: usize,
+        b: usize,
+        dir: SortDirection,
+        na_policy: NaSortPolicy,
+    ) -> core::cmp::Ordering {
+        let na_less = na_policy == NaSortPolicy::First;
+        match self {
+            Self::Char(v) => match (
+                v.get(a).and_then(Option::as_deref),
+                v.get(b).and_then(Option::as_deref),
+            ) {
+                (Some(sa), Some(sb)) => match dir {
+                    SortDirection::Ascending => sa.cmp(sb),
+                    SortDirection::Descending => sb.cmp(sa),
+                },
+                (None, None) => core::cmp::Ordering::Equal,
+                (None, Some(_)) => {
+                    if na_less {
+                        core::cmp::Ordering::Less
+                    } else {
+                        core::cmp::Ordering::Greater
+                    }
+                }
+                (Some(_), None) => {
+                    if na_less {
+                        core::cmp::Ordering::Greater
+                    } else {
+                        core::cmp::Ordering::Less
+                    }
+                }
+            },
+            Self::Double(v) => {
+                let da = v.get(a).copied().unwrap_or(RDouble::NA);
+                let db = v.get(b).copied().unwrap_or(RDouble::NA);
+                match (da.is_na_or_nan(), db.is_na_or_nan()) {
+                    (false, false) => {
+                        let ka = rook_rt::encode_f64_radix_key(da.to_f64());
+                        let kb = rook_rt::encode_f64_radix_key(db.to_f64());
+                        match dir {
+                            SortDirection::Ascending => ka.cmp(&kb),
+                            SortDirection::Descending => kb.cmp(&ka),
+                        }
+                    }
+                    (true, true) => core::cmp::Ordering::Equal,
+                    (true, false) => {
+                        if na_less {
+                            core::cmp::Ordering::Less
+                        } else {
+                            core::cmp::Ordering::Greater
+                        }
+                    }
+                    (false, true) => {
+                        if na_less {
+                            core::cmp::Ordering::Greater
+                        } else {
+                            core::cmp::Ordering::Less
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Evaluates multi-key `order(k1, k2, ...)` with lexicographic tie-breaking.
+///
+/// # Arguments
+/// * `key_vecs` - Slice of key [`RVal`] references (`len >= 2`).
+/// * `dir` - [`SortDirection`].
+/// * `na_policy` - [`NaSortPolicy`].
+/// * `warns` - Warning accumulator.
+///
+/// # Returns
+/// 1-based permutation indices (`Vec<RInteger>`).
+///
+/// # Errors
+/// Returns [`rook_error::RookError::Runtime`] if key vector lengths differ or coercion fails.
+fn multi_key_order_indices(
+    key_vecs: &[&RVal],
+    dir: SortDirection,
+    na_policy: NaSortPolicy,
+    warns: &mut Vec<&'static str>,
+) -> rook_error::RookResult<Vec<RInteger>> {
+    let mut cols = Vec::with_capacity(key_vecs.len());
+    for &kv in key_vecs {
+        if rank_of(kv)? == CoerceRank::Character {
+            cols.push(OrderColumn::Char(to_chr_vec(kv).unwrap_or_default()));
+        } else {
+            cols.push(OrderColumn::Double(to_dbl_vec(kv, warns)?));
+        }
+    }
+    let n = cols.first().map_or(0, OrderColumn::len);
+    if cols.iter().any(|c| c.len() != n) {
+        return Err(rt_err("argument lengths differ"));
+    }
+    let mut rows: Vec<usize> = (0..n)
+        .filter(|&i| na_policy != NaSortPolicy::Omit || !cols.iter().any(|c| c.is_na_at(i)))
+        .collect();
+    rows.sort_by(|&a, &b| {
+        for col in &cols {
+            let ord = col.cmp_rows(a, b, dir, na_policy);
+            if ord != core::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        a.cmp(&b)
+    });
+    Ok(rows
+        .into_iter()
+        .map(|z| {
+            z.checked_add(1)
+                .and_then(|o| i32::try_from(o).ok())
+                .and_then(RInteger::from_finite_i32)
+                .unwrap_or(RInteger::NA)
+        })
+        .collect())
+}
+
+/// Evaluates `match(x, table, nomatch)` and `x %in% table` using `O(1)` `CompactSeq` formulas,
+/// dense integer LUTs, and open-addressed Fibonacci hash tables.
+///
+/// # Arguments
+/// * `is_in_op` - `true` for `%in%` (returns `Logical`), `false` for `match` (returns `Integer`).
+/// * `args` - `(optional_tag, RVal)` call arguments.
+/// * `warns` - Warning accumulator.
+///
+/// # Returns
+/// Resulting `Logical` or `Integer` [`RVal`].
+///
+/// # Errors
+/// Propagates non-vector or coercion errors.
+fn eval_match_in_fast(
+    is_in_op: bool,
+    args: &[(Option<String>, RVal)],
+    warns: &mut Vec<&'static str>,
+) -> rook_error::RookResult<RVal> {
+    let x = Vm::arg_by_tag_or_pos(args, "x", 0).unwrap_or(&RVal::Null);
+    let table = Vm::arg_by_tag_or_pos(args, "table", 1).unwrap_or(&RVal::Null);
+    let nomatch = Vm::arg_by_tag_or_pos(args, "nomatch", 2)
+        .and_then(|v| to_int_vec(v, warns).ok())
+        .and_then(|v| v.first().copied())
+        .unwrap_or(RInteger::NA);
+    let max_r = rank_of(x)?.max(rank_of(table)?);
+
+    if matches!(
+        max_r,
+        CoerceRank::Null | CoerceRank::Raw | CoerceRank::Logical | CoerceRank::Integer
+    ) {
+        let owned_x;
+        let xv: &[RInteger] = if let RVal::Atomic(vb) = x
+            && let AtomicStorage::Integer(s) = &vb.storage
+        {
+            s.as_slice()
+        } else {
+            owned_x = to_int_vec(x, warns)?;
+            owned_x.as_slice()
+        };
+        if let RVal::CompactSeq(seq, CompactSeqMode::Integer, _) = table
+            && seq.len <= CompactSeqDesc::MAX_MATERIALIZE_LEN
+        {
+            return Ok(if is_in_op {
+                RVal::lgl_vec(in_int_compact_seq(xv, *seq))
+            } else {
+                RVal::int_vec(match_int_in_compact_seq(xv, *seq, nomatch))
+            });
+        }
+        let owned_t;
+        let tv: &[RInteger] = if let RVal::Atomic(vb) = table
+            && let AtomicStorage::Integer(s) = &vb.storage
+        {
+            s.as_slice()
+        } else {
+            owned_t = to_int_vec(table, warns)?;
+            owned_t.as_slice()
+        };
+        return Ok(if is_in_op {
+            RVal::lgl_vec(in_int_slice(xv, tv))
+        } else {
+            RVal::int_vec(match_int_slice(xv, tv, nomatch))
+        });
+    }
+
+    if max_r == CoerceRank::Character {
+        return eval_match_in_chr(is_in_op, x, table, nomatch);
+    }
+
+    eval_match_in_dbl(is_in_op, x, table, nomatch, warns)
+}
+
+/// Evaluates `match` or `%in%` over character-coerced `x` and `table` via [`StringFirstPosTable`].
+///
+/// # Arguments
+/// * `is_in_op` - `true` for `%in%`, `false` for `match`.
+/// * `x` - Query vector [`RVal`].
+/// * `table` - Lookup table [`RVal`].
+/// * `nomatch` - Fallback 1-based position on miss.
+///
+/// # Returns
+/// Resulting `Logical` or `Integer` [`RVal`].
+///
+/// # Errors
+/// Propagates character coercion errors.
+fn eval_match_in_chr(
+    is_in_op: bool,
+    x: &RVal,
+    table: &RVal,
+    nomatch: RInteger,
+) -> rook_error::RookResult<RVal> {
+    let owned_x;
+    let xv: &[Option<String>] = if let RVal::Atomic(vb) = x
+        && let AtomicStorage::Character(s) = &vb.storage
+    {
+        s.as_slice()
+    } else {
+        owned_x = to_chr_vec(x)?;
+        owned_x.as_slice()
+    };
+    let owned_t;
+    let tv: &[Option<String>] = if let RVal::Atomic(vb) = table
+        && let AtomicStorage::Character(s) = &vb.storage
+    {
+        s.as_slice()
+    } else {
+        owned_t = to_chr_vec(table)?;
+        owned_t.as_slice()
+    };
+    let tbl = StringFirstPosTable::build(tv);
+    Ok(if is_in_op {
+        RVal::lgl_vec(
+            xv.iter()
+                .map(|q| RLogical::from_bool(tbl.contains(q.as_deref())))
+                .collect(),
+        )
+    } else {
+        RVal::int_vec(
+            xv.iter()
+                .map(|q| tbl.lookup(q.as_deref(), nomatch))
+                .collect(),
+        )
+    })
+}
+
+/// Evaluates `match` or `%in%` over double-coerced `x` and `table` via [`DoubleFirstPosTable`].
+///
+/// # Arguments
+/// * `is_in_op` - `true` for `%in%`, `false` for `match`.
+/// * `x` - Query vector [`RVal`].
+/// * `table` - Lookup table [`RVal`].
+/// * `nomatch` - Fallback 1-based position on miss.
+/// * `warns` - Mutable warning accumulator.
+///
+/// # Returns
+/// Resulting `Logical` or `Integer` [`RVal`].
+///
+/// # Errors
+/// Propagates numeric coercion errors.
+fn eval_match_in_dbl(
+    is_in_op: bool,
+    x: &RVal,
+    table: &RVal,
+    nomatch: RInteger,
+    warns: &mut Vec<&'static str>,
+) -> rook_error::RookResult<RVal> {
+    let owned_x;
+    let xv: &[RDouble] = if let RVal::Atomic(vb) = x
+        && let AtomicStorage::Double(s) = &vb.storage
+    {
+        s.as_slice()
+    } else {
+        owned_x = to_dbl_vec(x, warns)?;
+        owned_x.as_slice()
+    };
+    let owned_t;
+    let tv: &[RDouble] = if let RVal::Atomic(vb) = table
+        && let AtomicStorage::Double(s) = &vb.storage
+    {
+        s.as_slice()
+    } else {
+        owned_t = to_dbl_vec(table, warns)?;
+        owned_t.as_slice()
+    };
+    let tbl = DoubleFirstPosTable::build(tv);
+    Ok(if is_in_op {
+        RVal::lgl_vec(
+            xv.iter()
+                .map(|&q| RLogical::from_bool(tbl.contains(q)))
+                .collect(),
+        )
+    } else {
+        RVal::int_vec(xv.iter().map(|&q| tbl.lookup(q, nomatch)).collect())
+    })
 }

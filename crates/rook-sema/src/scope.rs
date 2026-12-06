@@ -381,6 +381,10 @@ const DEFAULT_BASE_SYMBOLS: &[&str] = &[
     "local",
     "do.call",
     "bquote",
+    "exists",
+    "ls",
+    "objects",
+    "delayedAssign",
     "stop",
     "warning",
     "message",
@@ -395,6 +399,7 @@ const DEFAULT_BASE_SYMBOLS: &[&str] = &[
     "on.exit",
     "UseMethod",
     "NextMethod",
+    "Recall",
     "switch",
 ];
 

@@ -26,7 +26,7 @@ use rook_error::{RookError, RookResult};
 use rook_sema::{
     BindingOrigin, CanonicalReplacement, CowState, DemandClass, NaState, ObjectState,
     PrimitiveGuardStatus, RDataType, RTypeLattice, ReplacementAccessor, ReplacementTempId,
-    ScopeKind, ScopePurity, SemaModule, ShapeState,
+    ScopeKind, ScopePurity, SemaModule, ShapeState, SymbolResolution,
 };
 use rook_source::SymbolInterner;
 use std::collections::{BTreeMap, BTreeSet};
@@ -64,6 +64,8 @@ struct LambdaPlan {
     fn_scope: ScopeId,
     /// Originating `ExprKind::Lambda` [`ExprId`].
     lambda_expr: ExprId,
+    /// Optional single-assignment symbol naming this function for direct self-recursion.
+    self_sym: Option<SymbolId>,
     /// Ordered formal parameter `(ParamId, BindingId, is_lazy_promise, RTypeLattice)` descriptors.
     params: Vec<(ParamId, BindingId, bool, RTypeLattice)>,
     /// Ordered captured outer [`BindingId`]s appended after formal parameters.
@@ -140,6 +142,22 @@ impl<'a> ModuleLowerer<'a> {
                 .module
                 .alloc_func(main_sym, HlType::any_tensor(), main_purity, placeholder_reg);
 
+        let mut self_syms: BTreeMap<ScopeId, SymbolId> = BTreeMap::new();
+        for b in sema.scopes.bindings() {
+            if b.write_count == 1
+                && let Some(fn_scope) = b.known_lambda_scope
+            {
+                let shadowed = sema
+                    .scopes
+                    .scopes()
+                    .get(fn_scope.zero_index())
+                    .is_some_and(|s| s.bindings.contains_key(&b.name));
+                if !shadowed {
+                    self_syms.insert(fn_scope, b.name);
+                }
+            }
+        }
+
         for scope_node in sema.scopes.scopes() {
             if let ScopeKind::Function { expr: lambda_expr } = scope_node.kind {
                 let fn_name = lowerer.intern(&format!("lambda_{}", scope_node.id.raw()));
@@ -181,6 +199,7 @@ impl<'a> ModuleLowerer<'a> {
                     func_id: fid,
                     fn_scope: scope_node.id,
                     lambda_expr,
+                    self_sym: self_syms.get(&scope_node.id).copied(),
                     params,
                     captures,
                 };
@@ -1683,19 +1702,37 @@ impl<'m, 'a> FuncLowerCtx<'m, 'a> {
         lat: &RTypeLattice,
         sp: Option<Span>,
     ) -> (ValId, HlType) {
-        if let Some(res) = self.ml.sema.symbol_resolutions.get(&callee).cloned()
-            && let Some(bid) = res.primary_binding()
-        {
-            let (bname, borigin, known_lambda_scope) = self.ml.binding_meta(bid);
-            if let Some(plan) = known_lambda_scope
-                .and_then(|fn_scope| self.ml.lambdas_by_scope.get(&fn_scope))
-                .cloned()
-            {
-                return self.lower_direct_lambda_call(&plan, args, lat.clone(), sp);
-            }
-            if matches!(borigin, BindingOrigin::BaseBuiltin) {
-                let name = self.ml.resolve_sym(bname);
-                return self.lower_base_builtin_call(&name, bname, args, lat, sp);
+        if let Some(res) = self.ml.sema.symbol_resolutions.get(&callee).cloned() {
+            match res {
+                SymbolResolution::UnboundDynamic(sym) => {
+                    if let Some(plan) = self
+                        .ml
+                        .lambdas_by_scope
+                        .get(&self.frame_scope)
+                        .filter(|p| p.self_sym == Some(sym) && args.len() == p.params.len())
+                        .cloned()
+                    {
+                        return self.lower_direct_lambda_call(&plan, args, lat.clone(), sp);
+                    }
+                }
+                SymbolResolution::Exact(bid)
+                | SymbolResolution::CallableAfterSkipping { callable: bid, .. }
+                | SymbolResolution::DynamicCallableWithFallback {
+                    dynamic_candidate: bid,
+                    ..
+                } => {
+                    let (bname, borigin, known_lambda_scope) = self.ml.binding_meta(bid);
+                    if let Some(plan) = known_lambda_scope
+                        .and_then(|fn_scope| self.ml.lambdas_by_scope.get(&fn_scope))
+                        .cloned()
+                    {
+                        return self.lower_direct_lambda_call(&plan, args, lat.clone(), sp);
+                    }
+                    if matches!(borigin, BindingOrigin::BaseBuiltin) {
+                        let name = self.ml.resolve_sym(bname);
+                        return self.lower_base_builtin_call(&name, bname, args, lat, sp);
+                    }
+                }
             }
         }
 

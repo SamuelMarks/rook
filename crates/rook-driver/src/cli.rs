@@ -109,16 +109,18 @@ pub enum FmtMode {
 pub enum RookCommand {
     /// `rook --version` / `rook -V`: Print version, host triple, and default SIMD microarchitecture.
     Version,
-    /// `rook build <file.R> -o <bin> [-O0|-O1|-O2|-O3] [--target <t>] [--target-cpu <c>] [--msvc-crt <md|mt>]`: Ahead-of-Time native executable compilation.
+    /// `rook build [--portable] <file.R> -o <bin|out.rookb>`: Ahead-of-Time native binary or portable `.rookb` compilation.
     Build {
         /// Input `.R` script path.
         input: PathBuf,
-        /// Destination executable path (`-o <bin>`).
+        /// Destination executable or `.rookb` bundle path (`-o <path>`).
         output: PathBuf,
         /// Optimization level (`-O0`..`-O3`).
         opt_level: OptLevel,
         /// Target triple, CPU, and MSVC CRT overrides.
         target: TargetOverrides,
+        /// Emit a standalone OS/CPU-independent `.rookb` (`ROOKAOT\x02`) bytecode bundle.
+        portable: bool,
     },
     /// `rook run <file.R> [-O0|-O1|-O2|-O3] [--target <t>] [--target-cpu <c>] [-- args...]`: ORC JIT compile and execute in-process.
     Run {
@@ -148,8 +150,10 @@ pub enum RookCommand {
         /// Optimization level (`-O0`..`-O3`).
         opt_level: OptLevel,
     },
-    /// `rook exec-bundle [-O0|-O1|-O2|-O3] [-- args...]`: Execute a pre-lowered `ROOKAOT\x01` bundle from `stdin`.
+    /// `rook exec-bundle [<bundle.rookb>] [-O0|-O1|-O2|-O3] [-- args...]`: Execute a pre-lowered `ROOKAOT` bundle from disk or `stdin`.
     ExecBundle {
+        /// Optional path to a `.rookb` bundle file (`None` reads from `stdin`).
+        input: Option<PathBuf>,
         /// Optimization level (`-O0`..`-O3`).
         opt_level: OptLevel,
         /// Trailing script arguments following `--` (`commandArgs()`).
@@ -394,6 +398,7 @@ fn parse_build_subcommand(rest: &[String]) -> RookResult<RookCommand> {
     let mut output: Option<PathBuf> = None;
     let mut opt_level = OptLevel::O2;
     let mut target = TargetOverrides::default();
+    let mut portable = false;
     let mut idx: usize = 0;
 
     while let Some(tok) = rest.get(idx) {
@@ -407,6 +412,9 @@ fn parse_build_subcommand(rest: &[String]) -> RookResult<RookCommand> {
             continue;
         }
         match tok.as_str() {
+            "--portable" => {
+                portable = true;
+            }
             "-o" => {
                 let next_idx = idx.saturating_add(1);
                 let Some(out_str) = rest.get(next_idx) else {
@@ -447,11 +455,13 @@ fn parse_build_subcommand(rest: &[String]) -> RookResult<RookCommand> {
     let Some(out_path) = output else {
         return Err(driver_err("rook", "'rook build' requires '-o <bin>'"));
     };
+    let is_rookb_ext = out_path.extension().and_then(|e| e.to_str()) == Some("rookb");
     Ok(RookCommand::Build {
         input: in_path,
         output: out_path,
         opt_level,
         target,
+        portable: portable || is_rookb_ext,
     })
 }
 
@@ -611,7 +621,7 @@ fn parse_repl_subcommand(rest: &[String]) -> RookResult<RookCommand> {
     Ok(RookCommand::Repl { opt_level })
 }
 
-/// Parses `rook exec-bundle [-O0|-O1|-O2|-O3] [-- args...]`.
+/// Parses `rook exec-bundle [<bundle.rookb>] [-O0|-O1|-O2|-O3] [-- args...]`.
 ///
 /// # Arguments
 /// * `rest` - Arguments following `rook exec-bundle`.
@@ -620,8 +630,9 @@ fn parse_repl_subcommand(rest: &[String]) -> RookResult<RookCommand> {
 /// [`RookCommand::ExecBundle`].
 ///
 /// # Errors
-/// Returns [`RookError::ToolQualityGate`] on unknown flags or unexpected arguments before `--`.
+/// Returns [`RookError::ToolQualityGate`] on unknown flags or multiple bundle file paths before `--`.
 fn parse_exec_bundle_subcommand(rest: &[String]) -> RookResult<RookCommand> {
+    let mut input: Option<PathBuf> = None;
     let mut opt_level = OptLevel::O2;
     let mut trailing_args = Vec::new();
     for (idx, tok) in rest.iter().enumerate() {
@@ -630,15 +641,26 @@ fn parse_exec_bundle_subcommand(rest: &[String]) -> RookResult<RookCommand> {
             trailing_args.extend(rest.get(tail_start..).unwrap_or_default().iter().cloned());
             break;
         }
-        let Some(ol) = match_opt_flag(tok) else {
+        if let Some(ol) = match_opt_flag(tok) {
+            opt_level = ol;
+            continue;
+        }
+        if tok.starts_with('-') {
             return Err(driver_err(
                 "rook",
-                format!("unexpected 'rook exec-bundle' argument '{tok}'"),
+                format!("unknown 'rook exec-bundle' flag '{tok}'"),
             ));
-        };
-        opt_level = ol;
+        }
+        if input.is_some() {
+            return Err(driver_err(
+                "rook",
+                "multiple bundle files supplied to 'rook exec-bundle'",
+            ));
+        }
+        input = Some(PathBuf::from(tok));
     }
     Ok(RookCommand::ExecBundle {
+        input,
         opt_level,
         trailing_args,
     })

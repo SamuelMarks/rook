@@ -349,13 +349,13 @@ fn gather_atomic(
                 .collect(),
         ),
     };
-    RVal::Atomic(Rc::new(VecBox {
-        storage: new_storage,
-        attrs: RAttrs {
+    RVal::Atomic(Rc::new(VecBox::new(
+        new_storage,
+        RAttrs {
             names,
             ..RAttrs::default()
         },
-    }))
+    )))
 }
 
 /// Evaluates coordinate-matrix subsetting `arr[coords]` where `ncol(coords) == length(dim(arr))`.
@@ -664,6 +664,7 @@ pub fn vec_set_scalar_fast(
         *cow_copies = cow_copies.saturating_add(1);
     }
     let vb = Rc::make_mut(rc);
+    vb.all_finite_or_no_na &= rvb.all_finite_or_no_na;
     set_fast_scalar_slot(&mut vb.storage, zb, &rvb.storage);
     true
 }
@@ -1508,10 +1509,7 @@ fn write_positions_into_target(
             | CoerceRank::List
             | CoerceRank::Expression => AtomicStorage::Character(to_chr_vec(target)?),
         };
-        *target = RVal::Atomic(Rc::new(VecBox {
-            storage: promoted_storage,
-            attrs: existing_attrs,
-        }));
+        *target = RVal::Atomic(Rc::new(VecBox::new(promoted_storage, existing_attrs)));
     }
 
     target.make_atomic_mut(cow_copies).and_then(|vb| {

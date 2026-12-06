@@ -207,6 +207,14 @@ pub enum ElementalKernelOp {
     Div,
     /// `math.fma` (`a * b + c`).
     Fma,
+    /// Fused multiply-subtract (`a * b - c`).
+    Fms,
+    /// Fused subtract-add (`a - b + c`).
+    SubAdd,
+    /// Fused scaled multiply-add (`c * a * b + d`).
+    ScaledMulAdd,
+    /// Fused sum of two squares (`a * a + b * b`).
+    SumSq2,
     /// `math.sqrt` unary kernel.
     Sqrt,
 }
@@ -224,6 +232,10 @@ impl ElementalKernelOp {
             Self::Mul => "mul",
             Self::Div => "div",
             Self::Fma => "fma",
+            Self::Fms => "fms",
+            Self::SubAdd => "sub_add",
+            Self::ScaledMulAdd => "scaled_mul_add",
+            Self::SumSq2 => "sum_sq2",
             Self::Sqrt => "sqrt",
         }
     }
@@ -1013,7 +1025,7 @@ impl FuncLowerer<'_> {
             RirOp::PromiseForce { .. } => "rook_rt_promise_force".to_owned(),
             RirOp::ClosureCreate { func, .. } => format!("rook_rt_closure_fn{}", func.raw()),
             RirOp::Call { callee, .. } => match callee {
-                HlCallee::Direct(fid) => format!("fn_{}", fid.raw()),
+                HlCallee::Direct(fid) => self.resolve_direct_callee(*fid),
                 HlCallee::Builtin(sym) => {
                     let s = self.interner.resolve(*sym).unwrap_or("call");
                     format!("rook_rt_call_{}", sanitize_ident(s))
@@ -1066,6 +1078,23 @@ impl FuncLowerer<'_> {
                 args: operands,
             },
         );
+    }
+
+    /// Formats the lowered callee symbol for a direct [`FuncId`] call.
+    ///
+    /// # Arguments
+    /// * `fid` - Target [`FuncId`].
+    ///
+    /// # Returns
+    /// `"rook_fn_<sym>"` when `fid` resolves in `self.rir.funcs`, otherwise `"fn_<id>"`.
+    fn resolve_direct_callee(&self, fid: rook_core::FuncId) -> String {
+        let raw = self
+            .rir
+            .funcs
+            .get(fid.zero_index())
+            .and_then(|f| self.interner.resolve(f.name).ok())
+            .unwrap_or("fn_anon");
+        format!("rook_fn_{}", sanitize_ident(raw))
     }
 
     /// Resolves a slice of RIR [`ValId`]s into lowered [`MlirVal`]s.
@@ -1439,6 +1468,7 @@ fn licm_block(block: &mut MlirBlock) {
 /// * `block` - Mutable [`MlirBlock`].
 fn fuse_linalg_elementwise(block: &mut MlirBlock) {
     let mut mul_producers: BTreeMap<MlirVal, (MlirElemTy, MlirVal, MlirVal)> = BTreeMap::new();
+    let mut sub_producers: BTreeMap<MlirVal, (MlirElemTy, MlirVal, MlirVal)> = BTreeMap::new();
     let mut fused_dead: BTreeSet<MlirVal> = BTreeSet::new();
 
     for inst in &mut block.insts {
@@ -1462,14 +1492,48 @@ fn fuse_linalg_elementwise(block: &mut MlirBlock) {
                     && let Some((res_v, _)) = inst.result
                 {
                     mul_producers.insert(res_v, (*elem, lhs, rhs));
+                } else if *kernel == ElementalKernelOp::Sub
+                    && let &[lhs, rhs] = inputs.as_slice()
+                    && let Some((res_v, _)) = inst.result
+                {
+                    if *elem == MlirElemTy::F64
+                        && let Some(&(_, a_buf, b_buf)) = mul_producers.get(&lhs)
+                    {
+                        *kernel = ElementalKernelOp::Fms;
+                        *inputs = vec![a_buf, b_buf, rhs];
+                        fused_dead.insert(lhs);
+                    } else {
+                        sub_producers.insert(res_v, (*elem, lhs, rhs));
+                    }
                 } else if *kernel == ElementalKernelOp::Add
                     && *elem == MlirElemTy::F64
-                    && let &[p0, c_buf] = inputs.as_slice()
-                    && let Some(&(_, a_buf, b_buf)) = mul_producers.get(&p0)
+                    && let &[p0, p1] = inputs.as_slice()
                 {
-                    *kernel = ElementalKernelOp::Fma;
-                    *inputs = vec![a_buf, b_buf, c_buf];
-                    fused_dead.insert(p0);
+                    if let (Some(&(_, a0, a1)), Some(&(_, b0, b1))) =
+                        (mul_producers.get(&p0), mul_producers.get(&p1))
+                        && a0 == a1
+                        && b0 == b1
+                    {
+                        *kernel = ElementalKernelOp::SumSq2;
+                        *inputs = vec![a0, b0];
+                        fused_dead.insert(p0);
+                        fused_dead.insert(p1);
+                    } else if let Some(&(_, a_buf, b_buf)) = mul_producers.get(&p0) {
+                        if let Some(&(_, c_buf, x_buf)) = mul_producers.get(&a_buf) {
+                            *kernel = ElementalKernelOp::ScaledMulAdd;
+                            *inputs = vec![c_buf, x_buf, b_buf, p1];
+                            fused_dead.insert(p0);
+                            fused_dead.insert(a_buf);
+                        } else {
+                            *kernel = ElementalKernelOp::Fma;
+                            *inputs = vec![a_buf, b_buf, p1];
+                            fused_dead.insert(p0);
+                        }
+                    } else if let Some(&(_, a_buf, b_buf)) = sub_producers.get(&p0) {
+                        *kernel = ElementalKernelOp::SubAdd;
+                        *inputs = vec![a_buf, b_buf, p1];
+                        fused_dead.insert(p0);
+                    }
                 }
             }
             MlirOp::ArithConstant { .. }
@@ -1494,10 +1558,27 @@ fn fuse_linalg_elementwise(block: &mut MlirBlock) {
         }
     }
     if !fused_dead.is_empty() {
-        block
-            .insts
-            .retain(|inst| !inst.result.is_some_and(|(v, _)| fused_dead.contains(&v)));
+        prune_fused_dead_insts(block, &mut fused_dead);
     }
+}
+
+/// Removes single-use fused producer instructions from `block` while retaining any producer
+/// whose [`MlirVal`] result is still referenced by a surviving instruction.
+///
+/// # Arguments
+/// * `block` - Mutable [`MlirBlock`].
+/// * `fused_dead` - Candidate fused producer [`MlirVal`] set.
+fn prune_fused_dead_insts(block: &mut MlirBlock, fused_dead: &mut BTreeSet<MlirVal>) {
+    for inst in block.insts.iter_mut().rev() {
+        if !inst.result.is_some_and(|(v, _)| fused_dead.contains(&v)) {
+            visit_inst_operands_mut(&mut inst.op, &mut |v| {
+                fused_dead.remove(v);
+            });
+        }
+    }
+    block
+        .insts
+        .retain(|inst| !inst.result.is_some_and(|(v, _)| fused_dead.contains(&v)));
 }
 
 /// Converts `LinalgGeneric1D` ops over `f64` and `i32` into SIMD `SimdElementalLoop` ops
@@ -1564,17 +1645,12 @@ fn vectorize_block(block: &mut MlirBlock, f64_lanes: u32, i32_lanes: u32, tile_s
     }
 }
 
-/// Rewrites direct [`MlirVal`] operands inside `op` using `subst`.
+/// Visits every [`MlirVal`] operand inside `op` (recursing into nested region blocks).
 ///
 /// # Arguments
 /// * `op` - Mutable [`MlirOp`].
-/// * `subst` - Canonical replacement map.
-fn rewrite_inst_operands(op: &mut MlirOp, subst: &BTreeMap<MlirVal, MlirVal>) {
-    let map_v = |v: &mut MlirVal| {
-        if let Some(&nv) = subst.get(v) {
-            *v = nv;
-        }
-    };
+/// * `visit` - Visitor callback invoked on each [`MlirVal`] operand slot.
+fn visit_inst_operands_mut(op: &mut MlirOp, visit: &mut dyn FnMut(&mut MlirVal)) {
     match op {
         MlirOp::ArithConstant { .. } => {}
         MlirOp::MemRefAlloc { len: v, .. }
@@ -1583,7 +1659,7 @@ fn rewrite_inst_operands(op: &mut MlirOp, subst: &BTreeMap<MlirVal, MlirVal>) {
         | MlirOp::Retain { value: v }
         | MlirOp::Release { value: v }
         | MlirOp::EnsureUnique { input: v }
-        | MlirOp::FuncReturn { value: v } => map_v(v),
+        | MlirOp::FuncReturn { value: v } => visit(v),
         MlirOp::LinalgFill { value: a, dst: b }
         | MlirOp::LinalgMatmul { lhs: a, rhs: b }
         | MlirOp::MemRefLoad {
@@ -1591,34 +1667,34 @@ fn rewrite_inst_operands(op: &mut MlirOp, subst: &BTreeMap<MlirVal, MlirVal>) {
             index: b,
         }
         | MlirOp::ArithBinary { lhs: a, rhs: b, .. } => {
-            map_v(a);
-            map_v(b);
+            visit(a);
+            visit(b);
         }
         MlirOp::MemRefStore {
             value,
             buffer,
             index,
         } => {
-            map_v(value);
-            map_v(buffer);
-            map_v(index);
+            visit(value);
+            visit(buffer);
+            visit(index);
         }
         MlirOp::LinalgGeneric1D { inputs, output, .. }
         | MlirOp::SimdElementalLoop { inputs, output, .. } => {
             for iv in inputs {
-                map_v(iv);
+                visit(iv);
             }
-            map_v(output);
+            visit(output);
         }
         MlirOp::RuntimeCall { args, .. } | MlirOp::ScfYield { values: args } => {
             for av in args {
-                map_v(av);
+                visit(av);
             }
         }
         MlirOp::ScfCondition { cond, args } => {
-            map_v(cond);
+            visit(cond);
             for av in args {
-                map_v(av);
+                visit(av);
             }
         }
         MlirOp::ScfIf {
@@ -1626,12 +1702,12 @@ fn rewrite_inst_operands(op: &mut MlirOp, subst: &BTreeMap<MlirVal, MlirVal>) {
             then_body,
             else_body,
         } => {
-            map_v(cond);
+            visit(cond);
             for i in &mut then_body.insts {
-                rewrite_inst_operands(&mut i.op, subst);
+                visit_inst_operands_mut(&mut i.op, visit);
             }
             for i in &mut else_body.insts {
-                rewrite_inst_operands(&mut i.op, subst);
+                visit_inst_operands_mut(&mut i.op, visit);
             }
         }
         MlirOp::ScfFor {
@@ -1641,13 +1717,13 @@ fn rewrite_inst_operands(op: &mut MlirOp, subst: &BTreeMap<MlirVal, MlirVal>) {
             body,
             ..
         } => {
-            map_v(lower);
-            map_v(upper);
+            visit(lower);
+            visit(upper);
             for (_, init_v, _) in iter_args {
-                map_v(init_v);
+                visit(init_v);
             }
             for i in &mut body.insts {
-                rewrite_inst_operands(&mut i.op, subst);
+                visit_inst_operands_mut(&mut i.op, visit);
             }
         }
         MlirOp::ScfWhile {
@@ -1656,16 +1732,29 @@ fn rewrite_inst_operands(op: &mut MlirOp, subst: &BTreeMap<MlirVal, MlirVal>) {
             body_block,
         } => {
             for (_, init_v, _) in init_args {
-                map_v(init_v);
+                visit(init_v);
             }
             for i in &mut cond_block.insts {
-                rewrite_inst_operands(&mut i.op, subst);
+                visit_inst_operands_mut(&mut i.op, visit);
             }
             for i in &mut body_block.insts {
-                rewrite_inst_operands(&mut i.op, subst);
+                visit_inst_operands_mut(&mut i.op, visit);
             }
         }
     }
+}
+
+/// Rewrites direct [`MlirVal`] operands inside `op` using `subst`.
+///
+/// # Arguments
+/// * `op` - Mutable [`MlirOp`].
+/// * `subst` - Canonical replacement map.
+fn rewrite_inst_operands(op: &mut MlirOp, subst: &BTreeMap<MlirVal, MlirVal>) {
+    visit_inst_operands_mut(op, &mut |v| {
+        if let Some(&nv) = subst.get(v) {
+            *v = nv;
+        }
+    });
 }
 
 /// Emits deterministic upstream MLIR textual assembly for `module`.
@@ -1765,10 +1854,14 @@ fn print_mlir_block(block: &MlirBlock, indent: usize, out: &mut String) {
                     .join(", ");
                 let tile_s = tile_size.map_or_else(String::new, |t| format!(", tile = {t}"));
                 let vec_op = match kernel {
-                    ElementalKernelOp::Fma => "vector.fma",
+                    ElementalKernelOp::Fma
+                    | ElementalKernelOp::Fms
+                    | ElementalKernelOp::ScaledMulAdd
+                    | ElementalKernelOp::SumSq2 => "vector.fma",
                     ElementalKernelOp::Sqrt => "math.sqrt",
                     ElementalKernelOp::Add
                     | ElementalKernelOp::Sub
+                    | ElementalKernelOp::SubAdd
                     | ElementalKernelOp::Mul
                     | ElementalKernelOp::Div => "vector.arith",
                 };

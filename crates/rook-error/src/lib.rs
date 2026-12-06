@@ -247,6 +247,15 @@ pub enum RookError {
         reason: String,
     },
 
+    /// Native `@rook_fn_*` kernel descriptor failed ABI signature or symbol validation.
+    #[display("native kernel ABI mismatch for '{symbol}': {reason}")]
+    NativeKernelAbi {
+        /// Kernel symbol name.
+        symbol: String,
+        /// Detailed ABI mismatch explanation.
+        reason: String,
+    },
+
     /// Runtime evaluation condition / error (`rook-rt`).
     #[display("runtime error: {message}")]
     Runtime {
@@ -254,6 +263,26 @@ pub enum RookError {
         message: String,
         /// Optional call-site span.
         span: Option<Span>,
+    },
+
+    /// Evaluation nested beyond the configured maximum R expression / closure recursion limit.
+    #[display("evaluation nested too deeply: infinite recursion / options(expressions={limit})?")]
+    RecursionDepthExceeded {
+        /// Configured maximum call-frame depth limit that was exceeded.
+        limit: u32,
+        /// Optional call-site span where recursion overflowed.
+        span: Option<Span>,
+    },
+
+    /// Vendor or clean-room `LAPACK` routine reported an invalid parameter or numerical failure.
+    #[display("LAPACK routine '{routine}' failed (info = {info}): {detail}")]
+    LapackBackend {
+        /// `LAPACK` routine name (e.g., `"dgesv"`, `"dgeqrf"`, `"dpotrf"`, `"dsyevd"`, `"dgesdd"`).
+        routine: &'static str,
+        /// Standard Fortran `INFO` status code (`< 0` illegal arg, `> 0` singular / non-convergent).
+        info: i32,
+        /// Human-readable numerical failure description matching R's `solve` / `chol` / `svd` messages.
+        detail: String,
     },
 
     /// Workspace quality gate violation (`rook-doc-check`, `rook-cov-check`, `rook-quality`).
@@ -437,7 +466,10 @@ impl RookError {
             Self::Ir { .. } => DiagnosticCode::IrVerificationFailed,
             Self::Codegen { .. } => DiagnosticCode::CodegenError,
             Self::AotBundleCorrupt { .. } => DiagnosticCode::AotBundleCorrupt,
+            Self::NativeKernelAbi { .. } => DiagnosticCode::NativeKernelAbiMismatch,
             Self::Runtime { .. } => DiagnosticCode::RuntimeError,
+            Self::RecursionDepthExceeded { .. } => DiagnosticCode::RecursionDepthExceeded,
+            Self::LapackBackend { .. } => DiagnosticCode::LapackBackendFailure,
             Self::ToolQualityGate { .. } => DiagnosticCode::ToolQualityGateFailed,
             Self::LitDirective { .. } => DiagnosticCode::LitDirectiveError,
             Self::LitCheckFailure { .. } => DiagnosticCode::LitCheckFailed,
@@ -486,6 +518,9 @@ impl RookError {
             }
             | Self::Runtime {
                 span: Some(span), ..
+            }
+            | Self::RecursionDepthExceeded {
+                span: Some(span), ..
             } => vec![SpanLabel::primary(*span, "originated here")],
             Self::InvalidSpanBounds { .. }
             | Self::SpanFileMismatch { .. }
@@ -500,7 +535,10 @@ impl RookError {
             | Self::Ir { span: None, .. }
             | Self::Codegen { .. }
             | Self::AotBundleCorrupt { .. }
+            | Self::NativeKernelAbi { .. }
             | Self::Runtime { span: None, .. }
+            | Self::RecursionDepthExceeded { span: None, .. }
+            | Self::LapackBackend { .. }
             | Self::ToolQualityGate { .. }
             | Self::LitDirective { .. }
             | Self::LitCheckFailure { .. }
@@ -565,7 +603,10 @@ impl RookError {
             | Self::Ir { .. }
             | Self::Codegen { .. }
             | Self::AotBundleCorrupt { .. }
+            | Self::NativeKernelAbi { .. }
             | Self::Runtime { .. }
+            | Self::RecursionDepthExceeded { .. }
+            | Self::LapackBackend { .. }
             | Self::ToolQualityGate { .. }
             | Self::LitDirective { .. }
             | Self::LitCheckFailure { .. }

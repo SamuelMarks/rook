@@ -524,3 +524,51 @@ fn msvc_and_pgo_error_variants_cover_all_arms() -> RookResult<()> {
     }
     verify_error_batch(&batch, &mock)
 }
+
+/// Verifies native kernel ABI (`E0502`), recursion depth (`E0601`), and `LAPACK` (`E0602`) variants.
+#[test]
+fn kernel_recursion_and_lapack_error_variants_cover_all_arms() -> RookResult<()> {
+    let f1 = FileId::MIN;
+    let span = Span::try_new(f1, BytePos::new(5), BytePos::new(8))?;
+    let mock = MockSource {
+        file: f1,
+        name: "demo.R",
+        text: "x <- (1 + 2]",
+    };
+    let batch = vec![
+        (
+            RookError::NativeKernelAbi {
+                symbol: "rook_fn_mandelbrot".into(),
+                reason: "arity mismatch".into(),
+            },
+            "E0502",
+            false,
+        ),
+        (
+            RookError::RecursionDepthExceeded {
+                limit: 5000,
+                span: Some(span),
+            },
+            "E0601",
+            false,
+        ),
+        (
+            RookError::RecursionDepthExceeded {
+                limit: 5000,
+                span: None,
+            },
+            "E0601",
+            false,
+        ),
+        (
+            RookError::LapackBackend {
+                routine: "dpotrf",
+                info: 3,
+                detail: "leading minor of order 3 is not positive definite".into(),
+            },
+            "E0602",
+            false,
+        ),
+    ];
+    verify_error_batch(&batch, &mock)
+}

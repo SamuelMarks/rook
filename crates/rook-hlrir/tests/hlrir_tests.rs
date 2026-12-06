@@ -11,7 +11,7 @@ use rook_hlrir::{
     HlArithOp, HlCallee, HlMathOp, HlModule, HlOp, HlReduceKind, HlScalar, HlSubsetKind, HlType,
     HlUnaryOp, elide_cow_copies, fold_constants_and_propagate_facts, fuse_elementals, hlrir_err,
     inline_and_elide_promises, lower_sema_module, optimize_hlrir, parse_hlrir, print_hlrir,
-    promote_scalar_loop_accumulators, verify_hlrir,
+    promote_scalar_loop_accumulators, scalarize_small_vectors, verify_hlrir,
 };
 use rook_lit::{parse_lit_directives, verify_filecheck};
 use rook_parser::parse_source;
@@ -899,7 +899,7 @@ fn verify_parser_prefix_truncations_and_capacity() -> RookResult<()> {
     %v17 : !hlrir.tensor<int, len(4), no_na, unclassed, unique> = hlrir.matmul %v10, %v10
     %v18 : !hlrir.tensor<int, len(4), no_na, unclassed, unique> = hlrir.transpose %v17
     %v19 : !hlrir.tensor<int, scalar, no_na, unclassed, unique> = hlrir.subset single %v18[%v4, %v4]
-    %v20 : !hlrir.tensor<int, len(4), no_na, unclassed, unique> = hlrir.subassign single %v18[%v4, %v4] <- %v19 in_place=false
+    %v20 : !hlrir.tensor<int, len(4), no_na, unclassed, unique> = hlrir.subassign single %v18[%v4, %v4] <- %v19  in_place=false
     %v21 : !hlrir.promise<int, scalar, no_na, unclassed, unique> = hlrir.promise.create sym="x" {
     ^bb3():
       hlrir.yield (%v19)
@@ -1352,7 +1352,7 @@ fn verify_elemental_and_loop_pass_edges() -> RookResult<()> {
       %v69 : !hlrir.tensor<double, scalar, may_na, unclassed, unique> = hlrir.arith add %v67, %v68
       hlrir.yield (%v69)
     }
-    %v70 : !hlrir.tensor<double, len(4), may_na, unclassed, unique> = hlrir.subassign single %v65[%v21] <- %v21 in_place=false
+    %v70 : !hlrir.tensor<double, len(4), may_na, unclassed, unique> = hlrir.subassign single %v65[%v21] <- %v21  in_place=false
     %v71 : !hlrir.tensor<double, len(4), may_na, unclassed, unique> = hlrir.call builtin("use") (%v65, %v70)
     (%v72 : !hlrir.tensor<double, len(4), may_na, unclassed, unique>) = hlrir.scf.for %v21 to %v21 iter_args(%v71) {
     ^bb24(%v73 : !hlrir.index, %v74 : !hlrir.tensor<double, len(4), may_na, unclassed, unique>):
@@ -1554,5 +1554,191 @@ fn verify_scalar_loop_accumulator_promotion_edges() -> RookResult<()> {
             && txt.contains("%v25 : !hlrir.tensor<double, scalar, may_na, unclassed, shared>")
             && txt.contains("%v26 : !hlrir.tensor<int, scalar, no_na, unclassed, borrowed>"),
         "promotes preserved scalar accumulators and rolls back NA-contaminated ones",
+    )
+}
+
+/// Verifies direct self-recursive lambda lowering (`HlCallee::Direct`), arity-mismatch fallback,
+/// shadowed self-parameter exclusion, and top-level unbound call lowering.
+#[test]
+fn direct_self_recursive_lambdas_lower_to_direct_calls() -> RookResult<()> {
+    let (raw_ir, opt_ir) = compile_r_to_hlrir(
+        r"
+        fib <- function(n) {
+            if (n <= 1L) n else fib(n - 1L) + fib(n - 2L)
+        }
+        bad_arity <- function(n) {
+            if (n <= 1L) n else bad_arity(n - 1L, 2L)
+        }
+        shadow_self <- function(shadow_self) {
+            shadow_self(1L)
+        }
+        unbound_top_fn(10L)
+        fib(6L)
+    ",
+    )?;
+    ensure(
+        raw_ir.contains("hlrir.call direct(#fn") && opt_ir.contains("hlrir.call direct(#fn"),
+        "self-recursive fib lowers to direct #fn call",
+    )?;
+    ensure(
+        raw_ir.contains("hlrir.call indirect("),
+        "arity-mismatched and shadowed self calls fall back to indirect call",
+    )
+}
+
+/// Verifies `scalarize_small_vectors` unrolling of nested constant `hlrir.scf.for` loops (`<= 4` trips)
+/// and non-escaping small-vector `SROA` (`ConstVec` + `Subassign` + `Subset` + `ElemAt`), plus
+/// preservation of escaping vectors and non-unrollable loops.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn scalarize_small_vectors_unrolls_nested_for_and_replaces_small_vecs() -> RookResult<()> {
+    let nbody_ir = r#"hlrir.module {
+  hlrir.func #fn1 "nbody_step" -> !hlrir.tensor<double, scalar, no_na, unclassed, unique> purity=closed_well_behaved {
+  ^bb1():
+    %v1 : !hlrir.tensor<double, len(3), no_na, unclassed, unique> = hlrir.const_vec double [double bits(0x0000000000000000), double bits(0x3ff0000000000000), double bits(0x4008000000000000)]
+    %v2 : !hlrir.tensor<double, len(3), no_na, unclassed, unique> = hlrir.const_vec double [double bits(0x0000000000000000), double bits(0x0000000000000000), double bits(0x0000000000000000)]
+    %v3 : !hlrir.tensor<int, scalar, no_na, unclassed, unique> = hlrir.const_scalar int 0L
+    %v4 : !hlrir.tensor<int, scalar, no_na, unclassed, unique> = hlrir.const_scalar int 1L
+    %v5 : !hlrir.tensor<int, scalar, no_na, unclassed, unique> = hlrir.const_scalar int 2L
+    %v6 : !hlrir.tensor<int, scalar, no_na, unclassed, unique> = hlrir.const_scalar int 3L
+
+    %v25 : !hlrir.tensor<double, len(3), no_na, unclassed, unique> = hlrir.scf.for %v4 to %v5 iter_args(%v2) {
+    ^bb2(%v7 : !hlrir.index, %v8 : !hlrir.tensor<double, len(3), no_na, unclassed, unique>):
+      %v9 : !hlrir.tensor<int, scalar, no_na, unclassed, unique> = hlrir.arith add %v7, %v3
+      %v10 : !hlrir.tensor<int, scalar, no_na, unclassed, unique> = hlrir.arith add %v9, %v4
+      %v24 : !hlrir.tensor<double, len(3), no_na, unclassed, unique> = hlrir.scf.for %v10 to %v6 iter_args(%v8) {
+      ^bb3(%v11 : !hlrir.index, %v12 : !hlrir.tensor<double, len(3), no_na, unclassed, unique>):
+        %v13 : !hlrir.tensor<int, scalar, no_na, unclassed, unique> = hlrir.arith add %v11, %v3
+        %v14 : !hlrir.tensor<double, scalar, no_na, unclassed, unique> = hlrir.subset single %v1[%v13]
+        %v15 : !hlrir.tensor<double, scalar, no_na, unclassed, unique> = hlrir.subset single %v1[%v9]
+        %v16 : !hlrir.tensor<double, scalar, no_na, unclassed, unique> = hlrir.arith sub %v14, %v15
+        %v17 : !hlrir.tensor<double, scalar, no_na, unclassed, unique> = hlrir.subset single %v12[%v9]
+        %v18 : !hlrir.tensor<double, scalar, no_na, unclassed, unique> = hlrir.arith add %v17, %v16
+        %v19 : !hlrir.tensor<double, len(3), no_na, unclassed, unique> = hlrir.subassign single %v12[%v9] <- %v18 in_place=false
+        %v20 : !hlrir.tensor<double, scalar, no_na, unclassed, unique> = hlrir.subset single %v19[%v13]
+        %v21 : !hlrir.tensor<double, scalar, no_na, unclassed, unique> = hlrir.arith sub %v20, %v16
+        %v22 : !hlrir.tensor<double, len(3), no_na, unclassed, unique> = hlrir.subassign single %v19[%v13] <- %v21 in_place=false
+        hlrir.yield (%v22)
+      }
+      hlrir.yield (%v24)
+    }
+
+    %v26 : !hlrir.tensor<double, scalar, no_na, unclassed, unique> = hlrir.subset single %v25[%v4]
+    %v27 : !hlrir.tensor<double, scalar, no_na, unclassed, unique> = hlrir.subset single %v25[%v5]
+    %v28 : !hlrir.tensor<double, scalar, no_na, unclassed, unique> = hlrir.elem_at %v25[%v6]
+    %v29 : !hlrir.tensor<double, scalar, no_na, unclassed, unique> = hlrir.arith add %v26, %v27
+    %v30 : !hlrir.tensor<double, scalar, no_na, unclassed, unique> = hlrir.arith add %v29, %v28
+    hlrir.return %v30
+  }
+}
+"#;
+    let mut interner = SymbolInterner::new();
+    let v_nb = verify_hlrir(parse_hlrir(nbody_ir, &mut interner)?)?;
+    let sroa = scalarize_small_vectors(v_nb)?;
+    let txt = print_hlrir(sroa.inner(), &interner)?;
+    ensure(
+        !txt.contains("hlrir.scf.for")
+            && !txt.contains("hlrir.const_vec")
+            && !txt.contains("hlrir.subassign")
+            && !txt.contains("hlrir.subset")
+            && !txt.contains("hlrir.elem_at"),
+        &format!("non-escaping 3-element vectors scalarized, got:\n{txt}"),
+    )?;
+
+    let edge_ir = r#"hlrir.module {
+  hlrir.func #fn1 "sroa_edges" -> !hlrir.tensor<double, scalar, may_na, unclassed, unique> purity=closed_well_behaved {
+  ^bb1(%v50 : !hlrir.tensor<double, unknown, may_na, unclassed, unique>):
+    %v1 : !hlrir.tensor<int, scalar, no_na, unclassed, unique> = hlrir.const_scalar int 1L
+    %v2 : !hlrir.tensor<int, scalar, no_na, unclassed, unique> = hlrir.const_scalar int 2L
+    %v3 : !hlrir.tensor<int, scalar, no_na, unclassed, unique> = hlrir.const_scalar int 5L
+    %v4 : !hlrir.tensor<int, scalar, no_na, unclassed, unique> = hlrir.const_scalar int 0L
+    %v5 : !hlrir.tensor<int, scalar, always_na, unclassed, unique> = hlrir.const_scalar int NA_integer_
+    %v6 : !hlrir.tensor<logical, scalar, may_na, unclassed, unique> = hlrir.const_scalar logical NA
+    %v7 : !hlrir.tensor<double, scalar, no_na, unclassed, unique> = hlrir.const_scalar double bits(0x4024000000000000)
+
+    %v51 : !hlrir.tensor<double, unknown, may_na, unclassed, unique> = hlrir.subassign single %v50[%v1, %v2] <- %v7 in_place=false
+    %v52 : !hlrir.tensor<double, len(2), no_na, unclassed, unique> = hlrir.const_vec double [double bits(0x3ff0000000000000), double bits(0x4000000000000000)]
+    %v53 : !hlrir.tensor<double, len(2), may_na, unclassed, unique> = hlrir.subassign single %v52[%v1, %v2] <- %v7 in_place=false
+    %v8 : !hlrir.tensor<double, len(2), no_na, unclassed, unique> = hlrir.const_vec double [double bits(0x3ff0000000000000), double bits(0x4000000000000000)]
+    %v9 : !hlrir.tensor<double, len(2), no_na, unclassed, unique> = hlrir.subassign single %v8[%v1] <- %v7 in_place=false
+    %v10 : !hlrir.tensor<double, scalar, no_na, unclassed, unique> = hlrir.elem_at %v9[%v1]
+    %v11 : !hlrir.tensor<double, scalar, no_na, unclassed, unique> = hlrir.scf.if %v6 then {
+    ^bb2():
+      %v12 : !hlrir.tensor<double, scalar, no_na, unclassed, unique> = hlrir.subset single %v9[%v2]
+      hlrir.yield (%v12)
+    } else {
+    ^bb3():
+      hlrir.yield (%v10)
+    }
+
+    %v13 : !hlrir.tensor<double, len(2), no_na, unclassed, unique> = hlrir.const_vec double [double bits(0x3ff0000000000000), double bits(0x4000000000000000)]
+    %v14 : !hlrir.tensor<double, scalar, may_na, unclassed, unique> = hlrir.elem_at %v13[%v4]
+
+    %v15 : !hlrir.tensor<double, len(2), no_na, unclassed, unique> = hlrir.const_vec double [double bits(0x3ff0000000000000), double bits(0x4000000000000000)]
+    %v16 : !hlrir.tensor<double, scalar, may_na, unclassed, unique> = hlrir.elem_at %v15[%v3]
+
+    %v17 : !hlrir.tensor<double, len(2), no_na, unclassed, unique> = hlrir.const_vec double [double bits(0x3ff0000000000000), double bits(0x4000000000000000)]
+    %v18 : !hlrir.tensor<double, unknown, may_na, unclassed, unique> = hlrir.subset single %v17[%v1, %v2]
+
+    %v19 : !hlrir.tensor<double, len(2), no_na, unclassed, unique> = hlrir.const_vec double [double bits(0x3ff0000000000000), double bits(0x4000000000000000)]
+    %v20 : !hlrir.tensor<double, len(2), may_na, unclassed, unique> = hlrir.subassign single %v19[%v3] <- %v7 in_place=false
+    %v21 : !hlrir.tensor<double, scalar, may_na, unclassed, unique> = hlrir.reduce sum %v20 na_rm=false
+
+    %v22 : !hlrir.tensor<double, len(2), no_na, unclassed, unique> = hlrir.const_vec double [double bits(0x3ff0000000000000), double bits(0x4000000000000000)]
+    %v23 : !hlrir.tensor<double, len(2), no_na, unclassed, unique> = hlrir.subassign single %v22[%v1] <- %v7 in_place=false
+    %v24 : !hlrir.tensor<double, scalar, may_na, unclassed, unique> = hlrir.reduce sum %v23 na_rm=false
+
+    %v25 : !hlrir.tensor<double, len(0), no_na, unclassed, unique> = hlrir.const_vec double []
+    %v26 : !hlrir.tensor<double, len(9), no_na, unclassed, unique> = hlrir.const_vec double [double bits(0x0000000000000000), double bits(0x0000000000000000), double bits(0x0000000000000000), double bits(0x0000000000000000), double bits(0x0000000000000000), double bits(0x0000000000000000), double bits(0x0000000000000000), double bits(0x0000000000000000), double bits(0x0000000000000000)]
+
+    %v27 : !hlrir.tensor<double, scalar, may_na, unclassed, shared> = hlrir.scf.for %v1 to %v3 iter_args(%v7) {
+    ^bb4(%v28 : !hlrir.index, %v29 : !hlrir.tensor<double, scalar, may_na, unclassed, shared>):
+      hlrir.yield (%v29)
+    }
+
+    %v30 : !hlrir.tensor<double, scalar, may_na, unclassed, shared> = hlrir.scf.for %v2 to %v1 iter_args(%v7) {
+    ^bb5(%v31 : !hlrir.index, %v32 : !hlrir.tensor<double, scalar, may_na, unclassed, shared>):
+      hlrir.yield (%v32)
+    }
+
+    %v33 : !hlrir.tensor<double, scalar, may_na, unclassed, shared> = hlrir.scf.for %v1 to %v2 iter_args(%v7) {
+    ^bb6(%v34 : !hlrir.index, %v35 : !hlrir.tensor<double, scalar, may_na, unclassed, shared>):
+      hlrir.br ^bb7()
+    ^bb7():
+      hlrir.yield (%v35)
+    }
+
+    %v36 : !hlrir.tensor<double, scalar, may_na, unclassed, shared> = hlrir.scf.for %v1 to %v2 iter_args(%v7) {
+    ^bb8(%v37 : !hlrir.index, %v38 : !hlrir.tensor<double, scalar, may_na, unclassed, shared>):
+      %v39 : !hlrir.tensor<double, scalar, may_na, unclassed, shared> = hlrir.scf.for %v1 to %v2 iter_args(%v38) {
+      ^bb9(%v40 : !hlrir.index, %v41 : !hlrir.tensor<double, scalar, may_na, unclassed, shared>):
+        %v42 : !hlrir.tensor<any, unknown, may_na, may_obj, shared> = hlrir.call builtin("abs") (%v41)
+        hlrir.yield (%v42)
+      }
+      hlrir.yield (%v39)
+    }
+
+    %v43 : !hlrir.tensor<double, scalar, may_na, unclassed, shared> = hlrir.scf.for %v5 to %v2 iter_args(%v7) {
+    ^bb10(%v44 : !hlrir.index, %v45 : !hlrir.tensor<double, scalar, may_na, unclassed, shared>):
+      hlrir.yield (%v45)
+    }
+
+    %v46 : !hlrir.tensor<double, scalar, may_na, unclassed, unique> = hlrir.arith add %v11, %v24
+    hlrir.return %v46
+  }
+  hlrir.func #fn2 "empty_sroa" -> !hlrir.tensor<int, scalar, no_na, unclassed, unique> purity=closed_well_behaved {
+  ^bb11():
+    %v47 : !hlrir.tensor<int, scalar, no_na, unclassed, unique> = hlrir.const_scalar int 7L
+    hlrir.return %v47
+  }
+}
+"#;
+    let mut edge_int = SymbolInterner::new();
+    let v_edge = verify_hlrir(parse_hlrir(edge_ir, &mut edge_int)?)?;
+    let out_edge = scalarize_small_vectors(v_edge)?;
+    let edge_txt = print_hlrir(out_edge.inner(), &edge_int)?;
+    ensure(
+        edge_txt.contains("hlrir.scf.for") && edge_txt.contains("hlrir.const_vec"),
+        "escaping vectors and ineligible loops remain valid and un-scalarized",
     )
 }

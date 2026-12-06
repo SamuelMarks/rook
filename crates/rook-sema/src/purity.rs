@@ -77,6 +77,133 @@ impl fmt::Display for ScopePurity {
     }
 }
 
+/// Lexical call-frame lifetime classification governing stack-frame elision and `EnvSlot` reclamation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FrameEscapeClass {
+    /// Call frame never outlives activation: zero inner closures, zero `<<-` super-assignments,
+    /// zero variadic `...` promises, zero formulas, and zero NSE/frame-reflection calls.
+    StackDisciplined,
+    /// At least one nested `function(...)` / `\(...)` closure captures or encloses this frame,
+    /// requiring lexical frame retention unless reclaimed by mark-sweep GC.
+    CapturedByInnerClosure,
+    /// Dynamic NSE (`eval`, `assign`, `get`, `exists`, `ls`), environment reflection (`environment`,
+    /// `sys.frame`, `parent.frame`, `substitute`, `match.call`), formulas (`~`), variadic `...`,
+    /// `on.exit`, `Recall`, or `UseMethod`/`NextMethod` may observe a materialized `EnvSlot`.
+    EscapesViaNseOrEnvReflect,
+}
+
+impl FrameEscapeClass {
+    /// Computes the conservative join (`max`) of two [`FrameEscapeClass`] states.
+    ///
+    /// # Arguments
+    /// * `other` - Escape classification of a child construct or sibling statement.
+    ///
+    /// # Returns
+    /// Conservative upper-bound [`FrameEscapeClass`].
+    #[must_use]
+    pub const fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::EscapesViaNseOrEnvReflect, _) | (_, Self::EscapesViaNseOrEnvReflect) => {
+                Self::EscapesViaNseOrEnvReflect
+            }
+            (Self::CapturedByInnerClosure, _) | (_, Self::CapturedByInnerClosure) => {
+                Self::CapturedByInnerClosure
+            }
+            (Self::StackDisciplined, Self::StackDisciplined) => Self::StackDisciplined,
+        }
+    }
+
+    /// Returns `true` iff this function activation can execute purely on a stack/register slab
+    /// without allocating a persistent `EnvSlot`.
+    ///
+    /// # Returns
+    /// `true` iff `self == Self::StackDisciplined`.
+    #[must_use]
+    pub const fn allows_stack_frame(self) -> bool {
+        matches!(self, Self::StackDisciplined)
+    }
+
+    /// Returns canonical snake-case spelling for `--emit-sema` diagnostics.
+    ///
+    /// # Returns
+    /// Static label slice.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::StackDisciplined => "stack_disciplined",
+            Self::CapturedByInnerClosure => "captured_by_inner_closure",
+            Self::EscapesViaNseOrEnvReflect => "escapes_via_nse_or_env_reflect",
+        }
+    }
+}
+
+impl fmt::Display for FrameEscapeClass {
+    /// Formats [`FrameEscapeClass`] using [`Self::as_str`].
+    ///
+    /// # Arguments
+    /// * `f` - Destination formatter.
+    ///
+    /// # Returns
+    /// `fmt::Result` indicating formatting success or failure.
+    ///
+    /// # Errors
+    /// Returns [`fmt::Error`] if writing to `f` fails.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Static self-recursion summary computed for each `ScopeKind::Function` scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub struct RecursionSummary {
+    /// `true` when the function invokes its own binding (or unshadowed `Recall`) directly inside its body.
+    pub has_direct_self_call: bool,
+    /// `true` when at least one direct self-recursive call appears in syntactic tail position.
+    pub has_tail_self_call: bool,
+}
+
+impl RecursionSummary {
+    /// Returns `true` when `self.has_direct_self_call` holds.
+    ///
+    /// # Returns
+    /// `true` if at least one direct self-call was detected.
+    #[must_use]
+    pub const fn is_recursive(self) -> bool {
+        self.has_direct_self_call
+    }
+
+    /// Returns canonical snake-case spelling for `--emit-sema` diagnostics.
+    ///
+    /// # Returns
+    /// Static label slice (`"tail_self_recursive"`, `"self_recursive"`, or `"non_recursive"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        if self.has_tail_self_call {
+            "tail_self_recursive"
+        } else if self.has_direct_self_call {
+            "self_recursive"
+        } else {
+            "non_recursive"
+        }
+    }
+}
+
+impl fmt::Display for RecursionSummary {
+    /// Formats [`RecursionSummary`] using [`Self::as_str`].
+    ///
+    /// # Arguments
+    /// * `f` - Destination formatter.
+    ///
+    /// # Returns
+    /// `fmt::Result` indicating formatting success or failure.
+    ///
+    /// # Errors
+    /// Returns [`fmt::Error`] if writing to `f` fails.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Core `base` primitives tracked by fast-path lowering and speculative loop versioning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum GuardedPrimitive {
@@ -279,7 +406,8 @@ pub fn classify_base_symbol(name: &str) -> Option<BaseBuiltinClass> {
         "deparse" => Some(BaseBuiltinClass::Deparse),
         "eval" | "evalq" | "assign" | "get" | "mget" | "rm" | "remove" | "attach" | "detach"
         | "environment" | "sys.frame" | "sys.frames" | "sys.parent" | "sys.function"
-        | "parent.frame" | "local" | "do.call" | "bquote" => Some(BaseBuiltinClass::DynamicNse),
+        | "parent.frame" | "local" | "do.call" | "bquote" | "exists" | "ls" | "objects"
+        | "delayedAssign" => Some(BaseBuiltinClass::DynamicNse),
         "stop"
         | "warning"
         | "message"
@@ -294,6 +422,7 @@ pub fn classify_base_symbol(name: &str) -> Option<BaseBuiltinClass> {
         | "on.exit"
         | "UseMethod"
         | "NextMethod"
+        | "Recall"
         | "switch" => Some(BaseBuiltinClass::EffectfulRuntime),
         _ => None,
     }

@@ -1045,37 +1045,11 @@ pub fn prim_order_doubles(
     decreasing: bool,
     na_last: Option<bool>,
 ) -> Vec<RInteger> {
-    let mut finite_pairs: Vec<(usize, f64)> = Vec::new();
-    let mut na_indices: Vec<usize> = Vec::new();
-    for (idx, &v) in values.iter().enumerate() {
-        if v.is_na_or_nan() {
-            na_indices.push(idx);
-        } else {
-            finite_pairs.push((idx, v.to_f64()));
-        }
-    }
-    finite_pairs.sort_by(|(ia, va), (ib, vb)| {
-        let cmp = va.total_cmp(vb);
-        let dir = if decreasing { cmp.reverse() } else { cmp };
-        dir.then_with(|| ia.cmp(ib))
-    });
-    let mut ordered_zero = Vec::new();
-    if na_last == Some(false) {
-        ordered_zero.extend(na_indices.iter().copied());
-    }
-    ordered_zero.extend(finite_pairs.into_iter().map(|(i, _)| i));
-    if na_last == Some(true) {
-        ordered_zero.extend(na_indices);
-    }
-    ordered_zero
-        .into_iter()
-        .map(|z| {
-            z.checked_add(1)
-                .and_then(|o| i32::try_from(o).ok())
-                .and_then(RInteger::from_finite_i32)
-                .unwrap_or(RInteger::NA)
-        })
-        .collect()
+    crate::radix::radix_order_f64(
+        values,
+        crate::radix::SortDirection::from_decreasing(decreasing),
+        crate::radix::NaSortPolicy::from_na_last(na_last),
+    )
 }
 
 /// Evaluates `sort(x, decreasing, na_last)` over [`RDouble`] elements (`sort(x)` defaults to `na.last = NA`).
@@ -1093,17 +1067,11 @@ pub fn prim_sort_doubles(
     decreasing: bool,
     na_last: Option<bool>,
 ) -> Vec<RDouble> {
-    prim_order_doubles(values, decreasing, na_last)
-        .into_iter()
-        .map(|one_idx| {
-            let z = one_idx
-                .to_finite_i32()
-                .and_then(|o| o.checked_sub(1))
-                .and_then(|o| usize::try_from(o).ok())
-                .unwrap_or(0);
-            values.get(z).copied().unwrap_or(RDouble::NA)
-        })
-        .collect()
+    crate::radix::radix_sort_f64(
+        values,
+        crate::radix::SortDirection::from_decreasing(decreasing),
+        crate::radix::NaSortPolicy::from_na_last(na_last),
+    )
 }
 
 /// Evaluates recycled `paste(..., sep = sep, collapse = collapse)`.

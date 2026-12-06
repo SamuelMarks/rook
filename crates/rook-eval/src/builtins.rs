@@ -5,9 +5,9 @@
 //! sequence, string, NSE, environment, OOP, and linear algebra builtins to `builtins_ext`.
 
 use crate::arith::{
-    eval_binary_arith, eval_binary_arith_owned, eval_cumulative, eval_math_unary, eval_min_max,
-    eval_pmin_pmax, eval_relational, eval_sum, eval_unary_op, eval_vec_logic, round_half_even,
-    signif_half_even,
+    eval_binary_arith, eval_binary_arith_owned, eval_cumulative, eval_math_unary,
+    eval_math_unary_owned, eval_min_max, eval_pmin_pmax, eval_relational, eval_sum, eval_unary_op,
+    eval_vec_logic, round_half_even, signif_half_even,
 };
 use crate::arrays::{eval_kronecker, eval_matmul_r, parse_dimnames_arg};
 use crate::coerce::{
@@ -191,6 +191,7 @@ const BASE_BUILTIN_NAMES: &[&str] = &[
     "duplicated",
     "anyDuplicated",
     "match",
+    "tabulate",
     "which",
     "which.min",
     "which.max",
@@ -304,6 +305,7 @@ const BASE_BUILTIN_NAMES: &[&str] = &[
     "commandArgs",
     ".rook_cow_copies",
     ".rook_is_compact_seq",
+    ".RookCall",
 ];
 
 impl Vm {
@@ -428,6 +430,7 @@ impl Vm {
                 | "rep"
                 | "as.character"
                 | "is.na"
+                | "is.nan"
                 | "names"
                 | "names<-"
         ) && let Some((_, first_v)) = args.first()
@@ -756,10 +759,10 @@ impl Vm {
             "sqrt" | "abs" | "sign" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "exp"
             | "expm1" | "log" | "log1p" | "log2" | "log10" | "floor" | "ceiling" | "trunc"
             | "Re" | "Im" | "Mod" | "Arg" | "Conj" => {
-                let a0 = args.first().map_or(&RVal::Null, |(_, v)| v);
                 if name == "log"
                     && let Some(base_v) = Self::arg_by_tag_or_pos(&args, "base", 1)
                 {
+                    let a0 = args.first().map_or(&RVal::Null, |(_, v)| v);
                     let mut warns = Vec::new();
                     let ln_x = eval_math_unary("log", a0, &mut warns)?;
                     let ln_b = eval_math_unary("log", base_v, &mut warns)?;
@@ -767,8 +770,9 @@ impl Vm {
                     self.flush_warnings(warns, env_id)?;
                     return Ok(EvalOutput::vis(ratio));
                 }
+                let owned_a0 = args.into_iter().next().map_or(RVal::Null, |(_, v)| v);
                 let mut warns = Vec::new();
-                let res = eval_math_unary(name, a0, &mut warns)?;
+                let res = eval_math_unary_owned(name, owned_a0, &mut warns)?;
                 self.flush_warnings(warns, env_id)?;
                 Ok(EvalOutput::vis(res))
             }
@@ -799,10 +803,11 @@ impl Vm {
                         }
                     })
                     .collect();
-                Ok(EvalOutput::vis(RVal::Atomic(Rc::new(VecBox {
-                    storage: AtomicStorage::Double(out),
+                Ok(EvalOutput::vis(RVal::Atomic(Rc::new(VecBox::with_no_na(
+                    AtomicStorage::Double(out),
                     attrs,
-                }))))
+                    a0.is_no_na_dbl(),
+                )))))
             }
             "sum" | "prod" | "min" | "max" | "range" | "mean" | "any" | "all" => {
                 self.eval_summary_builtin(name, &args, env_id)
@@ -1221,10 +1226,11 @@ impl Vm {
                     | RVal::Env(_)
                     | RVal::S4(_) => vec![RLogical::False],
                 };
-                Ok(EvalOutput::vis(RVal::Atomic(Rc::new(VecBox {
-                    storage: AtomicStorage::Logical(out),
-                    attrs: keep_attrs,
-                }))))
+                Ok(EvalOutput::vis(RVal::Atomic(Rc::new(VecBox::with_no_na(
+                    AtomicStorage::Logical(out),
+                    keep_attrs,
+                    true,
+                )))))
             }
             _ => {
                 // `is.nan`, `is.infinite`, `is.finite` MUST error on `closure` / `list` / `environment` / `S4`!
@@ -1295,10 +1301,11 @@ impl Vm {
                         .into());
                     }
                 };
-                Ok(EvalOutput::vis(RVal::Atomic(Rc::new(VecBox {
-                    storage: AtomicStorage::Logical(out),
-                    attrs: keep_attrs,
-                }))))
+                Ok(EvalOutput::vis(RVal::Atomic(Rc::new(VecBox::with_no_na(
+                    AtomicStorage::Logical(out),
+                    keep_attrs,
+                    true,
+                )))))
             }
         }
     }
@@ -1327,10 +1334,16 @@ impl Vm {
             "as.logical" => {
                 RVal::lgl_vec(to_lgl_vec(args.first().map_or(&RVal::Null, |(_, v)| v))?)
             }
-            "as.integer" => RVal::int_vec(to_int_vec(
-                args.first().map_or(&RVal::Null, |(_, v)| v),
-                &mut warns,
-            )?),
+            "as.integer" => {
+                let x = args.first().map_or(&RVal::Null, |(_, v)| v);
+                if let RVal::CompactSeq(seq, ..) = x
+                    && seq.fits_in_i32()
+                {
+                    RVal::CompactSeq(*seq, CompactSeqMode::Integer, Rc::new(RAttrs::default()))
+                } else {
+                    RVal::int_vec(to_int_vec(x, &mut warns)?)
+                }
+            }
             "as.double" | "as.numeric" => {
                 let x = args.first().map_or(&RVal::Null, |(_, v)| v);
                 if let RVal::CompactSeq(seq, ..) = x {
@@ -1471,7 +1484,7 @@ impl Vm {
                 match name {
                     "logical" => RVal::lgl_vec(vec![RLogical::False; n]),
                     "integer" => RVal::int_vec(vec![RInteger::ZERO; n]),
-                    "numeric" | "double" => RVal::dbl_vec(vec![RDouble::ZERO; n]),
+                    "numeric" | "double" => RVal::dbl_vec_no_na(vec![RDouble::ZERO; n]),
                     "character" => RVal::chr_vec(vec![Some(String::new()); n]),
                     _ => RVal::raw_vec(vec![0_u8; n]),
                 }

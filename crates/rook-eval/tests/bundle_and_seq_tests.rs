@@ -5,7 +5,7 @@
 
 use rook_core::{FileId, RComplex, RDouble, RInteger, RLogical};
 use rook_error::{RookError, RookResult, ensure};
-use rook_eval::bundle::{AotBundle, BUNDLE_MAGIC, OptLevelTag, fnv1a64};
+use rook_eval::bundle::{AotBundle, BUNDLE_MAGIC_V1, OptLevelTag, fnv1a64};
 use rook_eval::fast_plan::BaseGuardEpoch;
 use rook_eval::value::{
     AtomicStorage, ClosureVal, CompactSeqMode, FormalSpec, LangCall, ListBox, RAttrs, RVal, S4Box,
@@ -27,7 +27,7 @@ use std::rc::Rc;
 fn frame_payload(opt: OptLevelTag, payload: &[u8]) -> Vec<u8> {
     let csum = fnv1a64(payload);
     let mut out = Vec::with_capacity(17_usize.saturating_add(payload.len()));
-    out.extend_from_slice(BUNDLE_MAGIC);
+    out.extend_from_slice(BUNDLE_MAGIC_V1);
     out.push(opt.to_byte());
     out.extend_from_slice(&csum.to_le_bytes());
     out.extend_from_slice(payload);
@@ -74,10 +74,12 @@ fn build_all_rval_variants() -> RookResult<Vec<RVal>> {
         RVal::Atomic(Rc::new(VecBox {
             storage: AtomicStorage::Raw(vec![0, 255]),
             attrs: full_attrs,
+            all_finite_or_no_na: false,
         })),
         RVal::Atomic(Rc::new(VecBox {
             storage: AtomicStorage::Logical(vec![RLogical::False, RLogical::True, RLogical::Na]),
             attrs: minimal_nonempty_attrs,
+            all_finite_or_no_na: false,
         })),
         RVal::int_vec(vec![RInteger::ONE, RInteger::NA]),
         RVal::dbl_vec(vec![RDouble::ONE, RDouble::NA, RDouble::NAN]),
@@ -156,9 +158,9 @@ fn aot_bundle_roundtrip_and_corruption_guards_cover_all_branches() -> RookResult
 
     let stmts = build_all_rval_variants()?;
     let bundle = AotBundle::new(OptLevelTag::O3, stmts);
-    let encoded = bundle.encode();
+    let encoded = bundle.encode_v1();
     let decoded = AotBundle::decode(&encoded)?;
-    ensure(decoded == bundle, "full RVal bundle roundtrip equality")?;
+    ensure(decoded == bundle, "full RVal v1 bundle roundtrip equality")?;
 
     // Truncate at EVERY byte offset across header and payload (with valid FNV checksum for payload cuts!)
     ensure(

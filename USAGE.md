@@ -58,10 +58,10 @@ This guide covers everything you can build, run, embed, test, and verify with **
 ### Build Commands
 
 ```sh
-# Fast check across all 16 workspace crates (libs, bins, tests)
+# Fast check across all 22 workspace crates (libs, bins, tests)
 cargo check --workspace --all-targets
 
-# Build debug artifacts (including the `rook-quality` binary)
+# Build debug artifacts (including `rook`, `rook-fc1`, `rook-quality`, and `rook-bench`)
 cargo build --workspace --all-targets
 
 # Build optimized release artifacts with locked Cargo.lock
@@ -718,12 +718,53 @@ pub fn checked_add_offset(lhs: u32, rhs: u32) -> RookResult<u32> {
 
 | Command | Purpose |
 | :--- | :--- |
-| `rook build <file.R> -o <bin> [-O0..-O3] [--target <triple>] [--target-cpu <cpu>] [--msvc-crt <md\|mt>]` | AOT compile R source through MLIR/LLVM into a native executable (fused in-process `rook_driver.dll`/`.so`/`.dylib` or standalone). |
-| `rook run <file.R> [-O0..-O3] [--target <triple>] [--target-cpu <cpu>] [-- args...]` | Compile and execute R source in-process via the JIT/evaluator pipeline. |
-| `rook check <file.R>` | Fast static syntax, lexical scope, purity, and type/shape lattice diagnostics. |
+| `rook build <file.R> -o <bin> [-O0..-O3] [--target <triple>] [--target-cpu <cpu>] [--msvc-crt <md\|mt>]` | AOT compile R source through MLIR/LLVM into a native executable (with `@ROOK_NATIVE_KERNELS` SIMD dispatch + embedded `ROOKAOT\x02` bundle). |
+| `rook build --portable <file.R> -o <out.rookb> [-O0..-O3]` | Emit an OS/CPU-independent `ROOKAOT\x02` `.rookb` portable bytecode bundle (`1–4 KiB`, with interned string pool & pre-compiled `CompiledClosurePlan`s; also auto-selected when `-o` ends in `.rookb`). |
+| `rook run <file.R\|file.rookb> [-O0..-O3] [--target <triple>] [--target-cpu <cpu>] [-- args...]` | Execute R source or a pre-compiled `.rookb` portable bundle in-process (`FastExecStack`, unboxed `f64`/`i32` SROA, `EnvArena` GC, radix `sort`/`order`, open-addressed hash `match`, and `LapackBackend`). |
+| `rook exec-bundle <file.rookb> [-- args...]` | Execute a standalone `ROOKAOT\x01`/`\x02` `.rookb` bundle directly with `FNV-1a64` integrity verification. |
+| `rook check <file.R>` | Fast static syntax, lexical scope, purity, frame-escape, and type/shape lattice diagnostics. |
 | `rook fmt [--write\|--check] <file.R>` | Canonical minimal-parenthesis R source formatting powered by `rook-unparser`. |
 | `rook repl [-O0..-O3]` | Interactive REPL maintaining a persistent `.GlobalEnv` across inputs. |
 | `rook --version` / `rook -V` | Print compiler version, host triple, and active SIMD vector lane configuration. |
+
+#### Clean-Room Foreign Kernel C-ABI (`.RookCall`)
+
+Rust embeddings and native extensions can register clean-room `#[repr(C)]` C functions (`rook_rt::ffi_bridge`, zero GPL `Rinternals.h` dependency, structured `rook_ffi_set_error` instead of C `longjmp`) on `RSession::vm` and invoke them from R via `.RookCall("kernel_name", ...)`:
+
+```rust
+use rook_eval::RSession;
+use rook_rt::{ForeignCallable, RookFfiCallContext, Sexp, rook_ffi_alloc_dbl, rook_ffi_dbl_ptr, rook_ffi_len};
+
+unsafe extern "C" fn scale2_kernel(
+    ctx: *mut RookFfiCallContext,
+    args: *const Sexp,
+    nargs: usize,
+) -> Sexp {
+    if nargs < 1 || args.is_null() {
+        return Sexp::null();
+    }
+    // SAFETY: `args` has at least `1` element and `ctx` is a valid call context.
+    unsafe {
+        let x = *args;
+        let n = rook_ffi_len(ctx, x);
+        let src = rook_ffi_dbl_ptr(ctx, x);
+        let mut out_ptr = core::ptr::null_mut();
+        let out = rook_ffi_alloc_dbl(ctx, n, &raw mut out_ptr);
+        if !src.is_null() && !out_ptr.is_null() {
+            for i in 0..n {
+                *out_ptr.add(i) = (*src.add(i)) * 2.0;
+            }
+        }
+        out
+    }
+}
+
+fn register_demo(session: &mut RSession) {
+    // SAFETY: `scale2_kernel` obeys the `RookForeignKernelFn` C-ABI contract.
+    let callable = unsafe { ForeignCallable::new("scale2", scale2_kernel, Some(1)) };
+    session.vm.register_foreign_callable(callable);
+}
+```
 
 ### Developer Frontend Driver (`rook-fc1`)
 
@@ -756,12 +797,15 @@ cargo run --release --locked -p rook-bench -- pgo-train \
   --profraw-dir target/pgo-profiles \
   --merged-out target/pgo-profiles/merged.profdata
 
-# Or invoke `rook-bench compare` directly with explicit paths:
+# Or invoke `rook-bench compare` directly with explicit paths and regression gates:
 cargo run --release --locked -p rook-bench -- compare \
   --suite-dir benches \
   --markdown-out BENCHMARKS.md \
   --work-dir target/benchmarks-work \
-  --warmup 2 --runs 5
+  --warmup 2 --runs 5 \
+  --enforce-o3-monotonicity \
+  --max-rss-mib 32 \
+  --require-faster-than-r
 
 # Per-target hybrid GitHub Release benchmark shard (`Windows x86_64`, `Windows ARM64`,
 # `macOS aarch64`, `Linux x86_64`, `Linux aarch64`):

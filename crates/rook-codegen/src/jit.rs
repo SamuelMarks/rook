@@ -449,14 +449,24 @@ fn eval_fast_f64_simd(
         .iter()
         .copied()
         .chain(core::iter::repeat(0.0_f64));
+    let s3_iter = slices
+        .get(3)
+        .map_or(empty, Vec::as_slice)
+        .iter()
+        .copied()
+        .chain(core::iter::repeat(0.0_f64));
     let mut out = Vec::with_capacity(n);
-    for ((&x0, x1), x2) in s0.iter().zip(s1_iter).zip(s2_iter) {
+    for (((&x0, x1), x2), x3) in s0.iter().zip(s1_iter).zip(s2_iter).zip(s3_iter) {
         let val = match kernel {
             ElementalKernelOp::Add => x0 + x1,
             ElementalKernelOp::Sub => x0 - x1,
             ElementalKernelOp::Mul => x0 * x1,
             ElementalKernelOp::Div => x0 / x1,
             ElementalKernelOp::Fma => x0.mul_add(x1, x2),
+            ElementalKernelOp::Fms => x0.mul_add(x1, -x2),
+            ElementalKernelOp::SubAdd => (x0 - x1) + x2,
+            ElementalKernelOp::ScaledMulAdd => (x0 * x1).mul_add(x2, x3),
+            ElementalKernelOp::SumSq2 => x0.mul_add(x0, x1 * x1),
             ElementalKernelOp::Sqrt => x0.sqrt(),
         };
         let rd = RDouble::from_f64(val);
@@ -523,7 +533,13 @@ fn eval_fast_i32_simd(
             ElementalKernelOp::Add => x0.checked_add(x1),
             ElementalKernelOp::Sub => x0.checked_sub(x1),
             ElementalKernelOp::Mul => x0.checked_mul(x1),
-            ElementalKernelOp::Div | ElementalKernelOp::Fma | ElementalKernelOp::Sqrt => None,
+            ElementalKernelOp::Div
+            | ElementalKernelOp::Fma
+            | ElementalKernelOp::Fms
+            | ElementalKernelOp::SubAdd
+            | ElementalKernelOp::ScaledMulAdd
+            | ElementalKernelOp::SumSq2
+            | ElementalKernelOp::Sqrt => None,
         };
         let Some(res_i) = computed.and_then(RInteger::from_finite_i32) else {
             return JitExecOutcome::DeoptimizedToDynamic {

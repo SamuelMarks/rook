@@ -13,10 +13,11 @@ use rook_error::{RookError, RookResult, ensure};
 use rook_parser::parse_source;
 use rook_sema::{
     BaseBuiltinClass, BindingCategory, BindingOrigin, CowState, DemandClass, EffectSummary,
-    GuardedPrimitive, NaState, ObjectState, PrimitiveGuardStatus, PromiseEvalMode, RDataType,
-    RTypeLattice, ReplacementAccessor, ReplacementRequest, ReplacementTempGen, ReplacementTempId,
-    ScopeGraph, ScopeKind, ScopePurity, SemaModule, ShapeDims, ShapeState, SymbolResolution,
-    analyze_module, canonicalize_replacement, decide_promise_eval, extract_replacement_base_symbol,
+    FrameEscapeClass, GuardedPrimitive, NaState, ObjectState, PrimitiveGuardStatus,
+    PromiseEvalMode, RDataType, RTypeLattice, RecursionSummary, ReplacementAccessor,
+    ReplacementRequest, ReplacementTempGen, ReplacementTempId, ScopeGraph, ScopeKind, ScopePurity,
+    SemaModule, ShapeDims, ShapeState, SymbolLookup, SymbolResolution, analyze_module,
+    canonicalize_replacement, decide_promise_eval, extract_replacement_base_symbol,
     format_sema_summary, resolve_ast, resolve_ast_with_imports,
 };
 use rook_source::SymbolInterner;
@@ -2215,4 +2216,161 @@ fn run_dangling_lambda_body(
         top_stmts: vec![st],
     };
     ensure(resolve_ast(m, interner).is_err(), "DemandWalker body err")
+}
+
+/// Verifies [`FrameEscapeClass`] and [`RecursionSummary`] lattice laws, display strings, and AST classification.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn frame_escape_and_recursion_summaries_cover_all_cases() -> RookResult<()> {
+    let sd = FrameEscapeClass::StackDisciplined;
+    let cap = FrameEscapeClass::CapturedByInnerClosure;
+    let esc = FrameEscapeClass::EscapesViaNseOrEnvReflect;
+    ensure(sd.allows_stack_frame(), "StackDisciplined allows stack")?;
+    ensure(!cap.allows_stack_frame(), "Captured disallows stack")?;
+    ensure(!esc.allows_stack_frame(), "Escapes disallows stack")?;
+    ensure(sd.join(sd) == sd, "sd join sd")?;
+    ensure(sd.join(cap) == cap && cap.join(sd) == cap, "sd join cap")?;
+    ensure(cap.join(cap) == cap, "cap join cap")?;
+    ensure(
+        sd.join(esc) == esc && esc.join(sd) == esc && cap.join(esc) == esc && esc.join(cap) == esc,
+        "join esc",
+    )?;
+    ensure(sd.to_string() == "stack_disciplined", "sd display")?;
+    ensure(
+        cap.to_string() == "captured_by_inner_closure",
+        "cap display",
+    )?;
+    ensure(
+        esc.to_string() == "escapes_via_nse_or_env_reflect",
+        "esc display",
+    )?;
+
+    let non_rec = RecursionSummary::default();
+    let self_rec = RecursionSummary {
+        has_direct_self_call: true,
+        has_tail_self_call: false,
+    };
+    let tail_rec = RecursionSummary {
+        has_direct_self_call: true,
+        has_tail_self_call: true,
+    };
+    ensure(!non_rec.is_recursive(), "non_rec")?;
+    ensure(
+        self_rec.is_recursive() && tail_rec.is_recursive(),
+        "is_recursive",
+    )?;
+    ensure(non_rec.to_string() == "non_recursive", "non_rec str")?;
+    ensure(self_rec.to_string() == "self_recursive", "self_rec str")?;
+    ensure(
+        tail_rec.to_string() == "tail_self_recursive",
+        "tail_rec str",
+    )?;
+
+    let src = "
+        fib <- function(n) {
+            if (n <= 1L) {
+                n
+            } else {
+                fib(n - 1L) + fib(n - 2L, 99L)
+            }
+        }
+        fact <- function(n, acc) {
+            tmp <- -n
+            arr <- c(1L, 2L)
+            elem <- arr[1L]
+            lst <- list(a = 1L)
+            fld <- lst$a
+            while (FALSE) { break }
+            repeat { break }
+            for (k in 1L:2L) { next }
+            if (n <= 1L) return(acc)
+            n |> fact(acc)
+        }
+        recall_tail <- function(k) {
+            if (k <= 0L) return()
+            return(Recall(k - 1L))
+        }
+        shadowed_self <- function(shadowed_self) {
+            (shadowed_self)(1L)
+        }
+        shadowed_return <- function(return, Recall) {
+            return(1L) + Recall(2L)
+        }
+        make_adder <- function(k) {
+            function(x) x + k
+        }
+        mut_outer <- function(v) {
+            total <<- v
+        }
+        use_dots <- function(a, ..., ..1) {
+            list(..., ..1)
+        }
+        use_formula <- function(x, y) {
+            f1 <- ~x
+            y ~ x
+        }
+        use_on_exit <- function(x) {
+            on.exit(print(x))
+            exists('x')
+        }
+    ";
+    let (mut sema, mut interner) = analyze_src(src)?;
+    let summary = format_sema_summary(&sema, &interner)?;
+    ensure(
+        summary.contains("escape=stack_disciplined recursion=self_recursive")
+            && summary.contains("escape=stack_disciplined recursion=tail_self_recursive")
+            && summary.contains("escape=captured_by_inner_closure")
+            && summary.contains("escape=escapes_via_nse_or_env_reflect"),
+        "format_sema_summary includes escape and recursion labels",
+    )?;
+
+    ensure(
+        sema.function_frame_escape(sema.scopes.global_scope())
+            .is_err(),
+        "GlobalEnv is not a function_frame_escape entry",
+    )?;
+    ensure(
+        sema.function_recursion(sema.scopes.global_scope()).is_err(),
+        "GlobalEnv is not a function_recursion entry",
+    )?;
+
+    let fib_sym = interner.intern("fib")?;
+    let fib_bid = sema
+        .scopes
+        .resolve_symbol(sema.scopes.global_scope(), fib_sym, SymbolLookup::Callable)
+        .primary_binding()
+        .ok_or(RookError::UnknownSymbolId { raw_id: 0 })?;
+    let fib_scope = sema
+        .scopes
+        .binding(fib_bid)?
+        .known_lambda_scope
+        .ok_or(RookError::UnknownSymbolId { raw_id: 0 })?;
+    ensure(
+        sema.scopes.purity_of(fib_scope) == ScopePurity::ClosedWellBehaved,
+        "fib stays ClosedWellBehaved",
+    )?;
+    ensure(
+        sema.function_frame_escape(fib_scope)? == FrameEscapeClass::StackDisciplined,
+        "fib is StackDisciplined",
+    )?;
+    ensure(
+        sema.function_recursion(fib_scope)? == self_rec,
+        "fib is self_recursive",
+    )?;
+
+    let fact_sym = interner.intern("fact")?;
+    let fact_bid = sema
+        .scopes
+        .resolve_symbol(sema.scopes.global_scope(), fact_sym, SymbolLookup::Callable)
+        .primary_binding()
+        .ok_or(RookError::UnknownSymbolId { raw_id: 0 })?;
+    let fact_scope = sema
+        .scopes
+        .binding(fact_bid)?
+        .known_lambda_scope
+        .ok_or(RookError::UnknownSymbolId { raw_id: 0 })?;
+    ensure(
+        sema.function_recursion(fact_scope)? == tail_rec,
+        "fact is tail_self_recursive",
+    )
 }

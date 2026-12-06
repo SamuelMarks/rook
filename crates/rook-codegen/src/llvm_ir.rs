@@ -115,6 +115,8 @@ struct LlvmFuncEmitter<'a> {
     out: &'a mut String,
     /// Recorded [`LlvmTy`] for every [`MlirVal`] in the function.
     val_tys: BTreeMap<MlirVal, LlvmTy>,
+    /// Signatures `(ret_ty, param_tys)` of in-module `@rook_fn_*` functions for direct/tail calls.
+    defined_funcs: &'a BTreeMap<String, (LlvmTy, Vec<LlvmTy>)>,
     /// External runtime helper declarations `(symbol, ret_ty, arg_tys)` collected across calls.
     ext_decls: &'a mut BTreeMap<String, (String, Vec<String>)>,
     /// Distinct `f64` SIMD lane widths referenced by `@llvm.fma.v<N>f64` / `@llvm.sqrt.v<N>f64`.
@@ -301,6 +303,28 @@ impl LlvmFuncEmitter<'_> {
                     let _ = writeln!(
                         self.out,
                         "  {dst} = call ptr @rook_rt_matmul_blas(ptr {lr}, ptr {rr}) ; dispatches cblas_dgemm"
+                    );
+                    self.ext_decls.insert(
+                        "cblas_dgemm".to_owned(),
+                        (
+                            "void".to_owned(),
+                            vec![
+                                "i32".to_owned(),
+                                "i32".to_owned(),
+                                "i32".to_owned(),
+                                "i32".to_owned(),
+                                "i32".to_owned(),
+                                "i32".to_owned(),
+                                "double".to_owned(),
+                                "ptr".to_owned(),
+                                "i32".to_owned(),
+                                "ptr".to_owned(),
+                                "i32".to_owned(),
+                                "double".to_owned(),
+                                "ptr".to_owned(),
+                                "i32".to_owned(),
+                            ],
+                        ),
                     );
                     let _ = writeln!(
                         self.out,
@@ -512,6 +536,7 @@ impl LlvmFuncEmitter<'_> {
         let v0 = loaded_vecs.first().map_or(z, String::as_str);
         let v1 = loaded_vecs.get(1).map_or(z, String::as_str);
         let v2 = loaded_vecs.get(2).map_or(z, String::as_str);
+        let v3 = loaded_vecs.get(3).map_or(z, String::as_str);
         let res_vec = self.fresh_reg();
         match (kernel, is_f64) {
             (ElementalKernelOp::Add, true) => {
@@ -541,6 +566,35 @@ impl LlvmFuncEmitter<'_> {
                     "  {res_vec} = call {vts} @llvm.fma.v{lanes}f64({vts} {v0}, {vts} {v1}, {vts} {v2})"
                 );
             }
+            (ElementalKernelOp::Fms, _) => {
+                let neg_c = self.fresh_reg();
+                let _ = writeln!(self.out, "  {neg_c} = fneg {vts} {v2}");
+                let _ = writeln!(
+                    self.out,
+                    "  {res_vec} = call {vts} @llvm.fma.v{lanes}f64({vts} {v0}, {vts} {v1}, {vts} {neg_c})"
+                );
+            }
+            (ElementalKernelOp::SubAdd, _) => {
+                let diff_v = self.fresh_reg();
+                let _ = writeln!(self.out, "  {diff_v} = fsub {vts} {v0}, {v1}");
+                let _ = writeln!(self.out, "  {res_vec} = fadd {vts} {diff_v}, {v2}");
+            }
+            (ElementalKernelOp::ScaledMulAdd, _) => {
+                let prod_v = self.fresh_reg();
+                let _ = writeln!(self.out, "  {prod_v} = fmul {vts} {v0}, {v1}");
+                let _ = writeln!(
+                    self.out,
+                    "  {res_vec} = call {vts} @llvm.fma.v{lanes}f64({vts} {prod_v}, {vts} {v2}, {vts} {v3})"
+                );
+            }
+            (ElementalKernelOp::SumSq2, _) => {
+                let sq1 = self.fresh_reg();
+                let _ = writeln!(self.out, "  {sq1} = fmul {vts} {v1}, {v1}");
+                let _ = writeln!(
+                    self.out,
+                    "  {res_vec} = call {vts} @llvm.fma.v{lanes}f64({vts} {v0}, {vts} {v0}, {vts} {sq1})"
+                );
+            }
             (ElementalKernelOp::Sqrt, _) => {
                 let _ = writeln!(
                     self.out,
@@ -560,7 +614,7 @@ impl LlvmFuncEmitter<'_> {
             "  {next_vec_pos} = add i64 {vec_pos}, {lanes_i64}"
         );
         let _ = writeln!(self.out, "  store i64 {next_vec_pos}, ptr {idx_slot}");
-        let _ = writeln!(self.out, "  br label %simd_vec_hdr_{lid}");
+        let _ = writeln!(self.out, "  br label %simd_vec_hdr_{lid}, !llvm.loop !0");
 
         let _ = writeln!(self.out, "simd_rem_hdr_{lid}:");
         let rem_pos = self.fresh_reg();
@@ -587,6 +641,7 @@ impl LlvmFuncEmitter<'_> {
         let s0 = loaded_scalars.first().map_or(scalar_zero, String::as_str);
         let s1 = loaded_scalars.get(1).map_or(scalar_zero, String::as_str);
         let s2 = loaded_scalars.get(2).map_or(scalar_zero, String::as_str);
+        let s3 = loaded_scalars.get(3).map_or(scalar_zero, String::as_str);
         let res_sc = self.fresh_reg();
         match (kernel, is_f64) {
             (ElementalKernelOp::Add, true) => {
@@ -614,6 +669,35 @@ impl LlvmFuncEmitter<'_> {
                 let _ = writeln!(
                     self.out,
                     "  {res_sc} = call double @llvm.fma.f64(double {s0}, double {s1}, double {s2})"
+                );
+            }
+            (ElementalKernelOp::Fms, _) => {
+                let neg_c = self.fresh_reg();
+                let _ = writeln!(self.out, "  {neg_c} = fneg double {s2}");
+                let _ = writeln!(
+                    self.out,
+                    "  {res_sc} = call double @llvm.fma.f64(double {s0}, double {s1}, double {neg_c})"
+                );
+            }
+            (ElementalKernelOp::SubAdd, _) => {
+                let diff_s = self.fresh_reg();
+                let _ = writeln!(self.out, "  {diff_s} = fsub double {s0}, {s1}");
+                let _ = writeln!(self.out, "  {res_sc} = fadd double {diff_s}, {s2}");
+            }
+            (ElementalKernelOp::ScaledMulAdd, _) => {
+                let prod_s = self.fresh_reg();
+                let _ = writeln!(self.out, "  {prod_s} = fmul double {s0}, {s1}");
+                let _ = writeln!(
+                    self.out,
+                    "  {res_sc} = call double @llvm.fma.f64(double {prod_s}, double {s2}, double {s3})"
+                );
+            }
+            (ElementalKernelOp::SumSq2, _) => {
+                let sq1 = self.fresh_reg();
+                let _ = writeln!(self.out, "  {sq1} = fmul double {s1}, {s1}");
+                let _ = writeln!(
+                    self.out,
+                    "  {res_sc} = call double @llvm.fma.f64(double {s0}, double {s0}, double {sq1})"
                 );
             }
             (ElementalKernelOp::Sqrt, _) => {
@@ -772,13 +856,30 @@ impl LlvmFuncEmitter<'_> {
     ) {
         let mut call_args = Vec::with_capacity(args.len());
         let mut sig_tys = Vec::with_capacity(args.len());
+        let mut arg_ltys = Vec::with_capacity(args.len());
         for &av in args {
             let (ar, aty) = self.load_val(av);
             let ts = aty.as_llvm_str();
             call_args.push(format!("{ts} {ar}"));
             sig_tys.push(ts);
+            arg_ltys.push(aty);
         }
         let args_joined = call_args.join(", ");
+        if let Some((rv, rty)) = res_info
+            && self
+                .defined_funcs
+                .get(callee)
+                .is_some_and(|(dr, dp)| *dr == rty && dp.as_slice() == arg_ltys.as_slice())
+        {
+            let rts = rty.as_llvm_str();
+            let reg = self.fresh_reg();
+            let _ = writeln!(
+                self.out,
+                "  {reg} = tail call {rts} @{callee}({args_joined})"
+            );
+            self.store_val(rv, rty, &reg);
+            return;
+        }
         let arg_sig = sanitize_ident(&sig_tys.join("_"));
         if let Some((rv, rty)) = res_info {
             let rts = rty.as_llvm_str();
@@ -1059,26 +1160,44 @@ pub(crate) fn translate_mlir_nonempty(ctx: &CodegenContext, module: &MlirModule)
     let _ = writeln!(header, "declare void @rook_rt_retain(ptr)");
     let _ = writeln!(header, "declare void @rook_rt_release(ptr)");
     let _ = writeln!(header, "declare ptr @rook_rt_ensure_unique(ptr)");
-    let _ = writeln!(header, "declare ptr @rook_rt_alloc_vec(i64, i32, i1)");
-    let _ = writeln!(header, "declare void @rook_rt_fill_zero(ptr)");
-    let _ = writeln!(header, "declare i64 @rook_rt_buf_len(ptr)");
-    let _ = writeln!(header, "declare ptr @rook_rt_matmul_blas(ptr, ptr)");
     let _ = writeln!(
         header,
-        "declare void @cblas_dgemm(i32, i32, i32, i32, i32, i32, double, ptr, i32, ptr, i32, double, ptr, i32)"
+        "declare noalias ptr @rook_rt_alloc_vec(i64, i32, i1)"
     );
+    let _ = writeln!(header, "declare void @rook_rt_fill_zero(ptr)");
+    let _ = writeln!(header, "declare i64 @rook_rt_buf_len(ptr)");
+    let _ = writeln!(header, "declare noalias ptr @rook_rt_matmul_blas(ptr, ptr)");
     let _ = writeln!(header, "declare double @llvm.sqrt.f64(double)");
     let _ = writeln!(
         header,
         "declare double @llvm.fma.f64(double, double, double)"
     );
 
+    let mut defined_funcs: BTreeMap<String, (LlvmTy, Vec<LlvmTy>)> = BTreeMap::new();
+    for func in &module.funcs {
+        let param_ltys = func
+            .params
+            .iter()
+            .map(|&(_, pty)| LlvmTy::from_mlir(pty))
+            .collect();
+        defined_funcs.insert(
+            format!("rook_fn_{}", func.sym_name),
+            (LlvmTy::from_mlir(func.ret_ty), param_ltys),
+        );
+    }
+
     let mut body_ir = String::new();
     let mut ext_decls: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
     let mut used_f64_vec_lanes = vec![ctx.target.f64_simd_lanes];
 
     for func in &module.funcs {
-        emit_llvm_func(func, &mut body_ir, &mut ext_decls, &mut used_f64_vec_lanes);
+        emit_llvm_func(
+            func,
+            &defined_funcs,
+            &mut body_ir,
+            &mut ext_decls,
+            &mut used_f64_vec_lanes,
+        );
     }
 
     used_f64_vec_lanes.sort_unstable();
@@ -1115,6 +1234,8 @@ pub(crate) fn translate_mlir_nonempty(ctx: &CodegenContext, module: &MlirModule)
         "attributes #0 = {{ {opt_attr}{seh_attr} \"target-cpu\"=\"{}\" \"target-features\"=\"{}\" }}",
         ctx.target.cpu, ctx.target.features
     );
+    let _ = writeln!(header, "!0 = distinct !{{!0, !1}}");
+    let _ = writeln!(header, "!1 = !{{!\"llvm.loop.vectorize.enable\", i1 true}}");
     header
 }
 
@@ -1122,11 +1243,13 @@ pub(crate) fn translate_mlir_nonempty(ctx: &CodegenContext, module: &MlirModule)
 ///
 /// # Arguments
 /// * `func` - [`MlirFunc`].
+/// * `defined_funcs` - In-module function signature map for direct/tail call resolution.
 /// * `out` - Destination LLVM IR body string.
 /// * `ext_decls` - Collected external runtime symbol signatures.
 /// * `used_f64_vec_lanes` - Collected `f64` SIMD lane widths for intrinsic declarations.
 fn emit_llvm_func(
     func: &MlirFunc,
+    defined_funcs: &BTreeMap<String, (LlvmTy, Vec<LlvmTy>)>,
     out: &mut String,
     ext_decls: &mut BTreeMap<String, (String, Vec<String>)>,
     used_f64_vec_lanes: &mut Vec<u32>,
@@ -1141,7 +1264,13 @@ fn emit_llvm_func(
     let params_sig = func
         .params
         .iter()
-        .map(|(pv, pty)| format!("{} %arg_m{}", LlvmTy::from_mlir(*pty).as_llvm_str(), pv.0))
+        .map(|(pv, pty)| {
+            if matches!(pty, MlirType::MemRef1D(_) | MlirType::MemRef2D(_)) {
+                format!("ptr noalias %arg_m{}", pv.0)
+            } else {
+                format!("{} %arg_m{}", LlvmTy::from_mlir(*pty).as_llvm_str(), pv.0)
+            }
+        })
         .collect::<Vec<_>>()
         .join(", ");
 
@@ -1172,6 +1301,7 @@ fn emit_llvm_func(
     let mut emitter = LlvmFuncEmitter {
         out,
         val_tys,
+        defined_funcs,
         ext_decls,
         used_f64_vec_lanes,
         tmp_id: 0,

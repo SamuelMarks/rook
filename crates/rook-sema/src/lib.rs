@@ -28,7 +28,10 @@ pub mod strictness;
 
 pub use analyzer::SemaModule;
 pub use lattice::{CowState, NaState, ObjectState, RDataType, RTypeLattice, ShapeDims, ShapeState};
-pub use purity::{BaseBuiltinClass, GuardedPrimitive, PrimitiveGuardStatus, ScopePurity};
+pub use purity::{
+    BaseBuiltinClass, FrameEscapeClass, GuardedPrimitive, PrimitiveGuardStatus, RecursionSummary,
+    ScopePurity,
+};
 pub use replacement::{
     CanonicalReplacement, ReplacementAccessor, ReplacementArg, ReplacementRequest, ReplacementStep,
     ReplacementTempGen, ReplacementTempId, canonicalize_replacement,
@@ -126,15 +129,37 @@ pub fn format_sema_summary(sema: &SemaModule, interner: &SymbolInterner) -> Rook
         if matches!(scope.kind, ScopeKind::BasePackage) {
             continue;
         }
-        let _ = write!(
-            out,
-            "  scope {} kind={:?} purity={} captures={} super_mutated={}{lf}",
-            scope.id,
-            scope.kind,
-            scope.purity,
-            scope.captured_upvalues.len(),
-            scope.mutated_upvalues.len()
-        );
+        if matches!(scope.kind, ScopeKind::Function { .. }) {
+            let esc = sema
+                .function_frame_escapes
+                .get(&scope.id)
+                .copied()
+                .unwrap_or(FrameEscapeClass::StackDisciplined);
+            let rec = sema
+                .function_recursions
+                .get(&scope.id)
+                .copied()
+                .unwrap_or_default();
+            let _ = write!(
+                out,
+                "  scope {} kind={:?} purity={} escape={esc} recursion={rec} captures={} super_mutated={}{lf}",
+                scope.id,
+                scope.kind,
+                scope.purity,
+                scope.captured_upvalues.len(),
+                scope.mutated_upvalues.len()
+            );
+        } else {
+            let _ = write!(
+                out,
+                "  scope {} kind={:?} purity={} captures={} super_mutated={}{lf}",
+                scope.id,
+                scope.kind,
+                scope.purity,
+                scope.captured_upvalues.len(),
+                scope.mutated_upvalues.len()
+            );
+        }
         for b in sema.scopes.bindings() {
             if b.scope == scope.id {
                 let name = interner.resolve(b.name)?;

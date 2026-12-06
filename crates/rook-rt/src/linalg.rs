@@ -8,6 +8,20 @@
 
 use rook_error::{RookError, RookResult};
 
+pub use crate::blocked_linalg::{
+    BIDIAG_PANEL_NB, BLOCK_PANEL_NB, clean_room_blocked_chol, clean_room_blocked_chol_with_nb,
+    clean_room_blocked_lu, clean_room_blocked_lu_with_nb, clean_room_blocked_qr,
+    clean_room_blocked_qr_with_nb, clean_room_blocked_solve, clean_room_blocked_svd,
+    clean_room_blocked_svd_with_max_iters, clean_room_orgqr_blocked,
+    clean_room_orgqr_blocked_with_nb,
+};
+pub use crate::lapack::{
+    CleanRoomBlockedLapack, CompactQr, DgeconFn, Dgeqp3Fn, DgeqrfFn, DgesddFn, DgesvdFn, DgetrfFn,
+    DgetrsFn, DorgqrFn, DpotrfFn, DsyevdFn, ExternalLapackProvider, LapackBackend, LapackInfo,
+    MatrixTranspose, TriangularPart, checked_lapack_i32, default_lapack_backend,
+    parse_lapack_lwork,
+};
+
 #[cfg(target_os = "macos")]
 #[link(name = "Accelerate", kind = "framework")]
 unsafe extern "C" {
@@ -308,8 +322,21 @@ pub fn matmul(lhs: &DenseMatrix, rhs: &DenseMatrix) -> RookResult<DenseMatrix> {
             span: None,
         });
     }
+    Ok(matmul_conformable(lhs, rhs))
+}
+
+/// Evaluates `lhs %*% rhs` once `lhs.cols == rhs.rows` has been verified.
+///
+/// # Arguments
+/// * `lhs` - Left matrix (`m x k`).
+/// * `rhs` - Right matrix (`k x n`).
+///
+/// # Returns
+/// Product [`DenseMatrix`] (`m x n`).
+#[must_use]
+pub(crate) fn matmul_conformable(lhs: &DenseMatrix, rhs: &DenseMatrix) -> DenseMatrix {
     if [lhs.rows, rhs.cols, lhs.cols].contains(&0) {
-        return Ok(DenseMatrix::zeros(lhs.rows, rhs.cols));
+        return DenseMatrix::zeros(lhs.rows, rhs.cols);
     }
     if lhs
         .data
@@ -317,9 +344,9 @@ pub fn matmul(lhs: &DenseMatrix, rhs: &DenseMatrix) -> RookResult<DenseMatrix> {
         .chain(rhs.data.iter())
         .all(|x| x.is_finite())
     {
-        return Ok(blas_gemm_finite(lhs, false, rhs, false));
+        return blas_gemm_finite(lhs, false, rhs, false);
     }
-    Ok(na_preserving_matmul(lhs, rhs))
+    na_preserving_matmul(lhs, rhs)
 }
 
 /// Evaluates `crossprod(x, y)` (`t(x) %*% y`).
@@ -748,57 +775,7 @@ fn na_preserving_matmul(lhs: &DenseMatrix, rhs: &DenseMatrix) -> DenseMatrix {
     out
 }
 
-/// Computes `LU` factorization with partial pivoting, returning `(lu, pivots, swap_sign, singular)`.
-///
-/// # Arguments
-/// * `mat` - Square `n x n` [`DenseMatrix`].
-///
-/// # Returns
-/// `(lu_matrix, pivot_rows, det_sign, is_singular)`.
-fn lu_factorize(mat: &DenseMatrix) -> (DenseMatrix, Vec<usize>, f64, bool) {
-    let n = mat.rows;
-    let mut lu = mat.clone();
-    let mut piv: Vec<usize> = (0..n).collect();
-    let mut sign = 1.0_f64;
-    let mut singular = false;
-
-    for k in 0..n {
-        let mut max_row = k;
-        let mut max_val = lu.get(k, k).abs();
-        for r in k.saturating_add(1)..n {
-            let v = lu.get(r, k).abs();
-            if v > max_val {
-                max_val = v;
-                max_row = r;
-            }
-        }
-        if max_val <= 1e-14 {
-            singular = true;
-            continue;
-        }
-        if max_row != k {
-            for col in 0..n {
-                let tmp = lu.get(k, col);
-                lu.set(k, col, lu.get(max_row, col));
-                lu.set(max_row, col, tmp);
-            }
-            piv.swap(k, max_row);
-            sign = -sign;
-        }
-        let diag = lu.get(k, k);
-        for r in k.saturating_add(1)..n {
-            let factor = lu.get(r, k) / diag;
-            lu.set(r, k, factor);
-            for col in k.saturating_add(1)..n {
-                let updated = factor.mul_add(-lu.get(k, col), lu.get(r, col));
-                lu.set(r, col, updated);
-            }
-        }
-    }
-    (lu, piv, sign, singular)
-}
-
-/// Evaluates `det(mat)` via partial-pivoting `LU` factorization.
+/// Evaluates `det(mat)` via the active [`LapackBackend`] (`Accelerate` `dgetrf_` or [`clean_room_blocked_lu`]).
 ///
 /// # Arguments
 /// * `mat` - Square [`DenseMatrix`].
@@ -807,22 +784,12 @@ fn lu_factorize(mat: &DenseMatrix) -> (DenseMatrix, Vec<usize>, f64, bool) {
 /// Determinant `f64` (`0.0` if singular).
 ///
 /// # Errors
-/// Returns [`RookError::Runtime`] if `mat` is non-square or contains `NA`/`Inf`.
+/// Returns [`RookError`] if `mat` is non-square or contains `NA`/`Inf`.
 pub fn det(mat: &DenseMatrix) -> RookResult<f64> {
-    let n = mat.ensure_nonempty_square("det")?;
-    mat.ensure_all_finite("det")?;
-    let (lu, _, sign, singular) = lu_factorize(mat);
-    if singular {
-        return Ok(0.0);
-    }
-    let mut prod = sign;
-    for i in 0..n {
-        prod *= lu.get(i, i);
-    }
-    Ok(prod)
+    default_lapack_backend().lu_det(mat)
 }
 
-/// Solves `coef %*% sol == rhs` (`solve(coef, rhs)`) via partial-pivoting `LU` factorization.
+/// Solves `coef %*% sol == rhs` (`solve(coef, rhs)`) via the active [`LapackBackend`].
 ///
 /// # Arguments
 /// * `coef` - Square `n x n` coefficient matrix.
@@ -832,44 +799,9 @@ pub fn det(mat: &DenseMatrix) -> RookResult<f64> {
 /// Solution matrix `sol` (`n x m`).
 ///
 /// # Errors
-/// Returns [`RookError::Runtime`] if `coef` is singular, non-conformable, or non-finite.
+/// Returns [`RookError`] if `coef` is singular, non-conformable, or non-finite.
 pub fn solve(coef: &DenseMatrix, rhs: &DenseMatrix) -> RookResult<DenseMatrix> {
-    let dim_n = coef.ensure_nonempty_square("solve")?;
-    if rhs.rows != dim_n {
-        return Err(RookError::Runtime {
-            message: "non-conformable arguments in 'solve'".to_owned(),
-            span: None,
-        });
-    }
-    coef.ensure_all_finite("solve")?;
-    rhs.ensure_all_finite("solve")?;
-    let (lu, piv, _, singular) = lu_factorize(coef);
-    if singular {
-        return Err(RookError::Runtime {
-            message: "Lapack routine dgesv: system is exactly singular".to_owned(),
-            span: None,
-        });
-    }
-    let mut sol = DenseMatrix::zeros(dim_n, rhs.cols);
-    for col in 0..rhs.cols {
-        for row_i in 0..dim_n {
-            let p_row = piv.get(row_i).copied().unwrap_or(row_i);
-            let mut sum = rhs.get(p_row, col);
-            for col_j in 0..row_i {
-                sum = lu.get(row_i, col_j).mul_add(-sol.get(col_j, col), sum);
-            }
-            sol.set(row_i, col, sum);
-        }
-        for rev in 0..dim_n {
-            let row_i = dim_n.saturating_sub(1).saturating_sub(rev);
-            let mut sum = sol.get(row_i, col);
-            for col_j in row_i.saturating_add(1)..dim_n {
-                sum = lu.get(row_i, col_j).mul_add(-sol.get(col_j, col), sum);
-            }
-            sol.set(row_i, col, sum / lu.get(row_i, row_i));
-        }
-    }
-    Ok(sol)
+    default_lapack_backend().solve_linear(coef, rhs)
 }
 
 /// Computes matrix inverse `solve(a)` (`a %*% ainv == I`).
@@ -881,7 +813,7 @@ pub fn solve(coef: &DenseMatrix, rhs: &DenseMatrix) -> RookResult<DenseMatrix> {
 /// Inverse [`DenseMatrix`].
 ///
 /// # Errors
-/// Returns [`RookError::Runtime`] if `a` is singular or non-finite.
+/// Returns [`RookError`] if `a` is singular or non-finite.
 pub fn invert(a: &DenseMatrix) -> RookResult<DenseMatrix> {
     let n = a.ensure_nonempty_square("solve")?;
     solve(a, &DenseMatrix::identity(n))
@@ -937,34 +869,66 @@ pub fn backsolve(upper: &DenseMatrix, rhs: &[f64]) -> RookResult<Vec<f64>> {
 /// Upper-triangular [`DenseMatrix`] `R`.
 ///
 /// # Errors
-/// Returns [`RookError::Runtime`] if `a` is non-square, non-finite, or not positive-definite.
+/// Returns [`RookError`] if `a` is non-square, non-finite, or not positive-definite.
 pub fn chol(a: &DenseMatrix) -> RookResult<DenseMatrix> {
-    let n = a.ensure_nonempty_square("chol")?;
-    a.ensure_all_finite("chol")?;
-    let mut r_mat = DenseMatrix::zeros(n, n);
-    for i in 0..n {
-        for j in i..n {
-            let mut sum = a.get(i, j);
-            for k in 0..i {
-                sum = r_mat.get(k, i).mul_add(-r_mat.get(k, j), sum);
-            }
-            if i == j {
-                if sum <= 1e-14 {
-                    return Err(RookError::Runtime {
-                        message: "the leading minor is not positive definite".to_owned(),
-                        span: None,
-                    });
-                }
-                r_mat.set(i, i, sum.sqrt());
-            } else {
-                r_mat.set(i, j, sum / r_mat.get(i, i));
-            }
-        }
-    }
-    Ok(r_mat)
+    default_lapack_backend().cholesky_upper(a)
 }
 
-/// Computes Householder `QR` factorization (`qr(a)`, `qr.Q`, `qr.R`).
+/// Computes compact lazy Householder `QR` factorization (`dgeqrf_` / [`clean_room_blocked_qr`])
+/// without materializing `Q`.
+///
+/// # Arguments
+/// * `a` - `m x n` [`DenseMatrix`] (`m >= 1`, `n >= 1`).
+///
+/// # Returns
+/// [`CompactQr`] packed `R` + Householder vectors and `qraux`.
+///
+/// # Errors
+/// Returns [`RookError`] if `a` is empty or contains non-finite values.
+pub fn qr_compact(a: &DenseMatrix) -> RookResult<CompactQr> {
+    default_lapack_backend().qr_compact(a)
+}
+
+/// Materializes thin `m x min(m, n)` orthogonal factor `Q` (`qr.Q`) from [`CompactQr`].
+///
+/// # Arguments
+/// * `compact` - Packed [`CompactQr`] factorization.
+///
+/// # Returns
+/// Orthogonal `m x min(m, n)` [`DenseMatrix`].
+///
+/// # Errors
+/// Returns [`RookError`] if `compact` is malformed or `dorgqr` fails.
+pub fn qr_materialize_q(compact: &CompactQr) -> RookResult<DenseMatrix> {
+    default_lapack_backend().qr_materialize_q(compact)
+}
+
+/// Computes full Householder `QR` factorization (`qr(a)` + `qr.Q` + `qr.R`) using `backend`.
+///
+/// # Arguments
+/// * `a` - `m x n` [`DenseMatrix`] (`m >= 1`, `n >= 1`).
+/// * `backend` - Target [`LapackBackend`].
+///
+/// # Returns
+/// [`QrDecomposition`] with `Q %*% R == a`.
+///
+/// # Errors
+/// Returns [`RookError`] if `a` is empty/non-finite or `backend` fails.
+pub fn qr_with_backend(
+    a: &DenseMatrix,
+    backend: &dyn LapackBackend,
+) -> RookResult<QrDecomposition> {
+    let compact = backend.qr_compact(a)?;
+    let q = backend.qr_materialize_q(&compact)?;
+    let r = compact.extract_r();
+    Ok(QrDecomposition {
+        rank: compact.rank,
+        q,
+        r,
+    })
+}
+
+/// Computes full Householder `QR` factorization (`qr(a)` + `qr.Q` + `qr.R`).
 ///
 /// # Arguments
 /// * `a` - `m x n` [`DenseMatrix`] (`m >= 1`, `n >= 1`).
@@ -973,112 +937,13 @@ pub fn chol(a: &DenseMatrix) -> RookResult<DenseMatrix> {
 /// [`QrDecomposition`] with `Q %*% R == a`.
 ///
 /// # Errors
-/// Returns [`RookError::Runtime`] if `a` is empty or contains non-finite values.
+/// Returns [`RookError`] if `a` is empty or contains non-finite values.
 pub fn qr(a: &DenseMatrix) -> RookResult<QrDecomposition> {
-    if a.rows == 0 || a.cols == 0 {
-        return Err(RookError::Runtime {
-            message: "'qr' requires non-empty matrix".to_owned(),
-            span: None,
-        });
-    }
-    a.ensure_all_finite("qr")?;
-    let m = a.rows;
-    let n = a.cols;
-    let k_lim = m.min(n);
-    let mut r_full = a.clone();
-    let mut q_full = DenseMatrix::identity(m);
-
-    for k in 0..k_lim {
-        let mut norm_sq = 0.0_f64;
-        for i in k..m {
-            let v = r_full.get(i, k);
-            norm_sq = v.mul_add(v, norm_sq);
-        }
-        let norm = norm_sq.sqrt();
-        if norm <= 1e-14 {
-            continue;
-        }
-        let x0 = r_full.get(k, k);
-        let alpha = if x0 >= 0.0 { -norm } else { norm };
-        let mut v = vec![0.0_f64; m.saturating_sub(k)];
-        let _ = v.first_mut().map(|first| *first = x0 - alpha);
-        for (offset, slot) in v.iter_mut().enumerate().skip(1) {
-            *slot = r_full.get(k.saturating_add(offset), k);
-        }
-        let v_norm_sq: f64 = v.iter().map(|x| x * x).sum();
-        apply_householder_left(&mut r_full, k, &v, v_norm_sq);
-        apply_householder_right(&mut q_full, k, &v, v_norm_sq);
-    }
-
-    let mut q_thin = DenseMatrix::zeros(m, k_lim);
-    for c in 0..k_lim {
-        for r in 0..m {
-            q_thin.set(r, c, q_full.get(r, c));
-        }
-    }
-    let mut r_thin = DenseMatrix::zeros(k_lim, n);
-    let mut rank = 0_usize;
-    for r in 0..k_lim {
-        if r_full.get(r, r).abs() > 1e-10 {
-            rank = rank.saturating_add(1);
-        }
-        for c in r..n {
-            r_thin.set(r, c, r_full.get(r, c));
-        }
-    }
-    Ok(QrDecomposition {
-        rank,
-        q: q_thin,
-        r: r_thin,
-    })
+    qr_with_backend(a, default_lapack_backend())
 }
 
-/// Applies `H = I - 2*(v*v^T)/||v||^2` from the left to `mat[k.., k..]`.
-///
-/// # Arguments
-/// * `mat` - Mutable [`DenseMatrix`].
-/// * `k` - Starting row/col offset.
-/// * `v` - Householder vector of length `mat.rows - k`.
-/// * `v_norm_sq` - Squared Euclidean norm of `v`.
-fn apply_householder_left(mat: &mut DenseMatrix, k: usize, v: &[f64], v_norm_sq: f64) {
-    let scale = 2.0 / v_norm_sq;
-    for col in k..mat.cols {
-        let mut dot = 0.0;
-        for (idx, &vi) in v.iter().enumerate() {
-            dot = vi.mul_add(mat.get(k.saturating_add(idx), col), dot);
-        }
-        let factor = scale * dot;
-        for (idx, &vi) in v.iter().enumerate() {
-            let row = k.saturating_add(idx);
-            mat.set(row, col, factor.mul_add(-vi, mat.get(row, col)));
-        }
-    }
-}
-
-/// Applies `H = I - 2*(v*v^T)/||v||^2` from the right to `mat[.., k..]`.
-///
-/// # Arguments
-/// * `mat` - Mutable [`DenseMatrix`].
-/// * `k` - Starting column offset.
-/// * `v` - Householder vector of length `mat.cols - k`.
-/// * `v_norm_sq` - Squared Euclidean norm of `v`.
-fn apply_householder_right(mat: &mut DenseMatrix, k: usize, v: &[f64], v_norm_sq: f64) {
-    let scale = 2.0 / v_norm_sq;
-    for row in 0..mat.rows {
-        let mut dot = 0.0;
-        for (idx, &vi) in v.iter().enumerate() {
-            dot = mat.get(row, k.saturating_add(idx)).mul_add(vi, dot);
-        }
-        let factor = scale * dot;
-        for (idx, &vi) in v.iter().enumerate() {
-            let col = k.saturating_add(idx);
-            mat.set(row, col, factor.mul_add(-vi, mat.get(row, col)));
-        }
-    }
-}
-
-/// Computes symmetric eigendecomposition (`eigen(a, symmetric = TRUE)`) via cyclic Jacobi rotations,
-/// sorting eigenvalues in descending order (`values[0] >= values[1] >= ...`).
+/// Computes symmetric eigendecomposition (`eigen(a, symmetric = TRUE)`), sorting eigenvalues
+/// in descending order (`values[0] >= values[1] >= ...`).
 ///
 /// # Arguments
 /// * `a` - Square symmetric `n x n` [`DenseMatrix`].
@@ -1087,21 +952,21 @@ fn apply_householder_right(mat: &mut DenseMatrix, k: usize, v: &[f64], v_norm_sq
 /// [`EigenSymmetric`] with orthonormal `vectors` and descending `values`.
 ///
 /// # Errors
-/// Returns [`RookError::Runtime`] if `a` is non-square or contains `NA`/`NaN`/`Inf`.
+/// Returns [`RookError`] if `a` is non-square or contains `NA`/`NaN`/`Inf`.
 pub fn eigen_symmetric(a: &DenseMatrix) -> RookResult<EigenSymmetric> {
-    let _ = a.ensure_nonempty_square("eigen")?;
-    a.ensure_all_finite("eigen")?;
-    Ok(eigen_symmetric_valid(a))
+    default_lapack_backend().eigen_symmetric(a)
 }
 
-/// Internal symmetric Jacobi solver assuming `a` is already validated square, non-empty, and finite.
+/// Clean-room cyclic Jacobi symmetric eigensolver assuming `a` is already validated square,
+/// non-empty, and finite.
 ///
 /// # Arguments
 /// * `a` - Validated square symmetric [`DenseMatrix`].
 ///
 /// # Returns
 /// [`EigenSymmetric`] decomposition.
-fn eigen_symmetric_valid(a: &DenseMatrix) -> EigenSymmetric {
+#[must_use]
+pub fn eigen_symmetric_jacobi(a: &DenseMatrix) -> EigenSymmetric {
     let n = a.rows;
     let mut d_mat = DenseMatrix::zeros(n, n);
     for r in 0..n {
@@ -1204,92 +1069,7 @@ fn jacobi_rotate(
 /// [`SvdDecomposition`].
 ///
 /// # Errors
-/// Returns [`RookError::Runtime`] if `a` is empty or contains `NA`/`NaN`/`Inf`.
+/// Returns [`RookError`] if `a` is empty or contains `NA`/`NaN`/`Inf`.
 pub fn svd(a: &DenseMatrix) -> RookResult<SvdDecomposition> {
-    if a.rows == 0 || a.cols == 0 {
-        return Err(RookError::Runtime {
-            message: "'svd' requires non-empty matrix".to_owned(),
-            span: None,
-        });
-    }
-    a.ensure_all_finite("svd")?;
-    if a.rows < a.cols {
-        let tr = svd_tall_valid(&a.transpose());
-        return Ok(SvdDecomposition {
-            d: tr.d,
-            u: tr.v,
-            v: tr.u,
-        });
-    }
-    Ok(svd_tall_valid(a))
-}
-
-/// Internal tall-or-square `SVD` assuming `a.rows >= a.cols >= 1` and all entries are finite.
-///
-/// # Arguments
-/// * `a` - Validated `m x n` (`m >= n >= 1`) [`DenseMatrix`].
-///
-/// # Returns
-/// [`SvdDecomposition`] factor triple.
-fn svd_tall_valid(a: &DenseMatrix) -> SvdDecomposition {
-    let m = a.rows;
-    let n = a.cols;
-    let ata = blas_gemm_finite(a, true, a, false);
-    let eig = eigen_symmetric_valid(&ata);
-    let av = blas_gemm_finite(a, false, &eig.vectors, false);
-
-    let mut d_vals = Vec::with_capacity(n);
-    let mut u_mat = DenseMatrix::zeros(m, n);
-    let mut used_cols: Vec<Vec<f64>> = Vec::with_capacity(n);
-
-    for col in 0..n {
-        let sigma = eig.values.get(col).copied().unwrap_or(0.0).max(0.0).sqrt();
-        d_vals.push(sigma);
-        let u_col = if sigma > 1e-12 {
-            (0..m).map(|r| av.get(r, col) / sigma).collect()
-        } else {
-            orthogonal_completion_col(m, &used_cols)
-        };
-        for (r, &uv) in u_col.iter().enumerate() {
-            u_mat.set(r, col, uv);
-        }
-        used_cols.push(u_col);
-    }
-
-    SvdDecomposition {
-        d: d_vals,
-        u: u_mat,
-        v: eig.vectors,
-    }
-}
-
-/// Finds a unit `m`-vector orthogonal to `existing` columns for rank-deficient `U` completion in [`svd`].
-///
-/// # Arguments
-/// * `m` - Vector dimension.
-/// * `existing` - Orthonormal column vectors already chosen.
-///
-/// # Returns
-/// Unit `f64` vector of length `m`.
-fn orthogonal_completion_col(m: usize, existing: &[Vec<f64>]) -> Vec<f64> {
-    let mut chosen = vec![0.0; m];
-    for basis_idx in 0..m {
-        let mut cand = vec![0.0; m];
-        let _ = cand.get_mut(basis_idx).map(|slot| *slot = 1.0);
-        for prev in existing {
-            let dot: f64 = cand.iter().zip(prev.iter()).map(|(a, b)| a * b).sum();
-            for (c_el, &p_el) in cand.iter_mut().zip(prev.iter()) {
-                *c_el = dot.mul_add(-p_el, *c_el);
-            }
-        }
-        let norm = cand.iter().map(|x| x * x).sum::<f64>().sqrt();
-        if norm > 1e-8 {
-            for c_el in &mut cand {
-                *c_el /= norm;
-            }
-            chosen = cand;
-            break;
-        }
-    }
-    chosen
+    default_lapack_backend().svd_thin(a)
 }

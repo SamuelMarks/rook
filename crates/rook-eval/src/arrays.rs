@@ -11,7 +11,7 @@ use crate::coerce::{
 use crate::value::{AtomicStorage, ListBox, RAttrs, RVal, VecBox, rt_err};
 use rook_core::{RDouble, RInteger, RLogical};
 use rook_error::RookResult;
-use rook_rt::linalg::{self, DenseMatrix, EigenSymmetric, QrDecomposition, SvdDecomposition};
+use rook_rt::linalg::{self, CompactQr, DenseMatrix, EigenSymmetric, SvdDecomposition};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -28,16 +28,48 @@ pub fn dense_to_rval(
     mat: &DenseMatrix,
     dimnames: Option<Vec<Option<Vec<Option<String>>>>>,
 ) -> RVal {
-    let data = mat.data.iter().copied().map(RDouble::from_f64).collect();
+    let mut no_na = true;
+    let data = mat
+        .data
+        .iter()
+        .copied()
+        .map(|x| {
+            let rd = RDouble::from_f64(x);
+            no_na &= !rd.is_na_real();
+            rd
+        })
+        .collect();
     let clean_dn = dimnames.filter(|dn| dn.iter().any(Option::is_some));
-    RVal::Atomic(Rc::new(VecBox {
-        storage: AtomicStorage::Double(data),
-        attrs: RAttrs {
+    RVal::Atomic(Rc::new(VecBox::with_no_na(
+        AtomicStorage::Double(data),
+        RAttrs {
             dim: Some(vec![mat.rows, mat.cols]),
             dimnames: clean_dn,
             ..RAttrs::default()
         },
-    }))
+        no_na,
+    )))
+}
+
+/// Converts a [`RVal`] into a `Vec<f64>` in a single pass when already `AtomicStorage::Double`.
+///
+/// # Arguments
+/// * `val` - Input [`RVal`].
+/// * `warns` - Warning accumulator.
+///
+/// # Returns
+/// `Vec<f64>` preserving IEEE-754 `NA_real_` payload bits.
+///
+/// # Errors
+/// Propagates numeric coercion errors.
+fn rval_to_f64_vec(val: &RVal, warns: &mut Vec<&'static str>) -> RookResult<Vec<f64>> {
+    if let RVal::Atomic(vb) = val
+        && let AtomicStorage::Double(ds) = &vb.storage
+    {
+        return Ok(ds.iter().copied().map(RDouble::to_f64).collect());
+    }
+    let dbls = to_dbl_vec(val, warns)?;
+    Ok(dbls.into_iter().map(RDouble::to_f64).collect())
 }
 
 /// Converts a 2-D [`RVal`] into a [`DenseMatrix`] (treating 1-D vector of length `n` as `n x 1`).
@@ -52,8 +84,7 @@ pub fn dense_to_rval(
 /// # Errors
 /// Propagates coercion or dimension errors.
 pub fn rval_to_dense(val: &RVal, warns: &mut Vec<&'static str>) -> RookResult<DenseMatrix> {
-    let dbls = to_dbl_vec(val, warns)?;
-    let raw_f64: Vec<f64> = dbls.into_iter().map(RDouble::to_f64).collect();
+    let raw_f64 = rval_to_f64_vec(val, warns)?;
     if let Some(dims) = val.attrs().and_then(|a| a.dim.as_ref()) {
         if dims.len() != 2 {
             return Err(rt_err("requires a numeric matrix/vector"));
@@ -216,10 +247,11 @@ fn recycle_storage(
     }
 }
 
-/// Evaluates `matrix(data = NA, nrow = 1, ncol = 1, byrow = FALSE, dimnames = NULL)`.
+/// Evaluates `matrix(data = NA, nrow = 1, ncol = 1, byrow = FALSE, dimnames = NULL)` in place when
+/// `data` is a single-owner atomic vector of exact length `nrow * ncol` and `!byrow`.
 ///
 /// # Arguments
-/// * `data` - Source vector (`NA` by default).
+/// * `data` - Owned source vector.
 /// * `nrow_opt` - Optional `nrow`.
 /// * `ncol_opt` - Optional `ncol`.
 /// * `byrow` - Row-major fill flag.
@@ -230,9 +262,9 @@ fn recycle_storage(
 /// 2-D matrix [`RVal`].
 ///
 /// # Errors
-/// Propagates negative dimension or `dimnames` errors.
-pub fn eval_matrix(
-    data: &RVal,
+/// Propagates negative/overflowing dimension or `dimnames` errors.
+pub fn eval_matrix_owned(
+    mut data: RVal,
     nrow_opt: Option<usize>,
     ncol_opt: Option<usize>,
     byrow: bool,
@@ -240,7 +272,54 @@ pub fn eval_matrix(
     warns: &mut Vec<&'static str>,
 ) -> RookResult<RVal> {
     let data_len = usize::try_from(data.r_len_u64()).unwrap_or(0);
-    let (nr, nc) = match (nrow_opt, ncol_opt) {
+    let (nr, nc) = resolve_matrix_dims(data_len, nrow_opt, ncol_opt);
+    let dims = vec![nr, nc];
+    let dn = parse_dimnames_arg(dimnames, &dims)?;
+    let total = nr
+        .checked_mul(nc)
+        .ok_or_else(|| rt_err("too many elements specified"))?;
+    if !byrow
+        && data_len == total
+        && matches!(
+            &data,
+            RVal::Atomic(vb) if matches!(vb.storage, AtomicStorage::Double(_))
+        )
+    {
+        let mut dummy_cow: u64 = 0;
+        let _ = data.attrs_mut(&mut dummy_cow).map(|attrs| {
+            attrs.names = None;
+            attrs.class = None;
+            attrs.custom.clear();
+            attrs.dim = Some(dims);
+            attrs.dimnames = dn;
+        });
+        return Ok(data);
+    }
+    let mut res = recycle_storage(&data, total, byrow.then_some((nr, nc)), warns)?;
+    let mut dummy_cow: u64 = 0;
+    let _ = res.attrs_mut(&mut dummy_cow).map(|attrs| {
+        attrs.dim = Some(dims);
+        attrs.dimnames = dn;
+    });
+    Ok(res)
+}
+
+/// Computes `(nrow, ncol)` from `data_len` and optional `(nrow_opt, ncol_opt)` arguments.
+///
+/// # Arguments
+/// * `data_len` - Length of `data`.
+/// * `nrow_opt` - Optional explicit `nrow`.
+/// * `ncol_opt` - Optional explicit `ncol`.
+///
+/// # Returns
+/// Resolved `(nrow, ncol)` pair.
+#[must_use]
+fn resolve_matrix_dims(
+    data_len: usize,
+    nrow_opt: Option<usize>,
+    ncol_opt: Option<usize>,
+) -> (usize, usize) {
+    match (nrow_opt, ncol_opt) {
         (Some(r), Some(c)) => (r, c),
         (Some(r), None) => {
             let c = if r == 0 {
@@ -267,19 +346,33 @@ pub fn eval_matrix(
             (r, c)
         }
         (None, None) => (data_len, 1),
-    };
-    let dims = vec![nr, nc];
-    let dn = parse_dimnames_arg(dimnames, &dims)?;
-    let total = nr
-        .checked_mul(nc)
-        .ok_or_else(|| rt_err("too many elements specified"))?;
-    let mut res = recycle_storage(data, total, byrow.then_some((nr, nc)), warns)?;
-    let mut dummy_cow: u64 = 0;
-    let _ = res.attrs_mut(&mut dummy_cow).map(|attrs| {
-        attrs.dim = Some(dims);
-        attrs.dimnames = dn;
-    });
-    Ok(res)
+    }
+}
+
+/// Evaluates `matrix(data = NA, nrow = 1, ncol = 1, byrow = FALSE, dimnames = NULL)`.
+///
+/// # Arguments
+/// * `data` - Source vector (`NA` by default).
+/// * `nrow_opt` - Optional `nrow`.
+/// * `ncol_opt` - Optional `ncol`.
+/// * `byrow` - Row-major fill flag.
+/// * `dimnames` - Optional `dimnames` list.
+/// * `warns` - Warning accumulator.
+///
+/// # Returns
+/// 2-D matrix [`RVal`].
+///
+/// # Errors
+/// Propagates negative dimension or `dimnames` errors.
+pub fn eval_matrix(
+    data: &RVal,
+    nrow_opt: Option<usize>,
+    ncol_opt: Option<usize>,
+    byrow: bool,
+    dimnames: &RVal,
+    warns: &mut Vec<&'static str>,
+) -> RookResult<RVal> {
+    eval_matrix_owned(data.clone(), nrow_opt, ncol_opt, byrow, dimnames, warns)
 }
 
 /// Evaluates `array(data = NA, dim = length(data), dimnames = NULL)`.
@@ -617,14 +710,8 @@ pub fn eval_cbind_rbind(
 /// # Errors
 /// Returns [`rook_error::RookError::Runtime`] (`"non-conformable arguments"`) on mismatched inner dimensions.
 pub fn eval_matmul_r(lhs: &RVal, rhs: &RVal, warns: &mut Vec<&'static str>) -> RookResult<RVal> {
-    let l_data: Vec<f64> = to_dbl_vec(lhs, warns)?
-        .into_iter()
-        .map(RDouble::to_f64)
-        .collect();
-    let r_data: Vec<f64> = to_dbl_vec(rhs, warns)?
-        .into_iter()
-        .map(RDouble::to_f64)
-        .collect();
+    let l_data = rval_to_f64_vec(lhs, warns)?;
+    let r_data = rval_to_f64_vec(rhs, warns)?;
     let l_dim = lhs.attrs().and_then(|a| a.dim.as_ref());
     let r_dim = rhs.attrs().and_then(|a| a.dim.as_ref());
 
@@ -855,13 +942,15 @@ pub fn eval_row_col_stat(
         .and_then(|dn| dn.get(usize::from(!by_row)))
         .cloned()
         .flatten();
-    Ok(RVal::Atomic(Rc::new(VecBox {
-        storage: AtomicStorage::Double(out),
-        attrs: RAttrs {
+    let no_na = out.iter().all(|d| !d.is_na_real());
+    Ok(RVal::Atomic(Rc::new(VecBox::with_no_na(
+        AtomicStorage::Double(out),
+        RAttrs {
             names,
             ..RAttrs::default()
         },
-    })))
+        no_na,
+    ))))
 }
 
 /// Evaluates `diag(x, nrow, ncol)`.
@@ -911,7 +1000,21 @@ pub fn eval_diag(
     if dbls.len() == 1 && nrow_opt.is_none() && ncol_opt.is_none() {
         let sz_f = dbls.first().map_or(0.0, |d| d.to_f64().trunc());
         let n = format!("{sz_f:.0}").parse::<usize>().unwrap_or(0);
-        return Ok(dense_to_rval(&DenseMatrix::identity(n), None));
+        let mut id_buf = vec![RDouble::ZERO; n.saturating_mul(n)];
+        let stride = n.saturating_add(1);
+        for i in 0..n {
+            let _ = id_buf
+                .get_mut(i.saturating_mul(stride))
+                .map(|slot| *slot = RDouble::ONE);
+        }
+        return Ok(RVal::Atomic(Rc::new(VecBox::with_no_na(
+            AtomicStorage::Double(id_buf),
+            RAttrs {
+                dim: Some(vec![n, n]),
+                ..RAttrs::default()
+            },
+            true,
+        ))));
     }
     let nr = nrow_opt.unwrap_or(dbls.len());
     let nc = ncol_opt.unwrap_or(nr);
@@ -963,13 +1066,14 @@ pub fn eval_tri_mask(x: &RVal, is_upper: bool, include_diag: bool) -> RookResult
             out.push(RLogical::from_bool(cond));
         }
     }
-    Ok(RVal::Atomic(Rc::new(VecBox {
-        storage: AtomicStorage::Logical(out),
-        attrs: RAttrs {
+    Ok(RVal::Atomic(Rc::new(VecBox::with_no_na(
+        AtomicStorage::Logical(out),
+        RAttrs {
             dim: Some(vec![nr, nc]),
             ..RAttrs::default()
         },
-    })))
+        true,
+    ))))
 }
 
 /// Evaluates `solve(a, b)` (matrix inverse when `b_opt` is `None`, linear system otherwise).
@@ -1062,7 +1166,10 @@ pub fn eval_chol_r(x: &RVal, warns: &mut Vec<&'static str>) -> RookResult<RVal> 
     Ok(dense_to_rval(&c, None))
 }
 
-/// Evaluates `qr(x)` returning an S3 `"qr"` list (`$qr`, `$rank`, `$q`, `$r`).
+/// Evaluates `qr(x)` returning R's compact lazy S3 `"qr"` list (`$qr`, `$rank`, `$qraux`, `$pivot`).
+///
+/// Only performs Householder `QR` factorization (`dgeqrf_` / blocked `WY`) without materializing
+/// `Q` until `qr.Q(qf)` ([`eval_qr_q_r`]) is called.
 ///
 /// # Arguments
 /// * `x` - Input numeric matrix.
@@ -1075,21 +1182,28 @@ pub fn eval_chol_r(x: &RVal, warns: &mut Vec<&'static str>) -> RookResult<RVal> 
 /// Propagates `NA`/`Inf` or dimension errors.
 pub fn eval_qr_r(x: &RVal, warns: &mut Vec<&'static str>) -> RookResult<RVal> {
     let m = rval_to_dense(x, warns)?;
-    let QrDecomposition { rank, q, r } = linalg::qr(&m)?;
+    let CompactQr {
+        rank,
+        qr_packed,
+        qraux,
+        pivot,
+        ..
+    } = linalg::qr_compact(&m)?;
     let rank_i =
         RInteger::from_finite_i32(i32::try_from(rank).unwrap_or(0)).unwrap_or(RInteger::NA);
-    let q_val = dense_to_rval(&q, None);
-    let r_val = dense_to_rval(&r, None);
+    let qr_val = dense_to_rval(&qr_packed, None);
+    let qraux_val = RVal::dbl_vec_no_na(qraux.into_iter().map(RDouble::from_f64).collect());
+    let piv_val = RVal::int_vec(pivot.into_iter().map(RInteger::from_raw_abi).collect());
     Ok(RVal::List(Rc::new(ListBox {
-        elems: vec![r_val.clone(), RVal::scalar_int(rank_i), q_val, r_val],
+        elems: vec![qr_val, RVal::scalar_int(rank_i), qraux_val, piv_val],
         is_pairlist: false,
         is_expr_vec: false,
         attrs: RAttrs {
             names: Some(vec![
                 Some("qr".to_owned()),
                 Some("rank".to_owned()),
-                Some("q".to_owned()),
-                Some("r".to_owned()),
+                Some("qraux".to_owned()),
+                Some("pivot".to_owned()),
             ]),
             class: Some(vec!["qr".to_owned()]),
             custom: BTreeMap::new(),
@@ -1097,6 +1211,84 @@ pub fn eval_qr_r(x: &RVal, warns: &mut Vec<&'static str>) -> RookResult<RVal> {
             dimnames: None,
         },
     })))
+}
+
+/// Evaluates `qr.Q(qf)` materializing the `m x min(m, n)` orthogonal factor `Q` from a compact `"qr"` list.
+///
+/// # Arguments
+/// * `qf` - S3 `"qr"` list produced by [`eval_qr_r`].
+/// * `warns` - Warning accumulator.
+///
+/// # Returns
+/// 2-D orthogonal matrix `Q` [`RVal`].
+///
+/// # Errors
+/// Returns [`rook_error::RookError`] if `qf` is not a list or lacks valid `"qr"` / `"qraux"` fields.
+pub fn eval_qr_q_r(qf: &RVal, warns: &mut Vec<&'static str>) -> RookResult<RVal> {
+    let RVal::List(lb) = qf else {
+        return Err(rt_err("argument is not a QR object"));
+    };
+    let names = lb
+        .attrs
+        .names
+        .as_ref()
+        .ok_or_else(|| rt_err("malformed QR object"))?;
+    let qr_pos = names
+        .iter()
+        .position(|c| c.as_deref() == Some("qr"))
+        .ok_or_else(|| rt_err("malformed QR object"))?;
+    let qraux_pos = names
+        .iter()
+        .position(|c| c.as_deref() == Some("qraux"))
+        .ok_or_else(|| rt_err("malformed QR object"))?;
+    let qr_elem = lb.elems.get(qr_pos).unwrap_or(&RVal::Null);
+    let qraux_elem = lb.elems.get(qraux_pos).unwrap_or(&RVal::Null);
+    let qr_packed = rval_to_dense(qr_elem, warns)?;
+    let qraux = rval_to_f64_vec(qraux_elem, warns)?;
+    let compact = CompactQr {
+        rows: qr_packed.rows,
+        cols: qr_packed.cols,
+        rank: 0,
+        qr_packed,
+        qraux,
+        pivot: Vec::new(),
+    };
+    let q_mat = linalg::qr_materialize_q(&compact)?;
+    Ok(dense_to_rval(&q_mat, None))
+}
+
+/// Evaluates `qr.R(qf)` extracting the `min(m, n) x n` upper-triangular factor `R` from a compact `"qr"` list.
+///
+/// # Arguments
+/// * `qf` - S3 `"qr"` list produced by [`eval_qr_r`].
+/// * `warns` - Warning accumulator.
+///
+/// # Returns
+/// 2-D upper-triangular matrix `R` [`RVal`].
+///
+/// # Errors
+/// Returns [`rook_error::RookError`] if `qf` is not a list or lacks a valid `"qr"` matrix field.
+pub fn eval_qr_r_r(qf: &RVal, warns: &mut Vec<&'static str>) -> RookResult<RVal> {
+    let RVal::List(lb) = qf else {
+        return Err(rt_err("argument is not a QR object"));
+    };
+    let qr_pos = lb
+        .attrs
+        .names
+        .as_ref()
+        .and_then(|n| n.iter().position(|c| c.as_deref() == Some("qr")))
+        .ok_or_else(|| rt_err("malformed QR object"))?;
+    let qr_elem = lb.elems.get(qr_pos).unwrap_or(&RVal::Null);
+    let qr_packed = rval_to_dense(qr_elem, warns)?;
+    let compact = CompactQr {
+        rows: qr_packed.rows,
+        cols: qr_packed.cols,
+        rank: 0,
+        qr_packed,
+        qraux: Vec::new(),
+        pivot: Vec::new(),
+    };
+    Ok(dense_to_rval(&compact.extract_r(), None))
 }
 
 /// Evaluates `eigen(x)` returning `list(values = ..., vectors = ...)`.

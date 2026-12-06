@@ -32,6 +32,7 @@ deny = [
     { name = "thiserror", reason = "Forbidden by rook mandate: use the single RookError enum with derive_more." },
     { name = "eyre", reason = "Forbidden by rook mandate: use the single RookError enum with derive_more." },
     { name = "color-eyre", reason = "Forbidden by rook mandate: use the single RookError enum with derive_more." },
+    { name = "miette", reason = "Forbidden by rook mandate: use the single RookError enum with derive_more." },
     { name = "snafu", reason = "Forbidden by rook mandate: use the single RookError enum with derive_more." },
     { name = "failure", reason = "Forbidden by rook mandate: use the single RookError enum with derive_more." },
 ]

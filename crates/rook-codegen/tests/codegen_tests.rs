@@ -760,6 +760,24 @@ fn verify_synthetic_rir_all_ops() -> RookResult<()> {
             },
         )?);
     }
+    let cv_ret_mismatch = m.fresh_val();
+    entry_insts.push(push_inst(
+        &mut m,
+        Some((cv_ret_mismatch, RirType::F64)),
+        RirOp::Call {
+            callee: HlCallee::Direct(FuncId::MIN),
+            args: vec![p_vec_f, p_vec_i],
+        },
+    )?);
+    let cv_tail_self = m.fresh_val();
+    entry_insts.push(push_inst(
+        &mut m,
+        Some((cv_tail_self, RirType::Sexp)),
+        RirOp::Call {
+            callee: HlCallee::Direct(FuncId::MIN),
+            args: vec![p_vec_f, p_vec_i],
+        },
+    )?);
     let s3_v = m.fresh_val();
     entry_insts.push(push_inst(
         &mut m,
@@ -2236,4 +2254,211 @@ fn jit_engine_registers_symbols_caches_and_invalidates_on_shadowing() -> RookRes
         jit_bad2.compile_module(&rir, &interner, &heap).is_err(),
         "jit passes err",
     )
+}
+
+/// Tests Phase 2 fused `ElementalKernelOp` variants (`Fms`, `SubAdd`, `ScaledMulAdd`, `SumSq2`)
+/// across MLIR fusion/printing, JIT SIMD execution, LLVM IR `<4 x double>` + scalar remainder
+/// emission, and AOT `@ROOK_NATIVE_KERNELS` + `format_llvm_byte_string` extraction.
+///
+/// # Returns
+/// `Ok(())` when all Phase 2 codegen, JIT, and AOT descriptor branches succeed.
+///
+/// # Errors
+/// Returns [`rook_error::RookError`] on assertion failure.
+#[test]
+fn phase_2_fused_elemental_kernels_and_aot_native_descriptors_cover_all_branches() -> RookResult<()>
+{
+    use rook_codegen::aot::{extract_self_contained_kernels, format_llvm_byte_string};
+
+    let (arr_len, esc) = format_llvm_byte_string(b"A\"\\\x00\x7f");
+    ensure(
+        arr_len == 6 && esc == "A\\22\\5C\\00\\7F\\00",
+        "format_llvm_byte_string escapes quotes, backslashes, and control bytes",
+    )?;
+
+    let synthetic_ll = concat!(
+        "declare malformed_without_at\n",
+        "declare double @llvm.sqrt.f64(double)\n",
+        "declare noalias ptr @rook_rt_alloc_vec(i64, i32, i1)\n",
+        "declare ptr @rook_rt_dyn_call(ptr)\n",
+        "define malformed_no_at\n",
+        "define void @rook_fn_bad_ret() {\n  ret void\n}\n",
+        "define i32 @rook_fn_no_paren\n",
+        "define i32 @other_fn(i32 %a) {\n  ret i32 %a\n}\n",
+        "define i32 @rook_fn_main() {\n  ret i32 0\n}\n",
+        "define i32 @rook_fn_lambda_0(i32 %a) {\n  ret i32 %a\n}\n",
+        "define i32 @rook_fn_unclosed(i32 %a\n",
+        "define i32 @rook_fn_bad_param(i1 %a) {\n  ret i32 0\n}\n",
+        "define i64 @rook_fn_nullary() {\n  ret i64 7\n}\n",
+        "define double @rook_fn_clean(i32 %a, double %b, ptr %c, i64 %d) {\n  %s = call double @llvm.sqrt.f64(double %b)\n  ret double %s\n}\n",
+        "define ptr @rook_fn_dirty(ptr %x) {\n  %y = call ptr @rook_rt_dyn_call(ptr %x)\n  %z = call ptr @rook_rt_dyn_call(ptr %y)\n  ret ptr %z\n}\n",
+    );
+    let extracted = extract_self_contained_kernels(synthetic_ll);
+    ensure(
+        extracted.len() == 2
+            && extracted.first().is_some_and(|(n, _, _)| n == "nullary")
+            && extracted.get(1).is_some_and(|(n, _, _)| n == "clean"),
+        "extract_self_contained_kernels filters stubbed and non-ABI functions cleanly",
+    )?;
+    let fused_with_kernels = build_self_contained_driver_ll(
+        concat!(
+            "target datalayout = \"e-m:o-i64:64-i128:128-n32:64-S128\"\n",
+            "target triple = \"arm64-apple-macosx14.0.0\"\n",
+            "declare noalias ptr @rook_rt_alloc_vec(i64, i32, i1)\n",
+            "define double @rook_fn_clean(double %b) {\n  ret double %b\n}\n",
+        ),
+        b"RK",
+        Path::new("/tmp"),
+    );
+    ensure(
+        fused_with_kernels.contains("@ROOK_KSYM_0")
+            && fused_with_kernels.contains("@ROOK_NATIVE_KERNELS")
+            && fused_with_kernels.contains("declare noalias ptr @rook_rt_alloc_vec"),
+        "build_self_contained_driver_ll emits non-empty @ROOK_NATIVE_KERNELS and preserves live rt decls",
+    )?;
+
+    // Build an MlirModule exercising LinalgGeneric1D fusion + SimdElementalLoop + LLVM IR + JIT
+    // across Fms, SubAdd, ScaledMulAdd, and SumSq2!
+    let ctx = CodegenContext::new(TargetConfig::host(), OptLevel::O3)?;
+    let mem1d = MlirType::MemRef1D(MlirElemTy::F64);
+    let mk_generic =
+        |res_id: u32, op: ElementalKernelOp, ins: Vec<MlirVal>, out_id: u32| MlirInst {
+            result: Some((MlirVal(res_id), mem1d)),
+            op: MlirOp::LinalgGeneric1D {
+                kernel: op,
+                elem: MlirElemTy::F64,
+                inputs: ins,
+                output: MlirVal(out_id),
+                tile_size: None,
+            },
+        };
+    // 1. Fms: (v1 * v2) - v3
+    // 2. SubAdd: (v1 - v2) + v3
+    // 3. ScaledMulAdd: ((v0 * v1) * v2) + v3
+    // 4. SumSq2: (v1 * v1) + (v2 * v2)
+    let mlir_mod = MlirModule {
+        target_triple: ctx.target.triple.clone(),
+        funcs: vec![MlirFunc {
+            sym_name: "fused_ops_suite".to_owned(),
+            params: vec![
+                (MlirVal(0), mem1d),
+                (MlirVal(1), mem1d),
+                (MlirVal(2), mem1d),
+                (MlirVal(3), mem1d),
+            ],
+            ret_ty: mem1d,
+            next_val: 35,
+            body: MlirBlock {
+                insts: vec![
+                    // Edge cases for `Sub`: unary inputs & result=None, plus non-matching `SumSq2` pairs
+                    MlirInst {
+                        result: Some((MlirVal(20), mem1d)),
+                        op: MlirOp::LinalgGeneric1D {
+                            kernel: ElementalKernelOp::Sub,
+                            elem: MlirElemTy::F64,
+                            inputs: vec![MlirVal(1)],
+                            output: MlirVal(0),
+                            tile_size: None,
+                        },
+                    },
+                    MlirInst {
+                        result: None,
+                        op: MlirOp::LinalgGeneric1D {
+                            kernel: ElementalKernelOp::Sub,
+                            elem: MlirElemTy::F64,
+                            inputs: vec![MlirVal(1), MlirVal(2)],
+                            output: MlirVal(0),
+                            tile_size: None,
+                        },
+                    },
+                    mk_generic(21, ElementalKernelOp::Mul, vec![MlirVal(1), MlirVal(2)], 0),
+                    mk_generic(22, ElementalKernelOp::Mul, vec![MlirVal(1), MlirVal(1)], 0),
+                    mk_generic(
+                        23,
+                        ElementalKernelOp::Add,
+                        vec![MlirVal(21), MlirVal(22)],
+                        0,
+                    ),
+                    mk_generic(
+                        24,
+                        ElementalKernelOp::Add,
+                        vec![MlirVal(22), MlirVal(21)],
+                        0,
+                    ),
+                    // Fms: t10 = v1 * v2; t11 = t10 - v3
+                    mk_generic(10, ElementalKernelOp::Mul, vec![MlirVal(1), MlirVal(2)], 0),
+                    mk_generic(11, ElementalKernelOp::Sub, vec![MlirVal(10), MlirVal(3)], 0),
+                    // SubAdd: t12 = v1 - v2; t13 = t12 + v3
+                    mk_generic(12, ElementalKernelOp::Sub, vec![MlirVal(1), MlirVal(2)], 0),
+                    mk_generic(13, ElementalKernelOp::Add, vec![MlirVal(12), MlirVal(3)], 0),
+                    // ScaledMulAdd: t14 = v0 * v1; t15 = t14 * v2; t16 = t15 + v3
+                    mk_generic(14, ElementalKernelOp::Mul, vec![MlirVal(0), MlirVal(1)], 0),
+                    mk_generic(15, ElementalKernelOp::Mul, vec![MlirVal(14), MlirVal(2)], 0),
+                    mk_generic(16, ElementalKernelOp::Add, vec![MlirVal(15), MlirVal(3)], 0),
+                    // SumSq2: t17 = v1 * v1; t18 = v2 * v2; t19 = t17 + t18
+                    mk_generic(17, ElementalKernelOp::Mul, vec![MlirVal(1), MlirVal(1)], 0),
+                    mk_generic(18, ElementalKernelOp::Mul, vec![MlirVal(2), MlirVal(2)], 0),
+                    mk_generic(
+                        19,
+                        ElementalKernelOp::Add,
+                        vec![MlirVal(17), MlirVal(18)],
+                        0,
+                    ),
+                    MlirInst {
+                        result: None,
+                        op: MlirOp::FuncReturn { value: MlirVal(19) },
+                    },
+                ],
+            },
+        }],
+    };
+    let opt_mlir = run_mlir_passes(&ctx, &mlir_mod)?;
+    let mlir_txt = print_mlir(&opt_mlir);
+    ensure(
+        mlir_txt.contains("fms")
+            && mlir_txt.contains("sub_add")
+            && mlir_txt.contains("scaled_mul_add")
+            && mlir_txt.contains("sum_sq2"),
+        "MLIR fusion recognizes Fms, SubAdd, ScaledMulAdd, and SumSq2",
+    )?;
+    let clang = ClangToolDriver::default();
+    let aot = AotCompiler::new(&ctx, &clang);
+    let asm = aot.emit_assembly(&opt_mlir)?;
+    ensure(
+        !asm.trim().is_empty(),
+        "clang compiles all 4 new SIMD loops",
+    )?;
+
+    // Exercise JIT SIMD execution on Fms, SubAdd, ScaledMulAdd, SumSq2 (5 elements = 1 SIMD vec + 1 scalar rem)
+    let mut interner = SymbolInterner::new();
+    let rir = verify_rir(parse_rir(
+        "rir.module {\n  rir.func #fn1 \"k\" -> !rir.f64 purity=closed_well_behaved {\n  ^bb1(%v1 : !rir.f64):\n    rir.return %v1\n  }\n}\n",
+        &mut interner,
+    )?)?;
+    let mut heap = RtHeap::new();
+    let mut jit = JitEngine::new(ctx);
+    let unit = jit.compile_module(&rir, &interner, &heap)?;
+    let vals: Vec<RDouble> = [2.0, 3.0, 4.0, 5.0, 6.0]
+        .into_iter()
+        .map(RDouble::from_f64)
+        .collect();
+    let (_, a) = heap.alloc_vec(VecData::Double(vals.clone()));
+    let (_, b) = heap.alloc_vec(VecData::Double(vals.clone()));
+    let (_, c) = heap.alloc_vec(VecData::Double(vals.clone()));
+    let (_, d) = heap.alloc_vec(VecData::Double(vals));
+    for (op, ins) in [
+        (ElementalKernelOp::Fms, &[a, b, c][..]),
+        (ElementalKernelOp::SubAdd, &[a, b, c][..]),
+        (ElementalKernelOp::ScaledMulAdd, &[a, b, c, d][..]),
+        (ElementalKernelOp::SumSq2, &[a, b][..]),
+    ] {
+        ensure(
+            matches!(
+                jit.execute_simd_elemental(&unit, op, ins, &mut heap),
+                JitExecOutcome::FastPath(_)
+            ),
+            "JIT executes new fused ElementalKernelOp on f64 SIMD fast path",
+        )?;
+    }
+    Ok(())
 }

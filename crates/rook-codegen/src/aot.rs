@@ -715,19 +715,180 @@ impl<'a> AotCompiler<'a> {
     }
 }
 
-/// Emits the internalized LLVM IR module body and `@ROOK_BUNDLE` byte constant shared by Unix
-/// and Windows `PE`/`COFF` fused in-process launchers.
+/// Live `extern "C"` runtime symbols exported directly by `librook_driver`.
+const LIVE_DRIVER_RT_SYMS: &[&str] = &[
+    "rook_rt_retain",
+    "rook_rt_release",
+    "rook_rt_ensure_unique",
+    "rook_rt_alloc_vec",
+    "rook_rt_fill_zero",
+    "rook_rt_buf_len",
+    "rook_rt_matmul_blas",
+];
+
+/// Formats `bytes` (plus one trailing `0` byte) as a compact LLVM IR `c"..."` byte-string literal.
+///
+/// # Arguments
+/// * `bytes` - Raw binary payload slice.
+///
+/// # Returns
+/// Tuple `(total_array_len, escaped_llvm_c_string_body)`.
+#[must_use]
+pub fn format_llvm_byte_string(bytes: &[u8]) -> (usize, String) {
+    let arr_len = bytes.len().saturating_add(1);
+    let mut esc = String::with_capacity(arr_len.saturating_mul(2));
+    for b in bytes.iter().copied().chain(core::iter::once(0_u8)) {
+        if (0x20..=0x7E).contains(&b) && b != b'"' && b != b'\\' {
+            esc.push(char::from(b));
+        } else {
+            let _ = write!(esc, "\\{b:02X}");
+        }
+    }
+    (arr_len, esc)
+}
+
+/// Maps an LLVM IR parameter type token to its [`rook_rt::NativeParamAbi`] counterpart.
+///
+/// # Arguments
+/// * `tok` - Trimmed LLVM IR parameter type token (`"i32"`, `"double"`, `"ptr"`, `"i64"`).
+///
+/// # Returns
+/// `Some(NativeParamAbi)` when ABI-compatible, else `None`.
+fn parse_llvm_param_abi(tok: &str) -> Option<rook_rt::NativeParamAbi> {
+    match tok {
+        "i32" => Some(rook_rt::NativeParamAbi::I32),
+        "double" => Some(rook_rt::NativeParamAbi::F64),
+        "ptr" => Some(rook_rt::NativeParamAbi::F64SliceRef),
+        "i64" => Some(rook_rt::NativeParamAbi::LenU64),
+        _ => None,
+    }
+}
+
+/// Maps an LLVM IR return type token to its [`rook_rt::NativeRetAbi`] counterpart.
+///
+/// # Arguments
+/// * `tok` - Trimmed LLVM IR return type token (`"i32"`, `"double"`, `"ptr"`, `"i64"`).
+///
+/// # Returns
+/// `Some(NativeRetAbi)` when ABI-compatible, else `None`.
+fn parse_llvm_ret_abi(tok: &str) -> Option<rook_rt::NativeRetAbi> {
+    match tok {
+        "i32" => Some(rook_rt::NativeRetAbi::I32),
+        "double" => Some(rook_rt::NativeRetAbi::F64),
+        "ptr" => Some(rook_rt::NativeRetAbi::F64SliceMut),
+        "i64" => Some(rook_rt::NativeRetAbi::LenU64),
+        _ => None,
+    }
+}
+
+/// Extracts all self-contained `@rook_fn_<name>` kernels in `llvm_ir` whose bodies do not invoke
+/// unresolved dynamic placeholder declarations.
+///
+/// # Arguments
+/// * `llvm_ir` - Source `.ll` module text.
+///
+/// # Returns
+/// Ordered `(r_symbol_name, llvm_fn_symbol, NativeKernelSig)` tuples.
+#[must_use]
+pub fn extract_self_contained_kernels(
+    llvm_ir: &str,
+) -> Vec<(String, String, rook_rt::NativeKernelSig)> {
+    let mut stubbed_decls: Vec<&str> = Vec::new();
+    for line in llvm_ir.lines() {
+        if let Some(rest) = line.strip_prefix("declare ")
+            && let Some((_, after_at)) = rest.split_once('@')
+        {
+            let sym = after_at.split('(').next().unwrap_or_default();
+            if !sym.starts_with("llvm.") && !LIVE_DRIVER_RT_SYMS.contains(&sym) {
+                stubbed_decls.push(sym);
+            }
+        }
+    }
+
+    let mut kernels = Vec::new();
+    let mut current: Option<(String, String, rook_rt::NativeKernelSig, bool)> = None;
+    for line in llvm_ir.lines() {
+        if let Some(rest) = line.strip_prefix("define ") {
+            current = parse_define_header_for_kernel(rest);
+            continue;
+        }
+        if line.starts_with('}') {
+            if let Some((r_name, llvm_sym, sig, clean)) = current.take()
+                && clean
+            {
+                kernels.push((r_name, llvm_sym, sig));
+            }
+            continue;
+        }
+        if let Some((_, _, _, ref mut clean)) = current
+            && *clean
+            && stubbed_decls
+                .iter()
+                .any(|stub| line.contains(&format!("@{stub}(")))
+        {
+            *clean = false;
+        }
+    }
+    kernels
+}
+
+/// Parses a `define <ret> @rook_fn_<name>(<params>) ...` header line into a candidate kernel tuple.
+///
+/// # Arguments
+/// * `rest` - Suffix after `"define "`.
+///
+/// # Returns
+/// `Some((r_name, llvm_sym, sig, true))` for eligible named functions, else `None`.
+fn parse_define_header_for_kernel(
+    rest: &str,
+) -> Option<(String, String, rook_rt::NativeKernelSig, bool)> {
+    let (ret_part, after_at) = rest.split_once('@')?;
+    let ret_abi = parse_llvm_ret_abi(ret_part.trim())?;
+    let (llvm_sym, after_name) = after_at.split_once('(')?;
+    let r_name = llvm_sym.strip_prefix("rook_fn_")?;
+    if r_name == "main" || r_name.starts_with("lambda_") {
+        return None;
+    }
+    let (params_str, _) = after_name.split_once(')')?;
+    let mut param_abis = Vec::new();
+    if !params_str.trim().is_empty() {
+        for raw_param in params_str.split(',') {
+            let ty_tok = raw_param.split_whitespace().next().unwrap_or_default();
+            param_abis.push(parse_llvm_param_abi(ty_tok)?);
+        }
+    }
+    Some((
+        r_name.to_owned(),
+        llvm_sym.to_owned(),
+        rook_rt::NativeKernelSig::new(param_abis, ret_abi),
+        true,
+    ))
+}
+
+/// Emits the internalized LLVM IR module body, `@ROOK_BUNDLE` byte-string constant, and
+/// `@ROOK_NATIVE_KERNELS` descriptor table shared by Unix and Windows `PE`/`COFF` launchers.
 ///
 /// # Arguments
 /// * `out` - Destination `.ll` string buffer.
 /// * `llvm_ir` - Source `.ll` module text.
-/// * `bundle_bytes` - Serialized `ROOKAOT\x01` bundle bytes.
-fn emit_internalized_bundle_ir(out: &mut String, llvm_ir: &str, bundle_bytes: &[u8]) {
+/// * `bundle_bytes` - Serialized `ROOKAOT` bundle bytes.
+/// * `link_live_rt` - `true` when linking directly against `librook_driver` (`Mach-O` / `ELF`).
+///
+/// # Returns
+/// Number of registered self-contained `@rook_fn_*` kernels in `@ROOK_NATIVE_KERNELS`.
+fn emit_internalized_bundle_ir(
+    out: &mut String,
+    llvm_ir: &str,
+    bundle_bytes: &[u8],
+    link_live_rt: bool,
+) -> usize {
+    let kernels = extract_self_contained_kernels(llvm_ir);
     for line in llvm_ir.lines() {
         if let Some(rest) = line.strip_prefix("declare ") {
             let (ret_part, after_at) = rest.split_once('@').unwrap_or(("void", ""));
             let ret_tok = ret_part.trim();
-            if after_at.starts_with("llvm.") {
+            let sym = after_at.split('(').next().unwrap_or_default();
+            if sym.starts_with("llvm.") || (link_live_rt && LIVE_DRIVER_RT_SYMS.contains(&sym)) {
                 let _ = writeln!(out, "{line}");
                 continue;
             }
@@ -739,32 +900,62 @@ fn emit_internalized_bundle_ir(out: &mut String, llvm_ir: &str, bundle_bytes: &[
                 "double" => "ret double 0.0",
                 _ => "ret ptr null",
             };
-            let _ = writeln!(out, "define internal {rest} {{ entry: {ret_body} }}");
+            let decl_no_attr = rest.trim_start_matches("noalias ").trim_start();
+            let _ = writeln!(out, "define internal {decl_no_attr} {{\n  {ret_body}\n}}");
         } else if let Some(rest) = line.strip_prefix("define ") {
             let _ = writeln!(out, "define internal {rest}");
         } else {
             let _ = writeln!(out, "{line}");
         }
     }
-    let arr_len = bundle_bytes.len().saturating_add(1);
-    let elems: Vec<String> = bundle_bytes
-        .iter()
-        .copied()
-        .chain(core::iter::once(0_u8))
-        .map(|b| format!("i8 {b}"))
-        .collect();
+
     let _ = writeln!(
         out,
-        "@ROOK_BUNDLE = private unnamed_addr constant [{arr_len} x i8] [{}], align 1",
-        elems.join(", ")
+        "%rook.kernel_desc = type {{ ptr, i64, ptr, i16, i64, i64 }}"
     );
+    let (arr_len, esc_bundle) = format_llvm_byte_string(bundle_bytes);
+    let _ = writeln!(
+        out,
+        "@ROOK_BUNDLE = private unnamed_addr constant [{arr_len} x i8] c\"{esc_bundle}\", align 1"
+    );
+
+    if kernels.is_empty() {
+        let _ = writeln!(
+            out,
+            "@ROOK_NATIVE_KERNELS = private unnamed_addr constant [1 x %rook.kernel_desc] zeroinitializer, align 8"
+        );
+        return 0;
+    }
+
+    let mut entries_ir = Vec::with_capacity(kernels.len());
+    for (idx, (r_name, llvm_sym, sig)) in kernels.iter().enumerate() {
+        let (sym_arr_len, sym_esc) = format_llvm_byte_string(r_name.as_bytes());
+        let _ = writeln!(
+            out,
+            "@ROOK_KSYM_{idx} = private unnamed_addr constant [{sym_arr_len} x i8] c\"{sym_esc}\", align 1"
+        );
+        let name_len = r_name.len();
+        let arity = u16::try_from(sig.params.len()).unwrap_or(u16::MAX);
+        let hash_i64 = sig.sig_hash().cast_signed();
+        entries_ir.push(format!(
+            "%rook.kernel_desc {{ ptr @ROOK_KSYM_{idx}, i64 {name_len}, ptr @{llvm_sym}, i16 {arity}, i64 {hash_i64}, i64 0 }}"
+        ));
+    }
+    let _ = writeln!(
+        out,
+        "@ROOK_NATIVE_KERNELS = private unnamed_addr constant [{} x %rook.kernel_desc] [{}], align 8",
+        kernels.len(),
+        entries_ir.join(", ")
+    );
+    kernels.len()
 }
 
-/// Builds a single-unit Unix (`Mach-O` / `ELF`) LLVM IR module embedding `@ROOK_BUNDLE` and in-process `@main`.
+/// Builds a single-unit Unix (`Mach-O` / `ELF`) LLVM IR module embedding `@ROOK_BUNDLE`,
+/// `@ROOK_NATIVE_KERNELS`, and in-process `@main`.
 ///
 /// # Arguments
 /// * `llvm_ir` - Emitted `.ll` module text.
-/// * `bundle_bytes` - Serialized `ROOKAOT\x01` bundle bytes.
+/// * `bundle_bytes` - Serialized `ROOKAOT` bundle bytes.
 /// * `link_dir` - Directory containing `librook_driver.{dylib,so}`.
 ///
 /// # Returns
@@ -777,16 +968,20 @@ pub fn build_self_contained_driver_ll(
 ) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "; rook-link-dir: {}", link_dir.display());
-    emit_internalized_bundle_ir(&mut out, llvm_ir, bundle_bytes);
+    let kernel_cnt = emit_internalized_bundle_ir(&mut out, llvm_ir, bundle_bytes, true);
     let _ = writeln!(
         out,
         "declare i32 @rook_driver_exec_bundle_c(ptr, i64, i32, ptr)"
+    );
+    let _ = writeln!(
+        out,
+        "declare i32 @rook_driver_exec_bundle_with_kernels_c(ptr, i64, ptr, i64, i32, ptr)"
     );
     let _ = writeln!(out, "define i32 @main(i32 %argc, ptr %argv) {{");
     let _ = writeln!(out, "entry:");
     let _ = writeln!(
         out,
-        "  %rc = call i32 @rook_driver_exec_bundle_c(ptr @ROOK_BUNDLE, i64 {}, i32 %argc, ptr %argv)",
+        "  %rc = call i32 @rook_driver_exec_bundle_with_kernels_c(ptr @ROOK_BUNDLE, i64 {}, ptr @ROOK_NATIVE_KERNELS, i64 {kernel_cnt}, i32 %argc, ptr %argv)",
         bundle_bytes.len()
     );
     let _ = writeln!(out, "  ret i32 %rc");
@@ -814,15 +1009,15 @@ fn format_utf16_global_ir(sym: &str, text: &str) -> String {
     format!("{sym} = private unnamed_addr constant [{len} x i16] [{csv}], align 2")
 }
 
-/// Builds a single-unit Windows `PE`/`COFF` LLVM IR module executing `@ROOK_BUNDLE` in-process via
-/// Win32 `LoadLibraryExW` + `GetProcAddress("rook_driver_exec_bundle_c")`.
+/// Builds a single-unit Windows `PE`/`COFF` LLVM IR module executing `@ROOK_BUNDLE` and
+/// `@ROOK_NATIVE_KERNELS` in-process via Win32 `LoadLibraryExW` + `GetProcAddress`.
 ///
 /// Eliminates `CreateProcessW` and `_pipe` overhead on Windows without requiring `rook_driver.dll`
 /// to reside in the output `.exe`'s directory or global `PATH`.
 ///
 /// # Arguments
 /// * `llvm_ir` - Emitted `.ll` module text.
-/// * `bundle_bytes` - Serialized `ROOKAOT\x01` bundle bytes.
+/// * `bundle_bytes` - Serialized `ROOKAOT` bundle bytes.
 /// * `link_dir` - Directory containing `rook_driver.dll`.
 ///
 /// # Returns
@@ -832,7 +1027,7 @@ pub fn build_pe_inproc_driver_ll(llvm_ir: &str, bundle_bytes: &[u8], link_dir: &
     let mut out = String::new();
     let dll_full = link_dir.join("rook_driver.dll");
     let _ = writeln!(out, "; rook-pe-dll: {}", dll_full.display());
-    emit_internalized_bundle_ir(&mut out, llvm_ir, bundle_bytes);
+    let kernel_cnt = emit_internalized_bundle_ir(&mut out, llvm_ir, bundle_bytes, false);
     let _ = writeln!(
         out,
         "{}",
@@ -845,7 +1040,7 @@ pub fn build_pe_inproc_driver_ll(llvm_ir: &str, bundle_bytes: &[u8], link_dir: &
     );
     let _ = writeln!(
         out,
-        "@ROOK_EXEC_SYM = private unnamed_addr constant [26 x i8] c\"rook_driver_exec_bundle_c\\00\", align 1"
+        "@ROOK_EXEC_SYM = private unnamed_addr constant [39 x i8] c\"rook_driver_exec_bundle_with_kernels_c\\00\", align 1"
     );
     let _ = writeln!(out, "declare dllimport ptr @LoadLibraryExW(ptr, ptr, i32)");
     let _ = writeln!(out, "declare dllimport ptr @GetProcAddress(ptr, ptr)");
@@ -883,7 +1078,7 @@ pub fn build_pe_inproc_driver_ll(llvm_ir: &str, bundle_bytes: &[u8], link_dir: &
     let _ = writeln!(out, "run_inproc:");
     let _ = writeln!(
         out,
-        "  %rc = call i32 %fn(ptr @ROOK_BUNDLE, i64 {}, i32 %argc, ptr %argv)",
+        "  %rc = call i32 %fn(ptr @ROOK_BUNDLE, i64 {}, ptr @ROOK_NATIVE_KERNELS, i64 {kernel_cnt}, i32 %argc, ptr %argv)",
         bundle_bytes.len()
     );
     let _ = writeln!(out, "  ret i32 %rc");

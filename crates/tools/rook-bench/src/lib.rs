@@ -32,7 +32,7 @@ pub mod types;
 pub use cli::parse_bench_cli;
 pub use compare::{
     benchmark_subprocess_env, collect_filtered_workloads, probe_official_r_version,
-    quote_hyperfine_path, run_comparative_benchmarks,
+    quote_hyperfine_path, run_comparative_benchmarks, verify_row_thresholds,
 };
 pub use json::{parse_hyperfine_json, parse_scaled_u64};
 pub use markdown::{
@@ -60,11 +60,11 @@ pub use release_markdown::{
 };
 pub use types::{
     BenchSubcommand, BenchmarkCliArgs, BenchmarkWorkloadRow, ByteCount, CompilerModeMetrics,
-    DurationMicros, EvalSessionMetrics, MeasuredRuns, NativeModeMetrics, OptimizationAuditReport,
-    PgoMergeArgs, PgoTrainArgs, ProcessExitStatus, RBaselinePolicy, RCompilerVersion,
-    ReleasePlatform, ReleaseReportArgs, ReleaseRunArgs, ReleaseTargetBenchmarkReport,
-    ReleaseTargetCompleteness, ReleaseWorkloadMetrics, SampleStats, TimingStats, WarmupRuns,
-    WorkloadStem,
+    DurationMicros, EvalSessionMetrics, GnuRRegressionPolicy, MeasuredRuns, NativeModeMetrics,
+    O3MonotonicityPolicy, OptimizationAuditReport, PgoMergeArgs, PgoTrainArgs, ProcessExitStatus,
+    RBaselinePolicy, RCompilerVersion, ReleasePlatform, ReleaseReportArgs, ReleaseRunArgs,
+    ReleaseTargetBenchmarkReport, ReleaseTargetCompleteness, ReleaseWorkloadMetrics, SampleStats,
+    TimingStats, WarmupRuns, WorkloadStem,
 };
 
 use rook_codegen::{

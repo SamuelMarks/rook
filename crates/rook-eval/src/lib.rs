@@ -12,12 +12,18 @@ pub mod arrays;
 pub mod builtins;
 /// Extended sequence, string, regex, NSE, environment, condition, and S4 builtins.
 pub mod builtins_ext;
-/// Deterministic binary codec (`ROOKAOT\x01`) for pre-lowered standalone AOT program bundles.
+/// Deterministic binary codec (`ROOKAOT\x02` / `ROOKAOT\x01`) for standalone and portable `.rookb` bundles.
 pub mod bundle;
+/// Deduplicated string-pool, varint, and `CompiledClosurePlan` bytecode serializer for `ROOKAOT\x02`.
+pub mod bundle_plan;
 /// Coercion hierarchy, `as.*` conversions, `c()`, and binary attribute propagation.
 pub mod coerce;
 /// Epoch-guarded register bytecode closure plans and indexed frame slots.
 pub mod fast_plan;
+/// Unboxed scalar (`f64`/`i32`) register inference, small-vector SROA, and scalar self-recursion.
+pub mod fast_scalar;
+/// Clean-room `.RookCall` foreign C-ABI marshaling bridge.
+pub mod ffi_eval;
 /// Exact R 4.x `print()`, `formatReal`, matrix/list/S4 display, and `deparse()`.
 pub mod format;
 /// Homoiconic lowering from `rook-ast::AstModule` into `RVal`.
@@ -38,7 +44,10 @@ use rook_error::RookResult;
 use value::{EvalFlow, EvalOutput, RVal, rt_err};
 use vm::Vm;
 
-pub use bundle::{AotBundle as PreloweredBundle, BUNDLE_MAGIC, OptLevelTag};
+pub use bundle::{
+    AotBundle as PreloweredBundle, BUNDLE_MAGIC, BUNDLE_MAGIC_V1, BUNDLE_MAGIC_V2, OptLevelTag,
+    precompile_bundle_closures,
+};
 
 /// Persistent R 4.x evaluation session maintaining `.GlobalEnv`, S3/S4 tables, and captured stdout.
 pub struct RSession {
@@ -85,6 +94,25 @@ impl RSession {
     pub fn eval_source(&mut self, file: FileId, source: &str) -> RookResult<EvalOutput> {
         let stmts = parse_and_lower_r(file, source)?;
         self.eval_statements(&stmts)
+    }
+
+    /// Registers a slice of validated AOT [`rook_rt::NativeKernelEntry`] descriptors before
+    /// executing a pre-lowered bundle.
+    ///
+    /// # Arguments
+    /// * `entries` - Validated native kernel descriptors.
+    pub fn register_native_kernels(&mut self, entries: &[rook_rt::NativeKernelEntry]) {
+        for entry in entries {
+            let _ = self.vm.register_native_kernel(entry.clone());
+        }
+    }
+
+    /// Registers a clean-room [`rook_rt::ForeignCallable`] entrypoint invokable via `.RookCall`.
+    ///
+    /// # Arguments
+    /// * `callable` - Foreign C-ABI callable descriptor.
+    pub fn register_foreign_callable(&mut self, callable: rook_rt::ForeignCallable) {
+        self.vm.register_foreign_callable(callable);
     }
 
     /// Deserializes a pre-lowered `ROOKAOT\x01` binary bundle and executes its statements in

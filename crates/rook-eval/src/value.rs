@@ -140,13 +140,78 @@ impl AtomicStorage {
     }
 }
 
-/// Reference-counted (`COW`) atomic vector pairing [`AtomicStorage`] with [`RAttrs`].
-#[derive(Debug, Clone, PartialEq)]
+/// Reference-counted (`COW`) atomic vector pairing [`AtomicStorage`] with [`RAttrs`] and `no_na` flag.
+#[derive(Debug, Clone)]
 pub struct VecBox {
     /// Typed element buffer.
     pub storage: AtomicStorage,
     /// Object attributes.
     pub attrs: RAttrs,
+    /// Cached guarantee that a `Double` buffer contains zero `NA_real_` (`1954`) lanes,
+    /// synchronized with [`rook_rt::VecFlags::no_na`].
+    pub all_finite_or_no_na: bool,
+}
+
+impl PartialEq for VecBox {
+    /// Compares `storage` and `attrs`, ignoring the cached `all_finite_or_no_na` fast-path hint.
+    ///
+    /// # Arguments
+    /// * `other` - Right-hand [`VecBox`].
+    ///
+    /// # Returns
+    /// `true` iff `storage` and `attrs` are equal.
+    fn eq(&self, other: &Self) -> bool {
+        self.storage == other.storage && self.attrs == other.attrs
+    }
+}
+
+impl VecBox {
+    /// Constructs a [`VecBox`] with `all_finite_or_no_na = false`.
+    ///
+    /// # Arguments
+    /// * `storage` - Atomic element payload.
+    /// * `attrs` - Object attributes.
+    ///
+    /// # Returns
+    /// Initialized [`VecBox`].
+    #[must_use]
+    pub const fn new(storage: AtomicStorage, attrs: RAttrs) -> Self {
+        Self {
+            storage,
+            attrs,
+            all_finite_or_no_na: false,
+        }
+    }
+
+    /// Constructs a [`VecBox`] with an explicit `all_finite_or_no_na` invariant flag.
+    ///
+    /// # Arguments
+    /// * `storage` - Atomic element payload.
+    /// * `attrs` - Object attributes.
+    /// * `all_finite_or_no_na` - Whether `storage` is proven free of `NA_real_` (`1954`).
+    ///
+    /// # Returns
+    /// Initialized [`VecBox`].
+    #[must_use]
+    pub const fn with_no_na(
+        storage: AtomicStorage,
+        attrs: RAttrs,
+        all_finite_or_no_na: bool,
+    ) -> Self {
+        Self {
+            storage,
+            attrs,
+            all_finite_or_no_na,
+        }
+    }
+
+    /// Synchronizes `self.all_finite_or_no_na` and `!self.attrs.class.is_none()` into a runtime [`rook_rt::VecHeader`].
+    ///
+    /// # Arguments
+    /// * `header` - Mutable `#[repr(C)]` [`rook_rt::VecHeader`] descriptor.
+    pub const fn sync_vec_header(&self, header: &mut rook_rt::VecHeader) {
+        header.flags = rook_rt::VecFlags::new(self.all_finite_or_no_na, self.attrs.class.is_some());
+    }
 }
 
 /// Reference-counted (`COW`) generic vector (`list`), `pairlist`, or `expression` vector.
@@ -388,7 +453,7 @@ impl RVal {
     /// Scalar [`RVal::Atomic`].
     #[must_use]
     pub fn scalar_dbl(v: RDouble) -> Self {
-        Self::dbl_vec(vec![v])
+        Self::dbl_vec_with_no_na(vec![v], !v.is_na_real())
     }
 
     /// Constructs a 1-element unattributed complex vector.
@@ -436,10 +501,11 @@ impl RVal {
     /// [`RVal::Atomic`] wrapping [`AtomicStorage::Raw`].
     #[must_use]
     pub fn raw_vec(v: Vec<u8>) -> Self {
-        Self::Atomic(Rc::new(VecBox {
-            storage: AtomicStorage::Raw(v),
-            attrs: RAttrs::default(),
-        }))
+        Self::Atomic(Rc::new(VecBox::with_no_na(
+            AtomicStorage::Raw(v),
+            RAttrs::default(),
+            true,
+        )))
     }
 
     /// Constructs an unattributed logical vector.
@@ -451,10 +517,10 @@ impl RVal {
     /// [`RVal::Atomic`] wrapping [`AtomicStorage::Logical`].
     #[must_use]
     pub fn lgl_vec(v: Vec<RLogical>) -> Self {
-        Self::Atomic(Rc::new(VecBox {
-            storage: AtomicStorage::Logical(v),
-            attrs: RAttrs::default(),
-        }))
+        Self::Atomic(Rc::new(VecBox::new(
+            AtomicStorage::Logical(v),
+            RAttrs::default(),
+        )))
     }
 
     /// Constructs an unattributed integer vector.
@@ -466,10 +532,10 @@ impl RVal {
     /// [`RVal::Atomic`] wrapping [`AtomicStorage::Integer`].
     #[must_use]
     pub fn int_vec(v: Vec<RInteger>) -> Self {
-        Self::Atomic(Rc::new(VecBox {
-            storage: AtomicStorage::Integer(v),
-            attrs: RAttrs::default(),
-        }))
+        Self::Atomic(Rc::new(VecBox::new(
+            AtomicStorage::Integer(v),
+            RAttrs::default(),
+        )))
     }
 
     /// Constructs an unattributed double vector.
@@ -481,10 +547,61 @@ impl RVal {
     /// [`RVal::Atomic`] wrapping [`AtomicStorage::Double`].
     #[must_use]
     pub fn dbl_vec(v: Vec<RDouble>) -> Self {
-        Self::Atomic(Rc::new(VecBox {
-            storage: AtomicStorage::Double(v),
-            attrs: RAttrs::default(),
-        }))
+        let no_na = v.len() <= 8 && v.iter().all(|d| !d.is_na_real());
+        Self::dbl_vec_with_no_na(v, no_na)
+    }
+
+    /// Constructs an unattributed `double` vector proven free of `NA_real_` (`1954`) lanes.
+    ///
+    /// # Arguments
+    /// * `v` - [`RDouble`] elements proven free of `NA_real_`.
+    ///
+    /// # Returns
+    /// [`RVal::Atomic`] with `all_finite_or_no_na = true`.
+    #[must_use]
+    pub fn dbl_vec_no_na(v: Vec<RDouble>) -> Self {
+        Self::dbl_vec_with_no_na(v, true)
+    }
+
+    /// Constructs an unattributed `double` vector with an explicit `no_na` invariant flag.
+    ///
+    /// # Arguments
+    /// * `v` - [`RDouble`] elements.
+    /// * `no_na` - Whether `v` is proven free of `NA_real_` (`1954`).
+    ///
+    /// # Returns
+    /// [`RVal::Atomic`].
+    #[must_use]
+    pub fn dbl_vec_with_no_na(v: Vec<RDouble>, no_na: bool) -> Self {
+        Self::Atomic(Rc::new(VecBox::with_no_na(
+            AtomicStorage::Double(v),
+            RAttrs::default(),
+            no_na,
+        )))
+    }
+
+    /// Returns `true` when `self` is an `AtomicStorage::Double` (or `CompactSeq(Double)`) proven free of `NA_real_`.
+    ///
+    /// # Returns
+    /// `true` when `NA_real_` (`1954`) cannot appear in `self`.
+    #[must_use]
+    pub fn is_no_na_dbl(&self) -> bool {
+        match self {
+            Self::Atomic(vb) => {
+                matches!(vb.storage, AtomicStorage::Double(_)) && vb.all_finite_or_no_na
+            }
+            Self::CompactSeq(_, CompactSeqMode::Double, _) => true,
+            Self::Null
+            | Self::MissingArg
+            | Self::Symbol(_)
+            | Self::CompactSeq(_, CompactSeqMode::Integer, _)
+            | Self::List(_)
+            | Self::Call(_)
+            | Self::Closure(_)
+            | Self::Builtin(_)
+            | Self::Env(_)
+            | Self::S4(_) => false,
+        }
     }
 
     /// Constructs an unattributed complex vector.
@@ -496,10 +613,10 @@ impl RVal {
     /// [`RVal::Atomic`] wrapping [`AtomicStorage::Complex`].
     #[must_use]
     pub fn cplx_vec(v: Vec<RComplex>) -> Self {
-        Self::Atomic(Rc::new(VecBox {
-            storage: AtomicStorage::Complex(v),
-            attrs: RAttrs::default(),
-        }))
+        Self::Atomic(Rc::new(VecBox::new(
+            AtomicStorage::Complex(v),
+            RAttrs::default(),
+        )))
     }
 
     /// Constructs an unattributed character vector.
@@ -511,10 +628,10 @@ impl RVal {
     /// [`RVal::Atomic`] wrapping [`AtomicStorage::Character`].
     #[must_use]
     pub fn chr_vec(v: Vec<Option<String>>) -> Self {
-        Self::Atomic(Rc::new(VecBox {
-            storage: AtomicStorage::Character(v),
-            attrs: RAttrs::default(),
-        }))
+        Self::Atomic(Rc::new(VecBox::new(
+            AtomicStorage::Character(v),
+            RAttrs::default(),
+        )))
     }
 
     /// Constructs an unattributed generic `list` (or named `list` when `names` is `Some`).
@@ -700,17 +817,16 @@ impl RVal {
         if let Self::CompactSeq(seq, mode, attrs) = self {
             let storage = materialize_compact_storage(seq, *mode)?;
             let cloned_attrs = (**attrs).clone();
-            *self = Self::Atomic(Rc::new(VecBox {
-                storage,
-                attrs: cloned_attrs,
-            }));
+            *self = Self::Atomic(Rc::new(VecBox::with_no_na(storage, cloned_attrs, true)));
         }
         match self {
             Self::Atomic(rc) => {
                 if Rc::strong_count(rc) > 1 {
                     *cow_copies = cow_copies.saturating_add(1);
                 }
-                Ok(Rc::make_mut(rc))
+                let vb = Rc::make_mut(rc);
+                vb.all_finite_or_no_na = false;
+                Ok(vb)
             }
             Self::Null
             | Self::MissingArg

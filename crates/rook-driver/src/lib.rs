@@ -145,7 +145,30 @@ pub fn exec_bundle_status(
     out_writer: &mut dyn Write,
     err_writer: &mut dyn Write,
 ) -> i32 {
+    exec_bundle_with_kernels_status(bundle_bytes, &[], trailing_args, out_writer, err_writer)
+}
+
+/// Executes an in-memory `ROOKAOT` bundle with registered `@ROOK_NATIVE_KERNELS` descriptors and
+/// returns a C exit status (`0` or `1`).
+///
+/// # Arguments
+/// * `bundle_bytes` - Serialized `ROOKAOT` program bundle slice.
+/// * `kernels` - Validated [`rook_rt::NativeKernelEntry`] slice.
+/// * `trailing_args` - Command-line arguments following `argv[0]`.
+/// * `out_writer` - Destination standard output stream.
+/// * `err_writer` - Destination standard error stream.
+///
+/// # Returns
+/// `0` on clean execution, or `1` if bundle decoding, evaluation, or output writing fails.
+pub fn exec_bundle_with_kernels_status(
+    bundle_bytes: &[u8],
+    kernels: &[rook_rt::NativeKernelEntry],
+    trailing_args: Vec<String>,
+    out_writer: &mut dyn Write,
+    err_writer: &mut dyn Write,
+) -> i32 {
     let mut session = rook_eval::RSession::new(trailing_args);
+    session.register_native_kernels(kernels);
     let res = session.eval_prelowered_bundle(bundle_bytes).and_then(|_| {
         let stdout = session.take_stdout();
         out_writer
@@ -183,12 +206,64 @@ pub unsafe extern "C" fn rook_driver_exec_bundle_c(
     arg_count: i32,
     arg_ptrs: *const *const core::ffi::c_char,
 ) -> i32 {
+    // SAFETY: Caller upholds `bundle_ptr` and `arg_ptrs` invariants; `kernels_ptr` is null/empty.
+    unsafe {
+        rook_driver_exec_bundle_with_kernels_c(
+            bundle_ptr,
+            bundle_len,
+            core::ptr::null(),
+            0,
+            arg_count,
+            arg_ptrs,
+        )
+    }
+}
+
+/// C-ABI entrypoint executing an embedded `ROOKAOT` bundle and `@ROOK_NATIVE_KERNELS` table directly in-process.
+///
+/// # Arguments
+/// * `bundle_ptr` - Pointer to `bundle_len` bytes of an embedded `ROOKAOT` bundle.
+/// * `bundle_len` - Byte length of `bundle_ptr`.
+/// * `kernels_ptr` - Pointer to `kernels_len` [`rook_rt::NativeKernelDescriptor`] entries.
+/// * `kernels_len` - Count of descriptors in `kernels_ptr`.
+/// * `arg_count` - Process argument count (`>= 0`).
+/// * `arg_ptrs` - Process argument vector of `arg_count` NUL-terminated C string pointers.
+///
+/// # Returns
+/// Process exit status (`0` on success, `1` on runtime or I/O failure).
+///
+/// # Safety
+/// When `bundle_len > 0` and `!bundle_ptr.is_null()`, `bundle_ptr` must reference `bundle_len`
+/// initialized readable bytes. When `kernels_len > 0` and `!kernels_ptr.is_null()`, `kernels_ptr`
+/// must reference `kernels_len` initialized [`rook_rt::NativeKernelDescriptor`]s with valid UTF-8
+/// symbol slices. When `arg_count > 1` and `!arg_ptrs.is_null()`, `arg_ptrs` must reference
+/// `arg_count` initialized pointers whose non-null elements point to valid C strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rook_driver_exec_bundle_with_kernels_c(
+    bundle_ptr: *const u8,
+    bundle_len: usize,
+    kernels_ptr: *const rook_rt::NativeKernelDescriptor,
+    kernels_len: usize,
+    arg_count: i32,
+    arg_ptrs: *const *const core::ffi::c_char,
+) -> i32 {
     let bundle_bytes: &[u8] = if bundle_len == 0 || bundle_ptr.is_null() {
         &[]
     } else {
         // SAFETY: Caller guarantees `bundle_ptr` points to `bundle_len` readable bytes.
         unsafe { core::slice::from_raw_parts(bundle_ptr, bundle_len) }
     };
+    let mut kernels = Vec::new();
+    if kernels_len > 0 && !kernels_ptr.is_null() {
+        // SAFETY: Caller guarantees `kernels_ptr` points to `kernels_len` valid descriptors.
+        let raw_descs = unsafe { core::slice::from_raw_parts(kernels_ptr, kernels_len) };
+        for &desc in raw_descs {
+            // SAFETY: Descriptor symbol pointer/length preconditions upheld by caller.
+            if let Some(entry) = unsafe { desc.to_owned_entry() } {
+                kernels.push(entry);
+            }
+        }
+    }
     let count = usize::try_from(arg_count).unwrap_or(0);
     let mut trailing_args = Vec::new();
     if !arg_ptrs.is_null() && count > 1 {
@@ -204,5 +279,89 @@ pub unsafe extern "C" fn rook_driver_exec_bundle_c(
     }
     let mut stdout = std::io::stdout().lock();
     let mut stderr = std::io::stderr().lock();
-    exec_bundle_status(bundle_bytes, trailing_args, &mut stdout, &mut stderr)
+    exec_bundle_with_kernels_status(
+        bundle_bytes,
+        &kernels,
+        trailing_args,
+        &mut stdout,
+        &mut stderr,
+    )
+}
+
+/// Exported `extern "C"` `@rook_rt_alloc_vec` symbol resolved by standalone AOT binaries.
+///
+/// # Arguments
+/// * `len` - Logical element count.
+/// * `elem_code` - Element kind code.
+/// * `no_na` - Proven `no_na` flag.
+///
+/// # Returns
+/// 8-byte-aligned tracked data buffer pointer.
+#[unsafe(no_mangle)]
+pub extern "C" fn rook_rt_alloc_vec(len: i64, elem_code: i32, no_na: bool) -> *mut u8 {
+    rook_rt::abi::rook_rt_alloc_vec(len, elem_code, no_na)
+}
+
+/// Exported `extern "C"` `@rook_rt_buf_len` symbol resolved by standalone AOT binaries.
+///
+/// # Arguments
+/// * `ptr` - Data buffer pointer.
+///
+/// # Returns
+/// Logical element count (`0` if null/unknown).
+#[unsafe(no_mangle)]
+pub extern "C" fn rook_rt_buf_len(ptr: *mut u8) -> i64 {
+    rook_rt::abi::rook_rt_buf_len(ptr)
+}
+
+/// Exported `extern "C"` `@rook_rt_fill_zero` symbol resolved by standalone AOT binaries.
+///
+/// # Arguments
+/// * `ptr` - Data buffer pointer.
+#[unsafe(no_mangle)]
+pub extern "C" fn rook_rt_fill_zero(ptr: *mut u8) {
+    rook_rt::abi::rook_rt_fill_zero(ptr);
+}
+
+/// Exported `extern "C"` `@rook_rt_retain` symbol resolved by standalone AOT binaries.
+///
+/// # Arguments
+/// * `ptr` - Data buffer pointer.
+#[unsafe(no_mangle)]
+pub extern "C" fn rook_rt_retain(ptr: *mut u8) {
+    rook_rt::abi::rook_rt_retain(ptr);
+}
+
+/// Exported `extern "C"` `@rook_rt_release` symbol resolved by standalone AOT binaries.
+///
+/// # Arguments
+/// * `ptr` - Data buffer pointer.
+#[unsafe(no_mangle)]
+pub extern "C" fn rook_rt_release(ptr: *mut u8) {
+    rook_rt::abi::rook_rt_release(ptr);
+}
+
+/// Exported `extern "C"` `@rook_rt_ensure_unique` symbol resolved by standalone AOT binaries.
+///
+/// # Arguments
+/// * `ptr` - Data buffer pointer.
+///
+/// # Returns
+/// Uniquely owned data buffer pointer.
+#[unsafe(no_mangle)]
+pub extern "C" fn rook_rt_ensure_unique(ptr: *mut u8) -> *mut u8 {
+    rook_rt::abi::rook_rt_ensure_unique(ptr)
+}
+
+/// Exported `extern "C"` `@rook_rt_matmul_blas` symbol resolved by standalone AOT binaries.
+///
+/// # Arguments
+/// * `lhs` - Left square matrix buffer pointer.
+/// * `rhs` - Right square matrix buffer pointer.
+///
+/// # Returns
+/// Product matrix buffer pointer.
+#[unsafe(no_mangle)]
+pub extern "C" fn rook_rt_matmul_blas(lhs: *mut u8, rhs: *mut u8) -> *mut u8 {
+    rook_rt::abi::rook_rt_matmul_blas(lhs, rhs)
 }

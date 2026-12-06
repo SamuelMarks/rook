@@ -885,6 +885,7 @@ fn builtins_ext_arrays_oop_and_vm_cover_all_branches() -> RookResult<()> {
     let _ = VecBox {
         storage: AtomicStorage::Raw(Vec::new()),
         attrs: RAttrs::default(),
+        all_finite_or_no_na: false,
     };
     let _ = ListBox {
         elems: Vec::new(),
@@ -1874,6 +1875,7 @@ fn exhaust_all_remaining_eval_branches() -> RookResult<()> {
             dim: Some(vec![2, 2]),
             ..RAttrs::default()
         },
+        all_finite_or_no_na: false,
     }));
     let ok_mat = RVal::Atomic(Rc::new(VecBox {
         storage: AtomicStorage::Double(vec![RDouble::ONE; 4]),
@@ -1881,6 +1883,7 @@ fn exhaust_all_remaining_eval_branches() -> RookResult<()> {
             dim: Some(vec![2, 2]),
             ..RAttrs::default()
         },
+        all_finite_or_no_na: false,
     }));
     ensure(
         rook_eval::arrays::eval_matmul_r(&bad_mat, &ok_mat, &mut warns).is_err(),
@@ -1917,6 +1920,7 @@ fn exhaust_all_remaining_eval_branches() -> RookResult<()> {
                 class: Some(Vec::new()),
                 ..RAttrs::default()
             },
+            all_finite_or_no_na: false,
         })),
     );
     s.vm.set_var(
@@ -2820,4 +2824,425 @@ fn exhaust_all_remaining_eval_branches() -> RookResult<()> {
     )?;
 
     Ok(())
+}
+
+/// Verifies `Vm` environment/promise free-list pools, `FastExecStack` pool cap, `recycle_ephemeral_env`,
+/// `max_recursion_depth`, and mark-sweep `collect_garbage` across every root and `RVal` arm.
+#[test]
+fn env_and_promise_gc_pool_and_stack_limits_cover_all_branches() -> RookResult<()> {
+    let mut s = RSession::default();
+
+    // 1. `recycle_ephemeral_env` guard branches (root env ignored + idempotent double-recycle)
+    s.vm.recycle_ephemeral_env(Vm::GLOBAL_ENV);
+    let tmp_eid = s.vm.alloc_env(Some(Vm::GLOBAL_ENV));
+    s.vm.recycle_ephemeral_env(tmp_eid);
+    s.vm.recycle_ephemeral_env(tmp_eid);
+    let reused_eid = s.vm.alloc_env(Some(Vm::GLOBAL_ENV));
+    ensure(
+        reused_eid == tmp_eid,
+        "alloc_env reuses recycled free_env_ids slot",
+    )?;
+
+    // 2. `FastExecStack` pool cap (`MAX_POOLED_FAST_STACKS = 8` -> depth 12 exceeds pool!)
+    let _ = s.eval_source(
+        FileId::MIN,
+        r#"
+        nest_a <- function(n) if (n <= 0L) 1L else nest_b(n - 1L) + 1L
+        nest_b <- function(n) if (n <= 0L) 1L else nest_a(n - 1L) + 1L
+        print(nest_a(12L) == 13L)
+    "#,
+    )?;
+    ensure(
+        s.take_stdout().contains("TRUE"),
+        "nested fast stacks exceed pool cap cleanly",
+    )?;
+
+    // 3. Dynamic closure `max_recursion_depth` overflow in `bind_and_exec_closure`
+    let mut s_lim = RSession::default();
+    s_lim.vm.set_max_recursion_depth(8);
+    let dyn_err = s_lim.eval_source(
+        FileId::MIN,
+        "dyn_inf <- function(n, ...) dyn_inf(n + 1L) + 1L; dyn_inf(1L)",
+    );
+    ensure(
+        matches!(dyn_err, Err(RookError::RecursionDepthExceeded { .. })),
+        "dynamic closure recursion enforces max_recursion_depth",
+    )?;
+
+    // 4. Mark-sweep `collect_garbage` across all roots, flows, promises, S3/S4 tables, and `RVal` children
+    let mut s_gc = RSession::default();
+    s_gc.vm.set_next_gc_threshold(4);
+    let _ = s_gc.eval_source(
+        FileId::MIN,
+        r#"
+        setClass("GcPt", slots = c(x = "numeric"))
+        setGeneric("gc_s4_gen", function(obj) standardGeneric("gc_s4_gen"))
+        setMethod("gc_s4_gen", "GcPt", function(obj) obj@x)
+        gc_s3_gen <- function(x) UseMethod("gc_s3_gen")
+        gc_s3_impl <- function(x) {
+            # Active S3 frame on `call_stack` during GC!
+            inner_dyn <- function(a = 1L, ...) a
+            inner_dyn()
+        }
+        registerS3method("gc_s3_gen", "gc_k", gc_s3_impl)
+
+        # Lexical closure factory: captured env survives GC while uncaptured frames sweep!
+        make_adder <- function(k) function(v) v + k
+        add10 <- make_adder(10L)
+
+        # Exercise `flow_may_retain_env` return variants on `EligibleFastPlan` closures forced into `bind_and_exec_closure` via non-eager call arg `c(1L)`!
+        ret_null <- function(x) NULL
+        ret_sym <- function(x) quote(abc)
+        ret_bi <- function(x) sum
+        ret_attr_vec <- function(x) structure(1L, custom_k = 9L)
+        ret_attr_seq <- function(x) structure(1:4, custom_k = 9L)
+        ret_env <- function(x) new.env()
+        ret_s4 <- function(x) new("GcPt", x = 3.0)
+        invisible(ret_null(c(1L)))
+        invisible(ret_sym(c(1L)))
+        invisible(ret_bi(c(1L)))
+        v_av <- ret_attr_vec(c(1L))
+        v_as <- ret_attr_seq(c(1L))
+        v_ev <- ret_env(c(1L))
+        v_s4 <- ret_s4(c(1L))
+        v_al <- structure(list(1L), custom_k = 9L)
+        v_ac <- structure(quote(f(1L)), custom_k = 9L)
+        invisible(gc_s4_gen(v_s4))
+
+        # Dots (shared twice so `mark_prom` hits already-marked branch!), Missing, Unevaluated & Evaluated Promises
+        dots_fwd <- function(...) list(environment(), (function(...) environment())(...))
+        kept_dots <- dots_fwd(10L + 1L, 20L + 2L)
+        dots_holder <- function(m_arg, p_eval, p_uneval, ...) {
+            invisible(p_eval)
+            environment()
+        }
+        kept_env <- dots_holder(, 1L + 2L, 3L + 4L, 5L, 6L)
+    "#,
+    )?;
+
+    // Trigger GC with active S3 frame, Exiting handler, Calling handler, RestartEntry, UnderEvaluation promise, AND ExitingCatch / RestartJump flow roots!
+    s_gc.vm.set_next_gc_threshold(4);
+    let _ = s_gc.eval_source(
+        FileId::MIN,
+        r#"
+        force_under_eval <- function(p) p
+        tryCatch(
+            withCallingHandlers(
+                withRestarts(
+                    force_under_eval(gc_s3_gen(structure(1L, class = "gc_k"))),
+                    gc_rst = function(z) z
+                ),
+                warning = function(w) NULL
+            ),
+            error = function(e) 0L
+        )
+    "#,
+    )?;
+    s_gc.vm.set_next_gc_threshold(4);
+    let _ = s_gc.eval_source(
+        FileId::MIN,
+        r#"
+        withRestarts(
+            {
+                jmp_fn <- function(x) {
+                    e_a <- new.env(); e_b <- new.env(); e_c <- new.env(); e_d <- new.env()
+                    invokeRestart("gc_rst2", 42L)
+                }
+                jmp_fn(c(1L))
+            },
+            gc_rst2 = function(z) z
+        )
+    "#,
+    )?;
+    s_gc.vm.set_next_gc_threshold(4);
+    let _ = s_gc.eval_source(
+        FileId::MIN,
+        r#"
+        tryCatch(
+            {
+                throw_in_dyn <- function(x) {
+                    e_a <- new.env(); e_b <- new.env(); e_c <- new.env(); e_d <- new.env()
+                    stop("boom_gc")
+                }
+                throw_in_dyn(c(1L))
+            },
+            error = function(e) 99L
+        )
+    "#,
+    )?;
+
+    // Uncaught error during GC (`EvalFlow::Error` arm in `collect_flow_roots`)
+    s_gc.vm.set_next_gc_threshold(4);
+    let _ = s_gc.eval_source(
+        FileId::MIN,
+        r#"
+        uncaught_gc <- function(x) {
+            on.exit(1L)
+            e1 <- new.env(); e2 <- new.env(); e3 <- new.env(); e4 <- new.env()
+            stop("uncaught_gc_err")
+        }
+        uncaught_gc(c(1L))
+    "#,
+    );
+
+    // Trigger `maybe_collect_garbage_with_fast_stack` directly with BOTH `Null` and non-`Null` (`10L`) `virt_regs`!
+    s_gc.vm.set_next_gc_threshold(4);
+    let _ = s_gc.eval_source(
+        FileId::MIN,
+        r#"
+        fp_with_gc <- function(n) {
+            mk <- new.env
+            10L + {
+                e1 <- mk(parent = mk())
+                e2 <- mk(parent = mk())
+                1L
+            }
+        }
+        r_fpgc <- fp_with_gc(1L)
+        print(add10(5L) == 15L && r_fpgc == 11L)
+    "#,
+    )?;
+    ensure(
+        s_gc.take_stdout().contains("TRUE") && s_gc.vm.gc_collections() >= 2,
+        "mark-sweep GC preserved live closures/envs while collecting dead frames and promises",
+    )?;
+
+    // Also trigger `should_collect_garbage` specifically via `live_proms >= next_gc_threshold` while `live_envs < next_gc_threshold`!
+    s_gc.vm.collect_garbage(&[]);
+    let env_count = s_gc.vm.envs.len();
+    s_gc.vm.set_next_gc_threshold(env_count.saturating_add(50));
+    let _ = s_gc.eval_source(
+        FileId::MIN,
+        r#"
+        many_proms <- function(...) ...length()
+        for (i in 1:20) {
+            invisible(many_proms(a + 1L, b + 1L, c + 1L, d + 1L, e + 1L))
+        }
+    "#,
+    )?;
+    Ok(())
+}
+
+/// Verifies Phase 3 `sort`, `order` (including `na.last`, `CompactSeq`, and multi-key), `match`,
+/// `%in%`, `unique`, `duplicated`, `anyDuplicated`, `tabulate`, and `CompactSeq` / `%%` / `math` fast paths.
+#[test]
+fn phase3_radix_sort_order_hash_match_and_tabulate_cover_all_branches() -> RookResult<()> {
+    let mut s = RSession::default();
+    let i64_seq = RVal::CompactSeq(
+        CompactSeqDesc::colon(3_000_000_000, 3_000_000_002)?,
+        CompactSeqMode::Double,
+        Rc::new(RAttrs::default()),
+    );
+    let astro_seq = RVal::CompactSeq(
+        CompactSeqDesc::colon(1, 5_000_000_000)?,
+        CompactSeqMode::Double,
+        Rc::new(RAttrs::default()),
+    );
+    s.vm.set_var(Vm::GLOBAL_ENV, "i64_seq_p3".to_owned(), i64_seq);
+    s.vm.set_var(Vm::GLOBAL_ENV, "astro_p3".to_owned(), astro_seq);
+
+    let _ = s.eval_source(
+        FileId::MIN,
+        r#"
+        # 1. `as.integer` CompactSeq fast path + `CompactSeq * scalar` + `%%` + `eval_math_unary*`
+        r_asi_ok <- as.integer(1L:5L)
+        r_cs_mul <- (1L:4L) * 2.0
+        r_cs_named <- structure(1L:3L, names = c("a", "b", "c")) * 2.0
+        r_mod_u <- c(5.0, 7.0) %% NA_real_
+        r_mod_warn <- suppressWarnings(c(5.0, 7.0) %% 0.0)
+        v_sh <- c(5.0, 7.0); v_sh2 <- v_sh; r_mod_shv <- v_sh %% 2.0
+        s_sh <- 5.0; s_sh2 <- s_sh
+        r_mod_shs1 <- s_sh %% NA_real_
+        r_mod_shs2 <- suppressWarnings(s_sh %% 0.0)
+        r_math_nan_u <- sqrt(c(4.0, NaN, NA_real_))
+        r_math_nan_w <- suppressWarnings(sqrt(c(-1.0, 4.0)))
+        r_math_nan_s <- sqrt(structure(NaN, k = 1L))
+
+        # 2. `sort` across NULL, CompactSeq, unattributed Int/Dbl, Logical, Character, and attributed vectors
+        invisible(sort(NULL))
+        invisible(sort(1L:5L))
+        invisible(sort(1L:1L))
+        invisible(sort(1L:5L, decreasing = TRUE))
+        invisible(sort(5L:1L, decreasing = TRUE))
+        invisible(sort(5L:1L, decreasing = FALSE))
+        invisible(sort(structure(3L:1L, names = c("c", "b", "a"))))
+        invisible(sort(c(3L, NA_integer_, 1L), na.last = NA))
+        invisible(sort(c(3L, NA_integer_, 1L), na.last = TRUE))
+        invisible(sort(c(3L, NA_integer_, 1L), na.last = FALSE))
+        invisible(sort(c(3.0, NA_real_, 1.0), decreasing = TRUE, na.last = TRUE))
+        invisible(sort(c(TRUE, FALSE, NA), na.last = FALSE))
+        invisible(sort(c("b", NA_character_, "a"), na.last = NA))
+        invisible(sort(c("b", NA_character_, "a"), na.last = TRUE))
+        invisible(sort(c("b", NA_character_, "a"), decreasing = TRUE, na.last = FALSE))
+        invisible(sort(c(b = 2L, a = 1L)))
+
+        # 3. `order` single-key and multi-key across all NA & direction modes
+        invisible(order())
+        invisible(order(NULL))
+        invisible(order(1L:5L, method = "radix"))
+        invisible(order(1L:5L, decreasing = TRUE))
+        invisible(order(5L:1L, decreasing = TRUE))
+        invisible(order(5L:1L, decreasing = FALSE))
+        invisible(order(c(3L, 1L, NA_integer_), na.last = NA))
+        invisible(order(c(TRUE, FALSE)))
+        invisible(order(c(3.0, 1.0, NA_real_), na.last = FALSE))
+        suppressWarnings(invisible(order(c(2+0i, 1+0i))))
+        invisible(order(c("b", NA_character_, "a"), na.last = NA))
+        invisible(order(c("b", NA_character_, "a"), na.last = TRUE))
+        invisible(order(c("b", NA_character_, "a"), decreasing = TRUE, na.last = FALSE))
+
+        k_num <- c(2.0, 1.0, NA_real_, 1.0, NA_real_)
+        k_chr <- c("b", NA_character_, "a", "a", NA_character_)
+        invisible(order(k_num, k_chr, na.last = NA))
+        invisible(order(k_num, k_chr, na.last = TRUE))
+        invisible(order(k_num, k_chr, decreasing = TRUE, na.last = FALSE))
+        invisible(order(c("x", NA_character_, "x"), c(2.0, 1.0, 2.0), na.last = TRUE))
+        invisible(order(c("x", NA_character_, "x"), c(2.0, 1.0, 2.0), na.last = FALSE))
+        invisible(order(c("a", "a", "b")))
+        invisible(order(c("a", "b"), c(1, 2), decreasing = TRUE))
+        invisible(order(c(NA_character_, NA_character_), c(2, 1), na.last = TRUE))
+        invisible(order(c(1.0, NA_real_), c(2.0, 2.0), na.last = FALSE))
+        invisible(order(c(NA_real_, 1.0), c(2.0, 2.0), na.last = FALSE))
+        invisible(c(NA_real_, 5.0) %% 2.0)
+
+        # 4. `unique`, `duplicated`, `anyDuplicated` across CompactSeq, Int, Dbl, Chr, Lgl, Raw, Complex, List, and attributed
+        invisible(anyDuplicated(1L:5L))
+        invisible(duplicated(1L:5L))
+        invisible(unique(1L:5L))
+        for (vec in list(
+            c(1L, 2L, 1L),
+            c(1.0, 2.0, 1.0),
+            c("a", "b", "a"),
+            c(TRUE, FALSE, NA, TRUE),
+            as.raw(c(1L, 2L, 1L)),
+            c(1+2i, 3+4i, 1+2i),
+            c(1+2i, 3+4i),
+            list(1L, 2L, 1L),
+            c(a = 1L, b = 1L, c = 2L)
+        )) {
+            invisible(anyDuplicated(vec))
+            invisible(duplicated(vec))
+            invisible(unique(vec))
+        }
+
+        # 5. `match`, `%in%`, and `tabulate`
+        invisible(match(c(2L, 9L), 1L:5L))
+        invisible(c(2L, 9L) %in% (1L:5L))
+        invisible(match(c(TRUE, FALSE), c(0L, 1L)))
+        invisible(c(1L, 2L) %in% c(TRUE, FALSE))
+        invisible(match(c("a", "b"), c("b", "a")))
+        invisible(c("a", "z") %in% c("a", "b"))
+        invisible(match(1L, c("1", "2")))
+        invisible(match(c("1", "2"), 1L))
+        invisible(match(1L:2L, c("1", "2")))
+        invisible(match(c("1", "2"), 1L:2L))
+        invisible(match(c(1.5, 2.5), c(2.5, 1.5)))
+        invisible(c(1.5, 9.5) %in% c(1.5, 2.5))
+        invisible(match(1L, c(1.0, 2.0)))
+        invisible(match(c(1.0, 2.0), 1L))
+        t1 <- tabulate(c(2L, 3L, 3L, 5L, 0L, NA_integer_))
+        t2 <- tabulate(c(1L, 4L), nbins = 3L)
+        print(identical(t1, c(0L, 1L, 2L, 0L, 1L)) && identical(t2, c(1L, 0L, 0L)))
+    "#,
+    )?;
+    ensure(s.take_stdout().contains("TRUE"), "tabulate parity")?;
+
+    for bad in [
+        "as.integer(i64_seq_p3)",
+        "sort(1L:3L, decreasing = NA)",
+        "sort(1L:3L, na.last = c(TRUE, FALSE))",
+        "sort(1L:3L, na.last = sum)",
+        "order(1L:3L, decreasing = NA)",
+        "order(1L:3L, na.last = c(TRUE, FALSE))",
+        "order(astro_p3)",
+        "order(c(1L, 2L), c(1L, 2L, 3L))",
+        "order(sum, 1L)",
+        "order(c('a', 'b'), sum)",
+        "order(1L:2L, astro_p3)",
+        "duplicated(astro_p3)",
+        "unique(c(a = 1L), extra_unused_err = 1L)",
+        "match(1L, astro_p3)",
+        "match(astro_p3, 1L)",
+        "match('a', sum)",
+        "match(sum, 'a')",
+        "match('a', astro_p3)",
+        "match(astro_p3, 'a')",
+        "match(1.5, astro_p3)",
+        "match(astro_p3, 1.5)",
+        "tabulate(1L, nbins = -1L)",
+        "tabulate(sum)",
+        "qr.R(1L)",
+        "qr.R(list(bad = 1L))",
+        "qr.R(list(qr = sum))",
+        "qr.Q(list(1L))",
+        "qr.Q(list(qr = matrix(1.0, 1L, 1L)))",
+        "qr.Q(list(qr = sum, qraux = 1.0))",
+        "qr.Q(list(qr = matrix(1.0, 1L, 1L), qraux = sum))",
+        "qr.Q(list(qr = matrix(1.0, 2L, 2L), qraux = 1.0))",
+    ] {
+        let _ = s.eval_source(FileId::MIN, bad);
+    }
+    let _ = s.eval_source(
+        FileId::MIN,
+        "m_tag <- matrix(data = c(1.0, 2.0, 3.0, 4.0), nrow = 2L, ncol = 2L); m_emp <- matrix()",
+    )?;
+
+    // Generational `EnvGenId` & `PromiseGenId` ABA-reclamation handles (`0.2`)
+    let mut gvm = Vm::default();
+    ensure(
+        gvm.env_gen_id(999_999).is_none() && gvm.promise_gen_id(999_999).is_none(),
+        "out-of-bounds generational handles return None",
+    )?;
+    let e_slot = gvm.alloc_env(Some(Vm::GLOBAL_ENV));
+    let eg0 = gvm
+        .env_gen_id(e_slot)
+        .unwrap_or(rook_eval::vm::EnvGenId::new(0, 99));
+    ensure(
+        gvm.resolve_env_gen(eg0).is_some(),
+        "live EnvGenId gen 0 resolves",
+    )?;
+    gvm.recycle_ephemeral_env(e_slot);
+    ensure(
+        gvm.env_gen_id(e_slot).is_none() && gvm.resolve_env_gen(eg0).is_none(),
+        "recycled EnvGenId rejected",
+    )?;
+    let e_reused = gvm.alloc_env(Some(Vm::GLOBAL_ENV));
+    let eg1 = gvm
+        .env_gen_id(e_reused)
+        .unwrap_or(rook_eval::vm::EnvGenId::new(0, 0));
+    ensure(
+        e_reused == e_slot
+            && eg1.generation == 1
+            && gvm.resolve_env_gen(eg0).is_none()
+            && gvm.resolve_env_gen(eg1).is_some(),
+        "ABA EnvGenId stale generation rejected",
+    )?;
+
+    let p_slot = gvm.alloc_promise(RVal::Null, Vm::GLOBAL_ENV);
+    let pg0 = gvm
+        .promise_gen_id(p_slot)
+        .unwrap_or(rook_eval::vm::PromiseGenId::new(0, 99));
+    ensure(
+        gvm.resolve_promise_gen(pg0).is_some(),
+        "live PromiseGenId gen 0 resolves",
+    )?;
+    gvm.collect_garbage(&[]);
+    ensure(
+        gvm.env_gen_id(e_reused).is_none()
+            && gvm.resolve_env_gen(eg1).is_none()
+            && gvm.promise_gen_id(p_slot).is_none()
+            && gvm.resolve_promise_gen(pg0).is_none(),
+        "swept EnvGenId and PromiseGenId rejected",
+    )?;
+    let p_reused = gvm.alloc_promise(RVal::Null, Vm::GLOBAL_ENV);
+    let pg1 = gvm
+        .promise_gen_id(p_reused)
+        .unwrap_or(rook_eval::vm::PromiseGenId::new(0, 0));
+    ensure(
+        p_reused == p_slot
+            && pg1.generation == 1
+            && gvm.resolve_promise_gen(pg0).is_none()
+            && gvm.resolve_promise_gen(pg1).is_some(),
+        "ABA PromiseGenId stale generation rejected",
+    )
 }
