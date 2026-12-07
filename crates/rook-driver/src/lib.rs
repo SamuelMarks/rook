@@ -199,7 +199,8 @@ pub fn exec_bundle_with_kernels_status(
 /// When `bundle_len > 0` and `!bundle_ptr.is_null()`, `bundle_ptr` must reference `bundle_len`
 /// initialized readable bytes. When `arg_count > 1` and `!arg_ptrs.is_null()`, `arg_ptrs` must
 /// reference `arg_count` initialized pointers whose non-null elements point to valid C strings.
-#[unsafe(no_mangle)]
+#[must_use]
+#[cfg_attr(not(test), unsafe(no_mangle))]
 pub unsafe extern "C" fn rook_driver_exec_bundle_c(
     bundle_ptr: *const u8,
     bundle_len: usize,
@@ -238,7 +239,8 @@ pub unsafe extern "C" fn rook_driver_exec_bundle_c(
 /// must reference `kernels_len` initialized [`rook_rt::NativeKernelDescriptor`]s with valid UTF-8
 /// symbol slices. When `arg_count > 1` and `!arg_ptrs.is_null()`, `arg_ptrs` must reference
 /// `arg_count` initialized pointers whose non-null elements point to valid C strings.
-#[unsafe(no_mangle)]
+#[must_use]
+#[cfg_attr(not(test), unsafe(no_mangle))]
 pub unsafe extern "C" fn rook_driver_exec_bundle_with_kernels_c(
     bundle_ptr: *const u8,
     bundle_len: usize,
@@ -297,7 +299,8 @@ pub unsafe extern "C" fn rook_driver_exec_bundle_with_kernels_c(
 ///
 /// # Returns
 /// 8-byte-aligned tracked data buffer pointer.
-#[unsafe(no_mangle)]
+#[must_use]
+#[cfg_attr(not(test), unsafe(no_mangle))]
 pub extern "C" fn rook_rt_alloc_vec(len: i64, elem_code: i32, no_na: bool) -> *mut u8 {
     rook_rt::abi::rook_rt_alloc_vec(len, elem_code, no_na)
 }
@@ -309,7 +312,8 @@ pub extern "C" fn rook_rt_alloc_vec(len: i64, elem_code: i32, no_na: bool) -> *m
 ///
 /// # Returns
 /// Logical element count (`0` if null/unknown).
-#[unsafe(no_mangle)]
+#[must_use]
+#[cfg_attr(not(test), unsafe(no_mangle))]
 pub extern "C" fn rook_rt_buf_len(ptr: *mut u8) -> i64 {
     rook_rt::abi::rook_rt_buf_len(ptr)
 }
@@ -318,7 +322,7 @@ pub extern "C" fn rook_rt_buf_len(ptr: *mut u8) -> i64 {
 ///
 /// # Arguments
 /// * `ptr` - Data buffer pointer.
-#[unsafe(no_mangle)]
+#[cfg_attr(not(test), unsafe(no_mangle))]
 pub extern "C" fn rook_rt_fill_zero(ptr: *mut u8) {
     rook_rt::abi::rook_rt_fill_zero(ptr);
 }
@@ -327,7 +331,7 @@ pub extern "C" fn rook_rt_fill_zero(ptr: *mut u8) {
 ///
 /// # Arguments
 /// * `ptr` - Data buffer pointer.
-#[unsafe(no_mangle)]
+#[cfg_attr(not(test), unsafe(no_mangle))]
 pub extern "C" fn rook_rt_retain(ptr: *mut u8) {
     rook_rt::abi::rook_rt_retain(ptr);
 }
@@ -336,7 +340,7 @@ pub extern "C" fn rook_rt_retain(ptr: *mut u8) {
 ///
 /// # Arguments
 /// * `ptr` - Data buffer pointer.
-#[unsafe(no_mangle)]
+#[cfg_attr(not(test), unsafe(no_mangle))]
 pub extern "C" fn rook_rt_release(ptr: *mut u8) {
     rook_rt::abi::rook_rt_release(ptr);
 }
@@ -348,7 +352,8 @@ pub extern "C" fn rook_rt_release(ptr: *mut u8) {
 ///
 /// # Returns
 /// Uniquely owned data buffer pointer.
-#[unsafe(no_mangle)]
+#[must_use]
+#[cfg_attr(not(test), unsafe(no_mangle))]
 pub extern "C" fn rook_rt_ensure_unique(ptr: *mut u8) -> *mut u8 {
     rook_rt::abi::rook_rt_ensure_unique(ptr)
 }
@@ -361,7 +366,8 @@ pub extern "C" fn rook_rt_ensure_unique(ptr: *mut u8) -> *mut u8 {
 ///
 /// # Returns
 /// Product matrix buffer pointer.
-#[unsafe(no_mangle)]
+#[must_use]
+#[cfg_attr(not(test), unsafe(no_mangle))]
 pub extern "C" fn rook_rt_matmul_blas(lhs: *mut u8, rhs: *mut u8) -> *mut u8 {
     rook_rt::abi::rook_rt_matmul_blas(lhs, rhs)
 }

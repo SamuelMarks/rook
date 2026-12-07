@@ -198,7 +198,8 @@ impl RookFfiContext {
 ///
 /// # Safety
 /// If `ctx` is non-null, it must point to a valid initialized [`RookFfiContext`].
-#[unsafe(no_mangle)]
+#[must_use]
+#[cfg_attr(not(test), unsafe(no_mangle))]
 pub unsafe extern "C" fn rook_ffi_type_tag(
     ctx: *const RookFfiContext,
     val: Sexp,
@@ -248,7 +249,8 @@ pub unsafe extern "C" fn rook_ffi_type_tag(
 ///
 /// # Safety
 /// If `ctx` is non-null, it must point to a valid initialized [`RookFfiContext`].
-#[unsafe(no_mangle)]
+#[must_use]
+#[cfg_attr(not(test), unsafe(no_mangle))]
 pub unsafe extern "C" fn rook_ffi_len(ctx: *const RookFfiContext, val: Sexp) -> u64 {
     if ctx.is_null() {
         return 0;
@@ -286,7 +288,7 @@ pub unsafe extern "C" fn rook_ffi_len(ctx: *const RookFfiContext, val: Sexp) -> 
 ///
 /// # Safety
 /// If `ctx` is non-null, it must point to a valid mutable [`RookFfiContext`].
-#[unsafe(no_mangle)]
+#[cfg_attr(not(test), unsafe(no_mangle))]
 pub unsafe extern "C" fn rook_ffi_dbl_ptr(ctx: *mut RookFfiContext, val: Sexp) -> *const f64 {
     if ctx.is_null() {
         return core::ptr::null();
@@ -331,7 +333,7 @@ pub unsafe extern "C" fn rook_ffi_dbl_ptr(ctx: *mut RookFfiContext, val: Sexp) -
 ///
 /// # Safety
 /// If `ctx` is non-null, it must point to a valid mutable [`RookFfiContext`].
-#[unsafe(no_mangle)]
+#[cfg_attr(not(test), unsafe(no_mangle))]
 pub unsafe extern "C" fn rook_ffi_int_ptr(ctx: *mut RookFfiContext, val: Sexp) -> *const i32 {
     if ctx.is_null() {
         return core::ptr::null();
@@ -416,7 +418,7 @@ fn rook_rt_seq_to_i32_boxed(desc: &crate::seq::CompactSeqDesc) -> Option<Box<[i3
 /// # Safety
 /// If `ctx` is non-null, it must point to a valid mutable [`RookFfiContext`]. If `out_ptr` is
 /// non-null, it must be writable for a single `*mut f64`.
-#[unsafe(no_mangle)]
+#[cfg_attr(not(test), unsafe(no_mangle))]
 pub unsafe extern "C" fn rook_ffi_alloc_dbl(
     ctx: *mut RookFfiContext,
     len: u64,
@@ -467,7 +469,7 @@ pub unsafe extern "C" fn rook_ffi_alloc_dbl(
 /// # Safety
 /// If `ctx` is non-null, it must point to a valid mutable [`RookFfiContext`]. If `out_ptr` is
 /// non-null, it must be writable for a single `*mut i32`.
-#[unsafe(no_mangle)]
+#[cfg_attr(not(test), unsafe(no_mangle))]
 pub unsafe extern "C" fn rook_ffi_alloc_int(
     ctx: *mut RookFfiContext,
     len: u64,
@@ -515,7 +517,7 @@ pub unsafe extern "C" fn rook_ffi_alloc_int(
 /// # Safety
 /// If `ctx` is non-null, it must point to a valid mutable [`RookFfiContext`]. When `msg_ptr` is
 /// non-null and `msg_len > 0`, `msg_ptr` must point to `msg_len` readable bytes.
-#[unsafe(no_mangle)]
+#[cfg_attr(not(test), unsafe(no_mangle))]
 pub unsafe extern "C" fn rook_ffi_set_error(
     ctx: *mut RookFfiContext,
     msg_ptr: *const u8,
@@ -546,7 +548,8 @@ pub unsafe extern "C" fn rook_ffi_set_error(
 ///
 /// # Safety
 /// If `ctx` is non-null, it must point to a valid [`RookFfiContext`].
-#[unsafe(no_mangle)]
+#[must_use]
+#[cfg_attr(not(test), unsafe(no_mangle))]
 pub const unsafe extern "C" fn rook_ffi_has_error(ctx: *const RookFfiContext) -> bool {
     if ctx.is_null() {
         return false;

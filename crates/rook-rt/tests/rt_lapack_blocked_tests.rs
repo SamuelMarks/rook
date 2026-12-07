@@ -3,8 +3,9 @@
 //!
 //! Exercises `MatrixTranspose`, `TriangularPart`, `LapackInfo`, `CleanRoomBlockedLapack`
 //! (`NB = 64` and small `nb = 2` multi-panel `DGEMM` updates), host `Accelerate` `CLAPACK`,
-//! and deterministic fault-injecting `ExternalLapackProvider` mocks (`INFO < 0`, `INFO > 0`,
-//! `rcond` computational singularity, workspace query failures, and `dgesdd` -> `dgesvd` fallback).
+//! and cross-platform `ExternalLapackProvider` mocks covering all happy paths, input-validation
+//! guards, `solve_from_upper_chol`, `INFO < 0`, `INFO > 0`, `rcond` computational singularity,
+//! workspace query failures, and `dgesdd` -> `dgesvd` fallback.
 
 use core::sync::atomic::{AtomicI32, Ordering};
 use rook_core::RDouble;
@@ -58,6 +59,9 @@ unsafe extern "C" fn mock_dgetrf(
         let dim = usize::try_from(*n).unwrap_or(0);
         for i in 0..dim {
             *ipiv.add(i) = i32::try_from(i.saturating_add(1)).unwrap_or(1);
+        }
+        if mode == 24 && dim >= 2 {
+            *ipiv = 2;
         }
         *info = match mode {
             1 => -2,
@@ -140,6 +144,10 @@ unsafe extern "C" fn mock_dgecon(
                 *rcond = f64::NAN;
                 *info = 0;
             }
+            23 => {
+                *rcond = 1e-20;
+                *info = 0;
+            }
             _ => {
                 *rcond = 0.5;
                 *info = 0;
@@ -183,6 +191,15 @@ unsafe extern "C" fn mock_dpotrf(
             8 => {
                 for i in 0..dim {
                     *a.add(i.saturating_mul(dim).saturating_add(i)) = 0.0;
+                }
+                *info = 0;
+            }
+            9 => {
+                if dim >= 2 {
+                    *a = 2.0;
+                    *a.add(1) = 99.0;
+                    *a.add(dim) = 1.0;
+                    *a.add(dim.saturating_add(1)) = 2.0;
                 }
                 *info = 0;
             }
@@ -925,8 +942,146 @@ fn host_lapack_backend_covers_all_decompositions_and_validation_branches() -> Ro
     )
 }
 
-/// Exercises fault-injecting `ExternalLapackProvider` across all `INFO < 0`, `INFO > 0`,
-/// `rcond`, workspace query, and `dgesdd` -> `dgesvd` fallback paths.
+/// Exercises `ExternalLapackProvider` `solve_linear`, `solve_from_upper_chol`, `cholesky_upper`,
+/// and `lu_det` across all cross-platform validation, `SPD`, `rcond`, and pivot-sign branches.
+///
+/// # Arguments
+/// * `mock` - Mock-backed [`ExternalLapackProvider`] under test.
+///
+/// # Returns
+/// `Ok(())` when all linear-solve, Cholesky, and determinant branches hold.
+///
+/// # Errors
+/// Returns [`RookError`] on assertion failure.
+fn verify_external_provider_solve_and_det(mock: &ExternalLapackProvider) -> RookResult<()> {
+    let na_mat = DenseMatrix::new(2, 2, vec![1.0, RDouble::NA.to_f64(), 0.0, 1.0])?;
+    let spd2 = DenseMatrix::new(2, 2, vec![4.0, 1.0, 1.0, 3.0])?;
+    let pos_asym2 = DenseMatrix::new(2, 2, vec![2.0, 1.0, 3.0, 4.0])?;
+    let diag2 = DenseMatrix::new(2, 2, vec![2.0, 0.0, 0.0, 3.0])?;
+    let rhs2 = DenseMatrix::new(2, 1, vec![5.0, 7.0])?;
+
+    set_mock_mode(0);
+    ensure(
+        mock.solve_linear(&DenseMatrix::zeros(2, 3), &rhs2).is_err()
+            && mock.solve_linear(&spd2, &DenseMatrix::zeros(3, 1)).is_err()
+            && mock.solve_linear(&na_mat, &rhs2).is_err()
+            && mock.solve_linear(&spd2, &na_mat).is_err()
+            && mock.solve_linear(&DenseMatrix::zeros(2, 2), &rhs2).is_err()
+            && mock.solve_linear(&pos_asym2, &rhs2).is_ok()
+            && mock.solve_linear(&spd2, &rhs2).is_ok()
+            && mock
+                .solve_linear(&pos_asym2, &DenseMatrix::zeros(2, 0))?
+                .cols
+                == 0,
+        "ExternalLapackProvider::solve_linear validation, zero-norm, asymmetry, Cholesky-Err fallback, and 0-col RHS",
+    )?;
+    ensure(
+        mock.lu_det(&DenseMatrix::zeros(2, 3)).is_err()
+            && mock.lu_det(&na_mat).is_err()
+            && (mock.lu_det(&diag2)? - 6.0).abs() < 1e-12
+            && mock.cholesky_upper(&DenseMatrix::zeros(2, 3)).is_err()
+            && mock.cholesky_upper(&na_mat).is_err()
+            && mock.cholesky_upper(&spd2).is_err(),
+        "ExternalLapackProvider::lu_det and cholesky_upper validation and unswapped det",
+    )?;
+
+    set_mock_mode(2);
+    ensure(
+        mock.lu_det(&diag2)? == 0.0,
+        "ExternalLapackProvider::lu_det returns 0.0 on singular INFO > 0",
+    )?;
+
+    set_mock_mode(9);
+    let spd_known = DenseMatrix::new(2, 2, vec![4.0, 2.0, 2.0, 5.0])?;
+    let rhs_multi = DenseMatrix::new(2, 2, vec![6.0, 7.0, 10.0, 13.0])?;
+    let sol_chol = mock.solve_linear(&spd_known, &rhs_multi)?;
+    let recon_chol = matmul(&spd_known, &sol_chol)?;
+    ensure(
+        (recon_chol.get(0, 0) - 6.0).abs() < 1e-11 && (recon_chol.get(1, 1) - 13.0).abs() < 1e-11,
+        "ExternalLapackProvider::solve_linear SPD fast path exercises solve_from_upper_chol",
+    )?;
+
+    set_mock_mode(23);
+    ensure(
+        mock.solve_linear(&pos_asym2, &rhs2).is_err(),
+        "ExternalLapackProvider::solve_linear rejects finite rcond < f64::EPSILON",
+    )?;
+
+    set_mock_mode(24);
+    ensure(
+        (mock.lu_det(&diag2)? + 6.0).abs() < 1e-12,
+        "ExternalLapackProvider::lu_det negates sign on row-pivot swap",
+    )
+}
+
+/// Exercises `ExternalLapackProvider` `qr_compact`, `qr_pivoted`, `qr_materialize_q`,
+/// `eigen_symmetric`, and `svd_thin` across all cross-platform happy and validation branches.
+///
+/// # Arguments
+/// * `mock` - Mock-backed [`ExternalLapackProvider`] under test.
+///
+/// # Returns
+/// `Ok(())` when all `QR`, symmetric eigen, and `SVD` branches hold.
+///
+/// # Errors
+/// Returns [`RookError`] on assertion failure.
+fn verify_external_provider_qr_eigen_and_svd(mock: &ExternalLapackProvider) -> RookResult<()> {
+    let na_mat = DenseMatrix::new(2, 2, vec![1.0, RDouble::NA.to_f64(), 0.0, 1.0])?;
+    let spd2 = DenseMatrix::new(2, 2, vec![4.0, 1.0, 1.0, 3.0])?;
+    let tall32 = DenseMatrix::new(3, 2, vec![1.0, 2.0, 2.0, -1.0, 0.0, 2.0])?;
+
+    set_mock_mode(0);
+    let cqr = mock.qr_compact(&tall32)?;
+    let pqr = mock.qr_pivoted(&tall32)?;
+    let q_mat = mock.qr_materialize_q(&cqr)?;
+    ensure(
+        cqr.rank == 1
+            && pqr.rank == 1
+            && q_mat.rows == 3
+            && q_mat.cols == 2
+            && mock.qr_compact(&DenseMatrix::zeros(0, 2)).is_err()
+            && mock.qr_compact(&DenseMatrix::zeros(2, 0)).is_err()
+            && mock.qr_compact(&na_mat).is_err()
+            && mock.qr_pivoted(&DenseMatrix::zeros(0, 2)).is_err()
+            && mock.qr_pivoted(&DenseMatrix::zeros(2, 0)).is_err()
+            && mock.qr_pivoted(&na_mat).is_err(),
+        "ExternalLapackProvider QR happy paths and empty/NA validations",
+    )?;
+    for (r, c, pr, pc, tl) in [
+        (0, 2, 0, 2, 0),
+        (2, 0, 2, 0, 0),
+        (3, 2, 2, 2, 2),
+        (2, 3, 2, 2, 2),
+        (2, 2, 2, 2, 1),
+    ] {
+        let bad_q = CompactQr {
+            rows: r,
+            cols: c,
+            rank: 0,
+            qr_packed: DenseMatrix::zeros(pr, pc),
+            qraux: vec![0.0; tl],
+            pivot: vec![],
+        };
+        ensure(
+            mock.qr_materialize_q(&bad_q).is_err(),
+            "ExternalLapackProvider::qr_materialize_q rejects malformed CompactQr",
+        )?;
+    }
+
+    ensure(
+        mock.eigen_symmetric(&spd2)?.values.len() == 2
+            && mock.eigen_symmetric(&DenseMatrix::zeros(2, 3)).is_err()
+            && mock.eigen_symmetric(&na_mat).is_err()
+            && mock.svd_thin(&tall32)?.d.len() == 2
+            && mock.svd_thin(&DenseMatrix::zeros(0, 2)).is_err()
+            && mock.svd_thin(&DenseMatrix::zeros(2, 0)).is_err()
+            && mock.svd_thin(&na_mat).is_err(),
+        "ExternalLapackProvider eigen_symmetric and svd_thin happy paths and validations",
+    )
+}
+
+/// Exercises fault-injecting `ExternalLapackProvider` across all happy paths, input-validation
+/// guards, `INFO < 0`, `INFO > 0`, `rcond`, workspace query, and `dgesdd` -> `dgesvd` fallback paths.
 ///
 /// # Returns
 /// `Ok(())` when all fault-injected error and fallback paths hold.
@@ -957,6 +1112,8 @@ fn external_lapack_provider_fault_injection_covers_all_ffi_error_branches() -> R
         format!("{mock:?}").contains("ExternalLapackProvider"),
         "ExternalLapackProvider Debug impl",
     )?;
+    verify_external_provider_solve_and_det(&mock)?;
+    verify_external_provider_qr_eigen_and_svd(&mock)?;
 
     set_mock_mode(0);
     ensure(mock.solve_linear(&asym2, &rhs2).is_ok(), "mock LU ok")?;
