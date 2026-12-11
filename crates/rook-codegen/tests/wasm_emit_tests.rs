@@ -1843,7 +1843,8 @@ fn wasm_opt_superoptimizer_and_os_probe_cover_all_branches() -> RookResult<()> {
         "wasm-opt failure maps to E0904",
     )?;
 
-    // Exercise real OsWasmProbe methods
+    // Exercise real OsWasmProbe methods deterministically across Linux, macOS, and Windows MSVC
+    // without relying on optional host-installed Binaryen `wasm-opt`.
     let os_probe = OsWasmProbe;
     let tmp = std::env::temp_dir().join(format!("rook_wasm_opt_test_{}", std::process::id()));
     std::fs::create_dir_all(&tmp)?;
@@ -1856,6 +1857,8 @@ fn wasm_opt_superoptimizer_and_os_probe_cover_all_branches() -> RookResult<()> {
         false,
     )?;
     std::fs::write(&wasm_file, kern.encode_binary())?;
+    let fake_direct_exe = tmp.join("rook_fake_direct_tool");
+    std::fs::write(&fake_direct_exe, b"bin")?;
     let fake_win_exe = tmp.join("rook_fake_win_tool.exe");
     std::fs::write(&fake_win_exe, b"exe")?;
     let _ = os_probe.read_env("PATH");
@@ -1863,41 +1866,26 @@ fn wasm_opt_superoptimizer_and_os_probe_cover_all_branches() -> RookResult<()> {
     let _ = os_probe.find_on_path("rook_nonexistent_binary_xyz");
     let _ = os_probe.probe_clang_wasm_target(Path::new("rustc"), "wasm32-wasip1");
     let _ = os_probe.probe_clang_wasm_target(Path::new("/nonexistent_clang_xyz"), "wasm32-wasip1");
+    os_probe.run_wasm_opt(Path::new("rustc"), &["--version".to_owned()])?;
+    let bad_exit = os_probe.run_wasm_opt(
+        Path::new("rustc"),
+        &["--rook-invalid-wasm-opt-flag".to_owned()],
+    );
     ensure(
-        find_exe_in_dirs("rook_fake_win_tool", std::slice::from_ref(&tmp))
-            == Some(fake_win_exe.clone())
+        find_exe_in_dirs("rook_fake_direct_tool", std::slice::from_ref(&tmp))
+            == Some(fake_direct_exe.clone())
+            && find_exe_in_dirs("rook_fake_win_tool", std::slice::from_ref(&tmp))
+                == Some(fake_win_exe.clone())
             && os_probe.is_file(&wasm_file)
             && os_probe.is_dir(&tmp)
             && os_probe
                 .run_wasm_opt(Path::new("/nonexistent_wasm_opt_xyz"), &[])
-                .is_err(),
-        "OsWasmProbe filesystem, .exe lookup, & spawn-error checks",
+                .is_err()
+            && matches!(bad_exit, Err(RookError::WasmOptFailed { exit_code, .. }) if exit_code != 0),
+        "OsWasmProbe filesystem, direct & .exe lookup, spawn-error, exit-0, & non-zero exit checks",
     )?;
+    let _ = std::fs::remove_file(&fake_direct_exe);
     let _ = std::fs::remove_file(&fake_win_exe);
-    if let Some(real_opt) = os_probe.find_on_path("wasm-opt").or_else(|| {
-        let hb = PathBuf::from("/opt/homebrew/bin/wasm-opt");
-        hb.is_file().then_some(hb)
-    }) {
-        let ok_args = build_wasm_opt_args(
-            WasmOptProfile::SpeedO3,
-            SimdIsaTier::WasmSimd128,
-            &wasm_file,
-            &wasm_file,
-        );
-        os_probe.run_wasm_opt(&real_opt, &ok_args)?;
-        let bad_file = tmp.join("bad.wasm");
-        std::fs::write(&bad_file, b"not_wasm")?;
-        let bad_args = vec![
-            bad_file.to_string_lossy().into_owned(),
-            "-o".to_owned(),
-            bad_file.to_string_lossy().into_owned(),
-        ];
-        ensure(
-            os_probe.run_wasm_opt(&real_opt, &bad_args).is_err(),
-            "real wasm-opt rejects bad file",
-        )?;
-        let _ = std::fs::remove_file(&bad_file);
-    }
     let _ = std::fs::remove_file(&wasm_file);
     let _ = std::fs::remove_dir(&tmp);
     Ok(())

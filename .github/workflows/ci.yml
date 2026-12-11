@@ -80,7 +80,7 @@ jobs:
 
       - name: Setup Node.js 22 for TypeScript SDK verification
         if: matrix.os == 'ubuntu-latest'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "22"
 
@@ -251,7 +251,7 @@ jobs:
           targets: wasm32-unknown-unknown,wasm32-wasip1,wasm32-wasip2
 
       - name: Setup Node.js 22 (V8 SIMD128 + Relaxed-SIMD + Tail-Call)
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "22"
 
@@ -285,9 +285,14 @@ jobs:
           wasm-opt -O3 --converge --enable-simd --enable-bulk-memory --enable-sign-ext \
             --enable-nontrapping-float-to-int --enable-mutable-globals --enable-reference-types \
             --enable-multivalue --strip-dwarf --strip-producers \
+            target/wasm32-wasip1/wasm-dist/rook-fc1.wasm -o "${RUNNER_TEMP}/wasm-ci/rook-fc1.wasm"
+          wasm-opt -O3 --converge --enable-simd --enable-bulk-memory --enable-sign-ext \
+            --enable-nontrapping-float-to-int --enable-mutable-globals --enable-reference-types \
+            --enable-multivalue --strip-dwarf --strip-producers \
             target/wasm32-unknown-unknown/wasm-dist/rook_wasm.wasm -o "${RUNNER_TEMP}/wasm-ci/rook_wasm.wasm"
 
           wasm-tools validate --features all "${RUNNER_TEMP}/wasm-ci/rook.wasm"
+          wasm-tools validate --features all "${RUNNER_TEMP}/wasm-ci/rook-fc1.wasm"
           wasm-tools validate --features all "${RUNNER_TEMP}/wasm-ci/rook_wasm.wasm"
 
       - name: Run 13-domain conformance, `-W nan-canonicalization=y`, & standalone `.wasm` parity in Wasmtime
@@ -296,10 +301,29 @@ jobs:
           set -euo pipefail
           ROOK_HOST="target/release/rook"
           ROOK_WASI="${RUNNER_TEMP}/wasm-ci/rook.wasm"
+          ROOK_FC1_WASI="${RUNNER_TEMP}/wasm-ci/rook-fc1.wasm"
 
-          # 1. Execute all 13 conformance domains inside Wasmtime!
+          # 1. Execute all 13 conformance domains inside Wasmtime according to their `# RUN:` pipeline stage!
           while IFS= read -r -d '' script; do
-            wasmtime run -W simd=y,relaxed-simd=y,tail-call=y --dir=. "${ROOK_WASI}" run "${script}" >/dev/null
+            run_line="$(grep -m 1 '^# RUN:' "${script}" || true)"
+            case "${run_line}" in
+              *"%rook_fc1 --emit-tokens"*)
+                wasmtime run -W simd=y,relaxed-simd=y,tail-call=y --dir=. "${ROOK_FC1_WASI}" --emit-tokens "${script}" >/dev/null
+                ;;
+              *"%rook_fc1 --emit-ast"*)
+                wasmtime run -W simd=y,relaxed-simd=y,tail-call=y --dir=. "${ROOK_FC1_WASI}" --emit-ast "${script}" >/dev/null
+                ;;
+              *"%rook_fc1 --unparse"*)
+                wasmtime run -W simd=y,relaxed-simd=y,tail-call=y --dir=. "${ROOK_FC1_WASI}" --unparse "${script}" >/dev/null
+                ;;
+              *"%rook run"*)
+                wasmtime run -W simd=y,relaxed-simd=y,tail-call=y --dir=. "${ROOK_WASI}" run "${script}" >/dev/null
+                ;;
+              *)
+                echo "Unexpected or missing # RUN: directive in ${script}: ${run_line}" >&2
+                exit 1
+                ;;
+            esac
           done < <(find tests/conformance -type f -name '*.R' ! -path '*/negative_syntax/*' -print0 | sort -z)
 
           # 2. Mechanically prove 100% NA_real_ (1954) immunity under forced hardware NaN canonicalization!
@@ -486,7 +510,7 @@ jobs:
 
       - name: Setup WebAssembly release tools (Wasmtime, wasm-tools, Binaryen, Node.js 22)
         if: matrix.kind != 'native'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "22"
 
@@ -727,8 +751,7 @@ jobs:
           elif [ "${KIND}" = "wasip2" ]; then
             mkdir -p "${STAGE_DIR}/bin" "${STAGE_DIR}/share/wit"
             RUSTFLAGS="${BASE_SIMD}" cargo build --locked -p rook-driver --bin rook --target wasm32-wasip2 --profile wasm-dist
-            wasm-opt -O3 "${OPT_COMMON[@]}" \
-              target/wasm32-wasip2/wasm-dist/rook.wasm -o "${STAGE_DIR}/bin/rook_component.wasm"
+            cp target/wasm32-wasip2/wasm-dist/rook.wasm "${STAGE_DIR}/bin/rook_component.wasm"
             wasm-tools validate --features all "${STAGE_DIR}/bin/rook_component.wasm"
             cp share/wit/rook.wit "${STAGE_DIR}/share/wit/rook.wit"
           elif [ "${KIND}" = "wasm-esm" ]; then
@@ -792,7 +815,7 @@ jobs:
             wasmtime run -W simd=y,relaxed-simd=y,tail-call=y --dir=. "${EXT_ROOT}/bin/rook.wasm" run -O3 benches/01_mandelbrot.R
             wasmtime run -W simd=y,relaxed-simd=y,tail-call=y --dir=. "${EXT_ROOT}/bin/rook-relaxed-simd.wasm" run -O3 benches/01_mandelbrot.R
           elif [ "${KIND}" = "wasip2" ]; then
-            wasmtime run -W simd=y --dir=. "${EXT_ROOT}/bin/rook_component.wasm" --version
+            wasmtime run -S cli-exit-with-code=y -W simd=y --dir=. "${EXT_ROOT}/bin/rook_component.wasm" --version
           elif [ "${KIND}" = "wasm-esm" ]; then
             SIMD_RAW="$(wc -c < "${EXT_ROOT}/rook_wasm_simd128.wasm")"
             SIMD_GZ="$(gzip -9 -c "${EXT_ROOT}/rook_wasm_simd128.wasm" | wc -c)"
