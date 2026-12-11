@@ -26,7 +26,7 @@ pub struct SpecCase {
 pub struct SpecCard {
     /// Unique specification card identifier (e.g., `"DOM03-SCALAR-001"`).
     pub id: String,
-    /// Conformance domain number (`1..=12`).
+    /// Conformance domain number (`1..=13`).
     pub domain: u8,
     /// Concise title of the language rule.
     pub title: String,
@@ -40,7 +40,7 @@ pub struct SpecCard {
 ///
 /// Format:
 /// - Line 1: `# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception`
-/// - Header keys: `id = ...`, `domain = 1..12`, `title = ...`, `contract = ...`
+/// - Header keys: `id = ...`, `domain = 1..13`, `title = ...`, `contract = ...`
 /// - Case rows: `case = <name> | <r_expr> => <expected_output>`
 ///
 /// # Arguments
@@ -51,7 +51,7 @@ pub struct SpecCard {
 ///
 /// # Errors
 /// Returns [`RookError::ToolQualityGate`] if the SPDX header is missing, `domain` is outside
-/// `1..=12`, required metadata keys are missing, any `case` row is malformed, or zero cases exist.
+/// `1..=13`, required metadata keys are missing, any `case` row is malformed, or zero cases exist.
 pub fn parse_spec_card(spec_text: &str) -> RookResult<SpecCard> {
     if !spec_text.starts_with("# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception") {
         return Err(RookError::ToolQualityGate {
@@ -83,10 +83,10 @@ pub fn parse_spec_card(spec_text: &str) -> RookResult<SpecCard> {
         match key {
             "id" => val.clone_into(&mut id),
             "domain" => {
-                let parsed = val.parse::<u8>().ok().filter(|&d| (1..=12).contains(&d));
+                let parsed = val.parse::<u8>().ok().filter(|&d| (1..=13).contains(&d));
                 domain = Some(parsed.ok_or_else(|| RookError::ToolQualityGate {
                     tool: "rook-spec-gen",
-                    message: format!("invalid domain `{val}` (expected 1..=12)"),
+                    message: format!("invalid domain `{val}` (expected 1..=13)"),
                 })?);
             }
             "title" => val.clone_into(&mut title),

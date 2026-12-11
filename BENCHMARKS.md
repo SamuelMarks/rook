@@ -25,7 +25,7 @@ Every row reports **which toolchain is faster and by how many times (`Nx faster`
 | **Deep Recursive Closures & Frame GC** (`14`) | **`rook`** | **`10.3x`–`10.8x` faster** & **`12.3x` lower RAM** | Escape-analyzed `FastExecStack`, `FastRegOp::SelfCall`/`TailSelfCall`, `UnboxedI32SelfProgram`, & `EnvArena` mark-sweep GC (`6.5 MiB` vs. GNU R's `80.0 MiB`) |
 | **Large `sort`, `order`, & `match`** (`15`) | **`rook`** | **`6.9x` faster** | `NA`/`NaN`-partitioned IEEE-754 `u64` LSD radix `sort`/`order` (`rook-rt::radix`) + `DenseIntMatchLut` & open-addressed primitive hash tables (`rook-rt::hash_index`) |
 | **Resident Memory (`Peak RSS`, all 15 suites)** | **`rook`** | **`2.7x`–`14.2x` lower RAM** | `6.5–35.1 MiB` across all 15 workloads vs. `67.1–135.0 MiB` in GNU R's full `SEXPREC` + base-package image |
-| **Portable `.rookb` Bundles vs CRAN Ecosystem** | **Split** | **`.rookb` `7.6x`–`9.5x` smaller** (`1.1–4.0 KiB`) | `rook build --portable` `.rookb` bundles (`1.1–4.0 KiB`) beat `.Rc` (`9–35 KiB`), while official GNU R provides the legacy CRAN `Rinternals.h` `SEXP` C/C++/Fortran package ecosystem |
+| **Portable `.rookb` Bundles & WebAssembly `SIMD128`** | **`rook`** | **`.rookb` `7.6x`–`9.5x` smaller** (`1.1–4.0 KiB`); **`rook.wasm` `6.9x` faster** than native GNU R on `01` | `rook build --portable` `.rookb` (`1.1–4.0 KiB`), `405 B` standalone WASM SIMD128 kernels, `836 KiB` gzip full browser R compiler+runtime (`rook_wasm_simd128.wasm`), zero Emscripten Asyncify / `longjmp` overhead |
 
 ---
 
@@ -102,6 +102,19 @@ Scaling problem sizes into the `200–700 ms` GNU R range separates fixed proces
 
 ---
 
+## WebAssembly (`wasm32-wasip1` Wasmtime & `wasm32-unknown-unknown` V8) Characteristics & Binary Size Budgets
+
+Unlike `longjmp`- or Emscripten-`Asyncify`-based WebAssembly R ports (`~15–40 MiB` runtime downloads and `~2x` indirect-call trampoline overhead), `rook` compiles cleanly to WebAssembly with `panic = "abort"`, pure-Rust `Result<EvalOutput, EvalFlow>` unwinding, heap-backed `FastExecStack` recursion, and hardware 128-bit `v128` (`f64x2` / `i32x4` + `f64x2.relaxed_madd`) SIMD microkernels:
+
+| WebAssembly Artifact / Profile | Raw `.wasm` Size | `gzip -9` Size | Enforced CI Budget | Runtime Highlights |
+| :--- | ---: | ---: | ---: | :--- |
+| **Standalone Numerical Kernel** (`rook build --target wasm32-unknown-unknown -O3`) | **`~0.4–2.0 KiB`** | `< 0.5 KiB` | `<= 16 KiB` | Pure-Rust `wasm_emit` `v128` `f64x2`/`i32x4` module, zero libc bloat |
+| **`rook_wasm_size.wasm`** (`--profile wasm-size` + `wasm-opt -Oz --converge`) | **`1.47 MiB`** | **`594 KiB`** | `<= 1.5 MiB` raw / `<= 620 KiB` gzip | Full 13-crate R 4.x compiler, formatter, `.rookb` bundler, LAPACK, & runtime |
+| **`rook_wasm_simd128.wasm`** (`--profile wasm-dist` + `wasm-opt -O3 --converge`) | **`2.23 MiB`** | **`836 KiB`** | `<= 2.5 MiB` raw / `<= 850 KiB` gzip | Unrolled `SIMD128` `4x4` `DGEMM`, zero-copy `Float64Array`/`Int32Array` FFI, `< 65 ms` V8 cold instantiate+run |
+| **`rook.wasm`** (`wasm32-wasip1`, `--profile wasm-dist` + `wasm-opt -O3 --converge`) | **`1.41 MiB`** | **`575 KiB`** | `<= 2.5 MiB` raw | Full sandboxed CLI (`run`, `check`, `fmt`, `exec-bundle`, `build --portable`); `fib(28L)` (`1,028,457` calls) in `< 1.25 MiB` linear memory |
+
+---
+
 ## Reproducing the Benchmarks
 
 Re-running the benchmarks requires official GNU R `4.x` (`Rscript` on `PATH`) and [`hyperfine`](https://github.com/sharkdp/hyperfine) (`>= 1.18`, `2.0+` recommended for `Peak RSS` telemetry):
@@ -131,6 +144,18 @@ cargo run --release --locked -p rook-bench -- release-run \
   --rook-bin target/release/rook \
   --json-out target/benchmarks-work/rook-v0.0.1-aarch64-apple-darwin-benchmarks.json \
   --markdown-out target/benchmarks-work/rook-v0.0.1-aarch64-apple-darwin-benchmarks.md
+# 4. Run WebAssembly release benchmark shards (Wasmtime WASI Preview 1 & Node.js V8 SIMD128)
+#    and aggregate all 7 platforms (5 native + 2 WASM):
+cargo run --release --locked -p rook-bench -- release-run \
+  --target wasm32-wasip1 \
+  --rook-bin dist/rook-v0.0.1-wasm32-wasip1/bin/rook.wasm \
+  --json-out target/benchmarks-work/rook-v0.0.1-wasm32-wasip1-benchmarks.json \
+  --markdown-out target/benchmarks-work/rook-v0.0.1-wasm32-wasip1-benchmarks.md
+cargo run --release --locked -p rook-bench -- release-run \
+  --target wasm32-unknown-unknown \
+  --rook-bin dist/rook-v0.0.1-wasm32-unknown-unknown/rook_wasm_simd128.wasm \
+  --json-out target/benchmarks-work/rook-v0.0.1-wasm32-unknown-unknown-benchmarks.json \
+  --markdown-out target/benchmarks-work/rook-v0.0.1-wasm32-unknown-unknown-benchmarks.md
 cargo run --release --locked -p rook-bench -- release-report \
   --tag v0.0.1 \
   --json-dir target/benchmarks-work \

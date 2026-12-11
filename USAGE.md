@@ -28,6 +28,7 @@ This guide covers everything you can build, run, embed, test, and verify with **
 7. [Contributor Compliance Checklist & Troubleshooting](#7-contributor-compliance-checklist--troubleshooting)
 8. [User-Facing & Developer CLIs (`rook`, `rook-fc1`, & `rook-bench`)](#8-user-facing--developer-clis-rook-rook-fc1--rook-bench)
 9. [Windows & MSVC Guide (`x64` & `ARM64`, PGO, `.pdb`, & `.natvis`)](#9-windows--msvc-guide-x64--arm64-pgo-pdb--natvis)
+10. [WebAssembly Guide (`WASI` Preview 1/2, `Wasmtime`, `.wat`/`.wasm`, & Browser/Node.js Zero-Copy ESM SDK)](#10-webassembly-guide-wasi-preview-12-wasmtime-watwasm--browsernodejs-zero-copy-esm-sdk)
 
 ---
 
@@ -112,6 +113,9 @@ cargo run -p rook-quality -- check-all
 
 # Check an explicit workspace root path
 cargo run -p rook-quality -- check-all /path/to/rook
+
+# Verify exact 100.00% Node/V8 function and block/branch coverage across `share/wasm/*.mjs`
+cargo run -p rook-quality -- check-v8-cov /path/to/v8_cov_dir
 ```
 
 - **Subcommand**: `check-all` is the sole accepted subcommand. Any missing or unrecognized subcommand prints a `RookError::ToolQualityGate` usage diagnostic (`usage: rook-quality check-all [workspace_root]`) to `stderr` and exits with code `1`.
@@ -865,3 +869,70 @@ rook.exe --version
   rook.exe build -O3 --target aarch64-pc-windows-msvc --target-cpu oryon-1 app.R -o app_arm64.exe
   ```
 - **Visual Studio & WinDbg Debugging (`.pdb` + `rook.natvis`)**: Extract `rook-<tag>-<target>-pdb.zip` alongside `bin\rook.exe` and `bin\rook_driver.dll`. Both embedded `#![debugger_visualizer]` directives and [`share/natvis/rook.natvis`](share/natvis/rook.natvis) render `RDouble` (`NA_real_` vs `NaN` vs `f64`), `RInteger` (`NA_integer_`), `RLogical`, `Sexp`, `VecHeader`, `RefCountWord`, and `Span` directly in Visual Studio Watch windows and WinDbg (`dx`).
+
+---
+
+## 10. WebAssembly Guide (`WASI` Preview 1/2, `Wasmtime`, `.wat`/`.wasm`, & Browser/Node.js Zero-Copy ESM SDK)
+
+### Compiling R Scripts Directly to `.wat` and Standalone `.wasm` (`rook` & `rook-fc1`)
+
+```sh
+# 1. Inspect pure-Rust WebAssembly Text Format (.wat) with SIMD128 or Relaxed-SIMD + Tail-Call:
+cargo run --release -p rook-driver --bin rook-fc1 -- \
+  --emit-wat -O3 --target wasm32-unknown-unknown --wasm-features relaxed-simd script.R
+
+# 2. Emit a standalone < 16 KiB `.wasm` numerical module (zero external C/LLVM linker required!):
+cargo run --release -p rook-driver --bin rook -- \
+  build -O3 --target wasm32-unknown-unknown --wasm-features simd128 --wasm-opt auto \
+  script.R -o script_kernel.wasm
+
+# 3. Emit a standalone WASI Preview 1 AOT executable (when `wasi-sdk` / `ROOK_WASI_SDK` is installed):
+ROOK_WASI_SDK=/opt/wasi-sdk cargo run --release -p rook-driver --bin rook -- \
+  build -O3 --target wasm32-wasip1 --wasm-opt O3 script.R -o script_wasi.wasm
+```
+
+### Running `rook.wasm` Inside `Wasmtime` (`wasm32-wasip1` & `wasm32-wasip2`)
+
+```sh
+# Build the sandboxed WASI CLI (`rook.wasm` & `rook-fc1.wasm`):
+RUSTFLAGS="-C target-feature=+simd128,+bulk-memory,+mutable-globals,+sign-ext,+nontrapping-fptoint" \
+  cargo build -p rook-driver --bins --target wasm32-wasip1 --profile wasm-dist --locked
+
+# Execute R scripts, static checks, formatting, or pre-lowered `.rookb` bundles inside Wasmtime:
+wasmtime run -W simd=y,relaxed-simd=y,tail-call=y --dir=. \
+  target/wasm32-wasip1/wasm-dist/rook.wasm run -O3 benches/01_mandelbrot.R
+
+# Verify 100% NA_real_ (payload 1954) immunity under forced hardware NaN canonicalization:
+wasmtime run -W nan-canonicalization=y --dir=. \
+  target/wasm32-wasip1/wasm-dist/rook.wasm run tests/conformance/13_wasm/01_na_real_vs_nan_bit_parity.R
+```
+
+The WASI Preview 2 Component Model contract is defined in [`share/wit/rook.wit`](share/wit/rook.wit) (`package rook:runtime@0.1.0;`, `world rook-runtime`) and builds cleanly via `cargo build -p rook-wasm -p rook-driver --target wasm32-wasip2 --profile wasm-dist --locked`.
+
+### Browser, Web Worker, & Node.js Zero-Copy `Float64Array` Embedding ([`share/wasm/`](share/wasm))
+
+```js
+import { RookWasm, detectWasmCapabilities, selectOptimalWasmVariant } from "./share/wasm/rook.mjs";
+import { RookWorkerClient } from "./share/wasm/rook_worker.mjs";
+
+// 1. Streaming browser instantiation with automatic Relaxed-SIMD vs SIMD128 variant selection:
+const wasmFile = selectOptimalWasmVariant(detectWasmCapabilities());
+const rook = await RookWasm.instantiate(fetch(new URL(wasmFile, import.meta.url)));
+
+// 2. Zero-copy Float64Array / Int32Array binding & live linear-memory subarray views:
+{
+  using session = rook.createSession();
+  session.vfsWrite("utils.R", "scale_shift <- function(v) v * 2.5 + 0.5");
+  session.bindFloat64Vector("samples", new Float64Array([1.0, 2.0, 3.0, 4.0]));
+
+  const out = session.eval('source("utils.R")\nscale_shift(samples)');
+  const view = session.getFloat64View(out.valueId); // Zero-copy Float64Array over WebAssembly.Memory!
+  console.log(Array.from(view)); // [3.0, 5.5, 8.0, 10.5]
+  session.freeValue(out.valueId);
+}
+
+// 3. Off-main-thread Web Worker RPC with zero-copy ArrayBuffer transfer:
+// const workerClient = new RookWorkerClient(new Worker(new URL("./worker_entry.mjs", import.meta.url), { type: "module" }));
+// await workerClient.bindFloat64Vector("x", new Float64Array(1_000_000), /* transferBuffer = */ true);
+// const summary = await workerClient.eval("sum(x)");
+```

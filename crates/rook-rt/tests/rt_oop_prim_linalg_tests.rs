@@ -1652,7 +1652,7 @@ fn native_kernel_descriptors_and_c_abi_vector_runtime_cover_all_branches() -> Ro
 
     let d_null_fn = NativeKernelDescriptor {
         symbol_name_ptr: sym_bytes.as_ptr(),
-        symbol_name_len: sym_bytes.len(),
+        symbol_name_len: u64::try_from(sym_bytes.len()).unwrap_or(0),
         fn_ptr: core::ptr::null(),
         arity: 1,
         sig_hash: sig_a.sig_hash(),
@@ -1676,7 +1676,15 @@ fn native_kernel_descriptors_and_c_abi_vector_runtime_cover_all_branches() -> Ro
     };
     let d_bad_utf8 = NativeKernelDescriptor {
         symbol_name_ptr: bad_utf8.as_ptr(),
-        symbol_name_len: bad_utf8.len(),
+        symbol_name_len: u64::try_from(bad_utf8.len()).unwrap_or(0),
+        fn_ptr,
+        arity: 1,
+        sig_hash: sig_a.sig_hash(),
+        required_base_epoch: 0,
+    };
+    let d_huge_len = NativeKernelDescriptor {
+        symbol_name_ptr: sym_bytes.as_ptr(),
+        symbol_name_len: u64::MAX,
         fn_ptr,
         arity: 1,
         sig_hash: sig_a.sig_hash(),
@@ -1684,22 +1692,35 @@ fn native_kernel_descriptors_and_c_abi_vector_runtime_cover_all_branches() -> Ro
     };
     let d_ok = NativeKernelDescriptor {
         symbol_name_ptr: sym_bytes.as_ptr(),
-        symbol_name_len: sym_bytes.len(),
+        symbol_name_len: u64::try_from(sym_bytes.len()).unwrap_or(0),
         fn_ptr,
         arity: 1,
         sig_hash: sig_a.sig_hash(),
         required_base_epoch: 0,
     };
-    // SAFETY: All non-null `symbol_name_ptr` slices reference local stack byte arrays of `symbol_name_len`.
-    let (e1, e2, e3, e4, e5) = unsafe {
+    // SAFETY: All non-null `symbol_name_ptr` slices reference local stack byte arrays of `symbol_name_len`
+    // (or `u64::MAX`, which `to_owned_entry` rejects before forming a slice).
+    let (e1, e2, e3, e4, e_huge, e5) = unsafe {
         (
             d_null_fn.to_owned_entry(),
             d_null_sym.to_owned_entry(),
             d_zero_len.to_owned_entry(),
             d_bad_utf8.to_owned_entry(),
+            d_huge_len.to_owned_entry(),
             d_ok.to_owned_entry(),
         )
     };
+    ensure(
+        e_huge.is_none()
+            && rook_rt::native_kernel_descriptor_size(rook_core::PointerWidth::Bits32) == 40
+            && rook_rt::native_kernel_descriptor_size(rook_core::PointerWidth::Bits64) == 48
+            && rook_rt::try_words_for_kernel_buf(16, 1, rook_core::PointerWidth::Bits32)? == 2
+            && rook_rt::try_words_for_kernel_buf(16, 3, rook_core::PointerWidth::Bits32)? == 8
+            && rook_rt::try_words_for_kernel_buf(500_000_000, 5, rook_core::PointerWidth::Bits32)
+                .is_err()
+            && rook_rt::abi::rook_rt_alloc_vec(i64::MAX, 5, true).is_null(),
+        "32/64-bit NativeKernelDescriptor size and kernel buffer overflow checks",
+    )?;
     ensure(
         e1.is_none()
             && e2.is_none()

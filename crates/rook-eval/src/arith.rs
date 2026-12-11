@@ -10,7 +10,7 @@ use crate::coerce::{
     to_lgl_vec,
 };
 use crate::value::{AtomicStorage, RAttrs, RVal, VecBox, rt_err};
-use rook_core::{IntegerOverflow, RComplex, RDouble, RInteger, RLogical};
+use rook_core::{IntegerOverflow, RComplex, RDouble, RInteger, RLogical, fast_contract_fma_f64};
 use rook_error::RookResult;
 use rook_rt::kernels::{
     INT_OVERFLOW_WARNING, NAN_PRODUCED_WARNING, RECYCLE_LENGTH_WARNING, rook_rt_f64_add,
@@ -650,10 +650,10 @@ impl TernaryF64Op {
     #[inline]
     fn eval_lane(self, va: f64, vb: f64, vc: f64) -> RDouble {
         let y = match self {
-            Self::Fma => va.mul_add(vb, vc),
-            Self::Fms => va.mul_add(vb, -vc),
+            Self::Fma => fast_contract_fma_f64(va, vb, vc),
+            Self::Fms => fast_contract_fma_f64(va, vb, -vc),
             Self::SubAdd => (va - vb) + vc,
-            Self::ScaledMulAdd(bits) => (f64::from_bits(bits) * va).mul_add(vb, vc),
+            Self::ScaledMulAdd(bits) => fast_contract_fma_f64(f64::from_bits(bits) * va, vb, vc),
         };
         f64_to_rdouble_no_na_real(y)
     }
@@ -855,7 +855,7 @@ pub fn eval_sum_sq2_owned(
             for (slot, &yb) in sa_mut.iter_mut().zip(sb.iter()) {
                 let va = slot.to_f64();
                 let vb = yb.to_f64();
-                *slot = f64_to_rdouble_no_na_real(va.mul_add(va, vb * vb));
+                *slot = f64_to_rdouble_no_na_real(fast_contract_fma_f64(va, va, vb * vb));
             }
             return Ok(a);
         }
@@ -864,7 +864,7 @@ pub fn eval_sum_sq2_owned(
             for (&xa, slot) in sa.iter().zip(sb_mut.iter_mut()) {
                 let va = xa.to_f64();
                 let vb = slot.to_f64();
-                *slot = f64_to_rdouble_no_na_real(va.mul_add(va, vb * vb));
+                *slot = f64_to_rdouble_no_na_real(fast_contract_fma_f64(va, va, vb * vb));
             }
             return Ok(b);
         }
@@ -876,7 +876,7 @@ pub fn eval_sum_sq2_owned(
             .map(|(&xa, &yb)| {
                 let va = xa.to_f64();
                 let vb = yb.to_f64();
-                f64_to_rdouble_no_na_real(va.mul_add(va, vb * vb))
+                f64_to_rdouble_no_na_real(fast_contract_fma_f64(va, va, vb * vb))
             })
             .collect();
         return Ok(RVal::dbl_vec_no_na(out));
@@ -978,10 +978,10 @@ pub fn eval_mandelbrot_recurrence_in_place(
             for _ in 0..trips {
                 let (r2_0, r2_1, r2_2, r2_3) = (r0f * r0f, r1f * r1f, r2f * r2f, r3f * r3f);
                 let (i2_0, i2_1, i2_2, i2_3) = (i0f * i0f, i1f * i1f, i2f * i2f, i3f * i3f);
-                i0f = (sc * r0f).mul_add(i0f, ci0f);
-                i1f = (sc * r1f).mul_add(i1f, ci1f);
-                i2f = (sc * r2f).mul_add(i2f, ci2f);
-                i3f = (sc * r3f).mul_add(i3f, ci3f);
+                i0f = fast_contract_fma_f64(sc * r0f, i0f, ci0f);
+                i1f = fast_contract_fma_f64(sc * r1f, i1f, ci1f);
+                i2f = fast_contract_fma_f64(sc * r2f, i2f, ci2f);
+                i3f = fast_contract_fma_f64(sc * r3f, i3f, ci3f);
                 r0f = (r2_0 - i2_0) + cr0f;
                 r1f = (r2_1 - i2_1) + cr1f;
                 r2f = (r2_2 - i2_2) + cr2f;
@@ -1009,7 +1009,7 @@ pub fn eval_mandelbrot_recurrence_in_place(
             for _ in 0..trips {
                 let r2_v = r * r;
                 let i2_v = im * im;
-                im = (sc * r).mul_add(im, ci_f);
+                im = fast_contract_fma_f64(sc * r, im, ci_f);
                 r = (r2_v - i2_v) + cr_f;
             }
             *r_slot = f64_to_rdouble_no_na_real(r);

@@ -5,7 +5,7 @@
 //! branch-level `cargo +nightly llvm-cov` (`rook-cov-check`) behind a strongly-typed,
 //! dependency-injected command execution interface.
 
-use rook_cov_check::{CoverageSummary, verify_json_str};
+use rook_cov_check::{CoverageSummary, verify_json_str, verify_v8_coverage_dir};
 use rook_doc_check::check_directory;
 use rook_error::{RookError, RookResult};
 use std::path::{Path, PathBuf};
@@ -245,10 +245,31 @@ pub fn run_cli_with_executor(
     executor: &dyn StepExecutor,
 ) -> RookResult<String> {
     let subcommand = args.get(1).map(String::as_str);
+    if subcommand == Some("check-v8-cov") {
+        let Some(cov_dir) = args.get(2) else {
+            return Err(RookError::ToolQualityGate {
+                tool: "rook-quality",
+                message: "usage: rook-quality check-v8-cov <v8_cov_dir>".to_owned(),
+            });
+        };
+        let v8 = verify_v8_coverage_dir(
+            Path::new(cov_dir),
+            &["share/wasm/rook.mjs", "share/wasm/rook_worker.mjs"],
+        )?;
+        return Ok(format!(
+            "rook-quality v8-cov ok: {} scripts; functions {}/{}, ranges {}/{}",
+            v8.scripts_checked,
+            v8.functions.covered,
+            v8.functions.count,
+            v8.ranges.covered,
+            v8.ranges.count,
+        ));
+    }
     if subcommand != Some("check-all") {
         return Err(RookError::ToolQualityGate {
             tool: "rook-quality",
-            message: "usage: rook-quality check-all [workspace_root]".to_owned(),
+            message: "usage: rook-quality <check-all [workspace_root] | check-v8-cov <dir>>"
+                .to_owned(),
         });
     }
     let root = args

@@ -30,4 +30,11 @@ fn main() {
     if target_os == "linux" {
         println!("cargo::rustc-cdylib-link-arg=-Wl,-soname,librook_driver.so");
     }
+
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    if target_arch == "wasm32" || target_arch == "wasm64" {
+        println!("cargo::rustc-link-arg=--stack-first");
+        println!("cargo::rustc-link-arg=-z");
+        println!("cargo::rustc-link-arg=stack-size=4194304");
+    }
 }

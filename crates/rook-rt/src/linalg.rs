@@ -6,6 +6,7 @@
 //! factorizations (`det`, `solve`, `invert`, `backsolve`, `chol`, `qr`, `eigen_symmetric`, `svd`)
 //! enforcing R's exact conformability, `NA`/`NaN`/`Inf`, singularity, and positive-definiteness checks.
 
+use rook_core::fast_contract_fma_f64;
 use rook_error::{RookError, RookResult};
 
 pub use crate::blocked_linalg::{
@@ -505,41 +506,7 @@ fn read_op_padded(
 #[inline]
 #[must_use]
 fn dgemm_fma_microkernel_4x4(a_panel: &[[f64; 4]], b_panel: &[[f64; 4]]) -> [[f64; 4]; 4] {
-    let mut r0 = [0.0_f64; 4];
-    let mut r1 = [0.0_f64; 4];
-    let mut r2 = [0.0_f64; 4];
-    let mut r3 = [0.0_f64; 4];
-    for (&[a0, a1, a2, a3], &[b0, b1, b2, b3]) in a_panel.iter().zip(b_panel.iter()) {
-        let [r00, r01, r02, r03] = r0;
-        r0 = [
-            a0.mul_add(b0, r00),
-            a0.mul_add(b1, r01),
-            a0.mul_add(b2, r02),
-            a0.mul_add(b3, r03),
-        ];
-        let [r10, r11, r12, r13] = r1;
-        r1 = [
-            a1.mul_add(b0, r10),
-            a1.mul_add(b1, r11),
-            a1.mul_add(b2, r12),
-            a1.mul_add(b3, r13),
-        ];
-        let [r20, r21, r22, r23] = r2;
-        r2 = [
-            a2.mul_add(b0, r20),
-            a2.mul_add(b1, r21),
-            a2.mul_add(b2, r22),
-            a2.mul_add(b3, r23),
-        ];
-        let [r30, r31, r32, r33] = r3;
-        r3 = [
-            a3.mul_add(b0, r30),
-            a3.mul_add(b1, r31),
-            a3.mul_add(b2, r32),
-            a3.mul_add(b3, r33),
-        ];
-    }
-    [r0, r1, r2, r3]
+    crate::simd_wasm::default_simd128_kernels().dgemm_microkernel_4x4(a_panel, b_panel)
 }
 
 /// Packs a `kc x 4` column micro-panel of `op(rhs_mat)` starting at `(pc, col_base)` with zero-padding.
@@ -851,9 +818,11 @@ pub fn backsolve(upper: &DenseMatrix, rhs: &[f64]) -> RookResult<Vec<f64>> {
         }
         let mut sum = rhs.get(row_i).copied().unwrap_or(0.0);
         for col_j in row_i.saturating_add(1)..dim_n {
-            sum = upper
-                .get(row_i, col_j)
-                .mul_add(-sol.get(col_j).copied().unwrap_or(0.0), sum);
+            sum = fast_contract_fma_f64(
+                upper.get(row_i, col_j),
+                -sol.get(col_j).copied().unwrap_or(0.0),
+                sum,
+            );
         }
         let _ = sol.get_mut(row_i).map(|slot| *slot = sum / diag);
     }
@@ -1030,15 +999,15 @@ fn jacobi_rotate(
     let aqq = d_mat.get(idx_q, idx_q);
     let tau = (aqq - app) / (2.0 * apq);
     let tan_t = if tau >= 0.0 {
-        1.0 / (tau + tau.mul_add(tau, 1.0).sqrt())
+        1.0 / (tau + fast_contract_fma_f64(tau, tau, 1.0).sqrt())
     } else {
-        -1.0 / (-tau + tau.mul_add(tau, 1.0).sqrt())
+        -1.0 / (-tau + fast_contract_fma_f64(tau, tau, 1.0).sqrt())
     };
-    let cos_c = 1.0 / tan_t.mul_add(tan_t, 1.0).sqrt();
+    let cos_c = 1.0 / fast_contract_fma_f64(tan_t, tan_t, 1.0).sqrt();
     let sin_s = tan_t * cos_c;
 
-    d_mat.set(idx_p, idx_p, tan_t.mul_add(-apq, app));
-    d_mat.set(idx_q, idx_q, tan_t.mul_add(apq, aqq));
+    d_mat.set(idx_p, idx_p, fast_contract_fma_f64(tan_t, -apq, app));
+    d_mat.set(idx_q, idx_q, fast_contract_fma_f64(tan_t, apq, aqq));
     d_mat.set(idx_p, idx_q, 0.0);
     d_mat.set(idx_q, idx_p, 0.0);
 
@@ -1046,8 +1015,8 @@ fn jacobi_rotate(
         if row_k != idx_p && row_k != idx_q {
             let dkp = d_mat.get(row_k, idx_p);
             let dkq = d_mat.get(row_k, idx_q);
-            let rot_first = sin_s.mul_add(-dkq, cos_c * dkp);
-            let rot_second = cos_c.mul_add(dkq, sin_s * dkp);
+            let rot_first = fast_contract_fma_f64(sin_s, -dkq, cos_c * dkp);
+            let rot_second = fast_contract_fma_f64(cos_c, dkq, sin_s * dkp);
             d_mat.set(row_k, idx_p, rot_first);
             d_mat.set(idx_p, row_k, rot_first);
             d_mat.set(row_k, idx_q, rot_second);
@@ -1055,8 +1024,12 @@ fn jacobi_rotate(
         }
         let vkp = v_mat.get(row_k, idx_p);
         let vkq = v_mat.get(row_k, idx_q);
-        v_mat.set(row_k, idx_p, sin_s.mul_add(-vkq, cos_c * vkp));
-        v_mat.set(row_k, idx_q, cos_c.mul_add(vkq, sin_s * vkp));
+        v_mat.set(
+            row_k,
+            idx_p,
+            fast_contract_fma_f64(sin_s, -vkq, cos_c * vkp),
+        );
+        v_mat.set(row_k, idx_q, fast_contract_fma_f64(cos_c, vkq, sin_s * vkp));
     }
 }
 

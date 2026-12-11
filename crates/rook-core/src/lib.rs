@@ -19,12 +19,12 @@ pub mod typestate;
 
 pub use ids::{
     ArgId, BindingId, BlockId, BytePos, ColumnNumber, DimExtent, EnvId, ExprId, FileId, FuncId,
-    InstId, LineCol, LineNumber, MAX_ARRAY_RANK, ParamId, PatId, PromiseId, Rank, RegionId,
-    ScopeId, Span, SpanLabel, SsaValId, StmtId, SymbolId,
+    InstId, LineCol, LineNumber, MAX_ARRAY_RANK, ParamId, PatId, PointerWidth, PromiseId, Rank,
+    RegionId, ScopeId, Span, SpanLabel, SsaValId, StmtId, SymbolId,
 };
 pub use scalars::{
-    CANONICAL_NAN_BITS, IntegerOverflow, InternedStr, NA_REAL_BITS, RComplex, RDouble, RInteger,
-    RLogical, RRaw,
+    CANONICAL_NAN_BITS, FmaLoweringPolicy, IntegerOverflow, InternedStr, NA_REAL_BITS, RComplex,
+    RDouble, RInteger, RLogical, RRaw, fast_contract_fma_f64,
 };
 pub use typestate::{
     RefState, ReleaseOutcome, Resolved, ResolvedAst, StageTagged, Unresolved, UnresolvedAst,

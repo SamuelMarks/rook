@@ -40,6 +40,8 @@ perf.data.old
 flamegraph.svg
 dhat-heap.json
 criterion/
+.v8-coverage/
+node_modules/
 fuzz/artifacts/
 fuzz/corpus/
 fuzz/hfuzz_workspace/
@@ -58,6 +60,10 @@ fuzz/hfuzz_workspace/
 *.dylib
 *.dll
 *.exe
+*.wasm
+!tests/**/*.wasm
+*.cwasm
+*.wat.tmp
 *.out
 *.bc
 *.ll

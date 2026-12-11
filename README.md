@@ -31,11 +31,11 @@ Every line of code, test fixture, and specification in `rook` is built under a s
 Every crate, tool, and integration test in `rook` is mechanically gated by non-negotiable engineering standards enforced by [`Cargo.toml`](Cargo.toml), [`clippy.toml`](clippy.toml), [`deny.toml`](deny.toml), and [`rook-quality`](crates/tools/rook-quality/src/lib.rs):
 
 1. **Flang-Style Multi-Stage IR Architecture**: Separating lossless CST/AST unparsing (`rook-unparser`), semantic analysis (`rook-sema`), whole-vector value-typed `HLRIR` (`rook-hlrir`), and planned explicit-memory `RIR` + MLIR/LLVM lets high-level R optimizations (elemental fusion, promise unboxing, COW elision) happen cleanly before bufferization.
-2. **Strict Clean-Room Licensing Firewall**: Licensed exclusively under `Apache-2.0 WITH LLVM-exception`. Zero code, comments, or tests may be copied or adapted from GPL/LGPL/AGPL/GFDL codebases. `cargo-deny` enforces a permissive dependency allowlist, `rook-doc-check` enforces line-1 SPDX headers across all `.rs`, `.toml`, `.R`, `.hlrir`, `.rir`, and `.spec` files, and `rook-cran-harvest` rejects any GPL or dual-licensed upstream expressions while recording MIT/BSD/Apache provenance in [`third_party/NOTICE`](third_party/NOTICE).
-3. **100.00% Documentation Coverage**: Every `.rs` file requires `//!` crate/file docs; every module, struct, enum, variant, field, trait, constant, static, type alias, function, and method requires `///` docs; every parameterized callable requires an `# Arguments` section naming each parameter in backticks; every non-test fallible function returning `RookResult` / `Result` requires `# Returns` and `# Errors` sections. Verified mechanically by `syn`-based `rook-doc-check` and `RUSTDOCFLAGS="-D warnings"`.
-4. **100.00% Function, Line, Region, & Branch Test Coverage**: Enforced across the entire workspace (including doctests) via nightly `cargo +nightly llvm-cov --workspace --doctests --branch --json` parsed by `rook-cov-check` requiring exact integer equality `covered == count` on all four metrics.
+2. **Strict Clean-Room Licensing Firewall**: Licensed exclusively under `Apache-2.0 WITH LLVM-exception`. Zero code, comments, or tests may be copied or adapted from GPL/LGPL/AGPL/GFDL codebases. `cargo-deny` enforces a permissive dependency allowlist, `rook-doc-check` enforces line-1 SPDX headers across all `.rs`, `.toml`, `.R`, `.hlrir`, `.rir`, `.spec`, `.wit`, `.wat`, `.mjs`, and `.d.ts` files, and `rook-cran-harvest` rejects any GPL or dual-licensed upstream expressions while recording MIT/BSD/Apache provenance in [`third_party/NOTICE`](third_party/NOTICE).
+3. **100.00% Documentation Coverage**: Every `.rs` file requires `//!` crate/file docs; every module, struct, enum, variant, field, trait, constant, static, type alias, function, and method requires `///` docs; every parameterized callable requires an `# Arguments` section naming each parameter in backticks; every non-test fallible function returning `RookResult` / `Result` requires `# Returns` and `# Errors` sections; and `.wit`, `.wat`, `.mjs`, and `.d.ts` files are verified at 100% WIT/WAT/JSDoc/TSDoc coverage by `rook-doc-check` + `tsc --noEmit --strict` + `RUSTDOCFLAGS="-D warnings"`.
+4. **100.00% Function, Line, Region, & Branch Test Coverage**: Enforced across the entire 23-crate Rust workspace (including doctests) via nightly `cargo +nightly llvm-cov --workspace --doctests --branch --json` parsed by `rook-cov-check` requiring exact integer equality `covered == count` on all four metrics, plus **100.00% V8 function and block/branch range coverage** across [`share/wasm/rook.mjs`](share/wasm/rook.mjs) and [`share/wasm/rook_worker.mjs`](share/wasm/rook_worker.mjs).
 5. **Zero `unwrap`, Zero Panics, Zero Unchecked Indexing**: Workspace Clippy lints deny `unwrap_used`, `expect_used`, `panic`, `panic_in_result_fn`, `unwrap_in_result`, `unreachable`, `todo`, `unimplemented`, `indexing_slicing`, `as_conversions`, lossy numeric casts, `arithmetic_side_effects`, `wildcard_enum_match_arm`, and `clippy::{all, pedantic, nursery, cargo}` — even inside test targets.
-6. **Single Unified Error Enum (`RookError`)**: `anyhow`, `thiserror`, `eyre`, `color-eyre`, `snafu`, and `failure` are banned via [`deny.toml`](deny.toml). Every crate uses `RookError` (powered by `derive_more`) and `RookResult<T>` from `rook-error`, complete with diagnostic codes `E0001`–`E0805` and a pure-Rust multi-span snippet renderer.
+6. **Single Unified Error Enum (`RookError`)**: `anyhow`, `thiserror`, `eyre`, `color-eyre`, `snafu`, and `failure` are banned via [`deny.toml`](deny.toml). Every crate uses `RookError` (powered by `derive_more`) and `RookResult<T>` from `rook-error`, complete with diagnostic codes `E0001`–`E0910` and a pure-Rust multi-span snippet renderer.
 7. **Strong Typing & Compile-Time Typestates**: All entity IDs are distinct 1-based `NonZeroU32` newtypes (`FileId`, `SymbolId`, `ExprId`, `ScopeId`, `SsaValId`, `BlockId`, etc.), R scalar domains model exact R semantics (`NA_real_` payload `1954`, `RInteger` `i32::MIN`, Kleene 3-valued `RLogical`), and `StageTagged<T, Stage>` enforces `Unresolved<AstModule> -> Resolved<SemaModule> -> Unverified<HlModule> -> Verified<HlModule>` at compile time.
 
 ---
@@ -53,12 +53,12 @@ flowchart LR
     Ast --> Sema["rook-sema (Scopes, Purity, Promises, 5-Axis Lattice)"]
     Sema --> Hlrir["rook-hlrir (Whole-Vector SSA + 4 Verified Passes)"]
 
-    subgraph Backend["Mid-Level IR, Backend, & Runtime (Phases 7-10)"]
+    subgraph Backend["Mid-Level IR, Native & WebAssembly SIMD128 Backends, & Runtime"]
         direction LR
         Rir["rook-rir (Explicit Buffers & Fast/Slow Loops)"]
-        Cg["rook-codegen (MLIR linalg/scf/vector -> LLVM AOT & JIT)"]
-        Rt["rook-rt & rook-eval (C-ABI Sexp, COW, NA_real_, S3/S4, Linalg)"]
-        Drv["rook-driver (rook & rook-fc1 CLIs)"]
+        Cg["rook-codegen (MLIR -> LLVM AOT/JIT & Pure-Rust WASM SIMD128)"]
+        Rt["rook-rt & rook-eval (C-ABI Sexp, COW, NA_real_, S3/S4, Linalg, SIMD128)"]
+        Drv["rook-driver (rook, rook-fc1, WASI Preview 1/2) & rook-wasm (Zero-Copy ESM SDK)"]
         Rir --> Cg
         Cg --> Rt
         Rt --> Drv
@@ -73,7 +73,7 @@ For deep crate dependency DAGs, typestate/COW state machines, HLRIR arena diagra
 
 ## Workspace Crate Map
 
-The workspace comprises **22 crates**: **14 compiler, runtime, & driver crates** and **8 verification, conformance, & benchmarking tooling crates**.
+The workspace comprises **23 crates**: **15 compiler, runtime, WebAssembly bridge, & driver crates** and **8 verification, conformance, & benchmarking tooling crates**.
 
 ### Compiler, Runtime, & Driver Crates (`crates/`)
 
@@ -91,21 +91,22 @@ The workspace comprises **22 crates**: **14 compiler, runtime, & driver crates**
 | **`rook-rir`** | [`crates/rook-rir`](crates/rook-rir) | Mid/Low-Level R IR (`RIR`), bufferization, fast/slow `no_na` loop versioning, `.rir` printer/parser, & verifier | `lower_hlrir_to_rir`, `optimize_rir`, `verify_rir`, `print_rir`, `parse_rir` |
 | **`rook-rt`** | [`crates/rook-rt`](crates/rook-rt) | Clean-room C-ABI runtime (`Sexp`, saturating COW, `CompactSeqDesc`, promises, environments, S3/S4, dense linalg) | `RtContext`, `Sexp`, `CompactSeqDesc`, `DenseMatrix`, `linalg` |
 | **`rook-eval`** | [`crates/rook-eval`](crates/rook-eval) | Full clean-room R 4.x evaluator (Domains 03–11: promises, NSE, conditions/restarts, S3/S4, arrays, linalg) | `RSession`, `Vm`, `RVal`, `EvalOutput` |
-| **`rook-codegen`** | [`crates/rook-codegen`](crates/rook-codegen) | MLIR (`linalg`/`scf`/`vector`), LLVM IR (`O0`–`O3` SIMD), target assembly, native AOT linking, & JIT engine | `emit_mlir`, `emit_llvm_ir`, `emit_target_asm`, `compile_aot_executable`, `JitEngine` |
-| **`rook-driver`** | [`crates/rook-driver`](crates/rook-driver) | User-facing `rook` CLI (`build`, `run`, `check`, `fmt`, `repl`) & developer frontend `rook-fc1` | `run_rook_cli`, `run_fc1_cli` |
+| **`rook-codegen`** | [`crates/rook-codegen`](crates/rook-codegen) | MLIR (`linalg`/`scf`/`vector`), LLVM IR (`O0`–`O3` SIMD), pure-Rust `.wasm`/`.wat` `SIMD128`/`Relaxed-SIMD` emitter, native & WASI AOT linking, & JIT engine | `emit_mlir`, `emit_llvm_ir`, `lower_mlir_to_wasm`, `compile_aot_executable`, `JitEngine` |
+| **`rook-driver`** | [`crates/rook-driver`](crates/rook-driver) | User-facing `rook` CLI (`build`, `run`, `exec-bundle`, `check`, `fmt`, `repl`) & developer frontend `rook-fc1` (`--emit-wat`, `--emit-wasm`) | `run_rook_cli`, `run_fc1_cli` |
+| **`rook-wasm`** | [`crates/rook-wasm`](crates/rook-wasm) | Freestanding WebAssembly generational-handle C-ABI, zero-copy `Float64Array`/`Int32Array` bridge, `MemoryVfs`, & ESM/TypeScript SDK ([`share/wasm/`](share/wasm)) | `GenerationalArena`, `MemoryVfs`, `WasmStatusCode`, `rook_wasm_eval_utf8`, `rook_wasm_bind_f64_vec` |
 
 ### Tooling & Verification Crates (`crates/tools/`)
 
 | Crate | Path | Targets | Responsibility |
 |---|---|---|---|
-| **`rook-quality`** | [`crates/tools/rook-quality`](crates/tools/rook-quality) | **Bin** (`rook-quality`) + Lib | Single-command 6-gate local/CI quality runner (`check-all`) |
-| **`rook-doc-check`** | [`crates/tools/rook-doc-check`](crates/tools/rook-doc-check) | Lib | `syn`-based SPDX line-1 & 100% file/item/argument/Result doc verifier |
-| **`rook-cov-check`** | [`crates/tools/rook-cov-check`](crates/tools/rook-cov-check) | Lib | `llvm-cov --branch --json` parser enforcing exact 100.00% fn/line/region/branch coverage |
-| **`rook-lit`** | [`crates/tools/rook-lit`](crates/tools/rook-lit) | Lib | Pure-Rust LLVM `lit` & `FileCheck` harness with `rayon` parallel sandboxing |
+| **`rook-quality`** | [`crates/tools/rook-quality`](crates/tools/rook-quality) | **Bin** (`rook-quality`) + Lib | Single-command 6-gate local/CI quality runner (`check-all`, `check-v8-cov`) |
+| **`rook-doc-check`** | [`crates/tools/rook-doc-check`](crates/tools/rook-doc-check) | Lib | Multi-language SPDX line-1 & 100% Rust/WIT/WAT/JSDoc/TSDoc verifier |
+| **`rook-cov-check`** | [`crates/tools/rook-cov-check`](crates/tools/rook-cov-check) | Lib | `llvm-cov --branch --json` & `NODE_V8_COVERAGE` parser enforcing exact 100.00% coverage |
+| **`rook-lit`** | [`crates/tools/rook-lit`](crates/tools/rook-lit) | Lib | Pure-Rust LLVM `lit` & `FileCheck` harness with `rayon` / threadless WASM sandboxing |
 | **`rook-cran-harvest`** | [`crates/tools/rook-cran-harvest`](crates/tools/rook-cran-harvest) | Lib | SPDX-verified permissive (`MIT`/`Apache-2.0`/`BSD`/`CC0`) test harvester & `NOTICE` recorder |
 | **`rook-oracle`** | [`crates/tools/rook-oracle`](crates/tools/rook-oracle) | Lib | Clean-room `SplitMix64` R expression synthesizer & offline black-box `Rscript` golden test freezer |
 | **`rook-spec-gen`** | [`crates/tools/rook-spec-gen`](crates/tools/rook-spec-gen) | Lib | Room-1 behavioral `.spec` card validator & deterministic `rook-lit` test generator |
-| **`rook-bench`** | [`crates/tools/rook-bench`](crates/tools/rook-bench) | **Bin** (`rook-bench`) + Lib | Clean-room R benchmark harness (`run-all` `-O3` IR/SIMD audit, `compare` differential `hyperfine` runner vs. GNU R `4.x`, & `release-run` / `release-report` 5-platform GitHub Releases matrix) |
+| **`rook-bench`** | [`crates/tools/rook-bench`](crates/tools/rook-bench) | **Bin** (`rook-bench`) + Lib | Clean-room R benchmark harness (`run-all` `-O3` IR/SIMD audit, `compare` differential `hyperfine` runner vs. GNU R `4.x`, & `release-run` / `release-report` 7-platform Native + Wasmtime + V8 GitHub Releases matrix) |
 
 ---
 
@@ -178,7 +179,8 @@ See [`USAGE.md`](USAGE.md) for complete Rust embedding recipes, `.hlrir` assembl
 | **Domain 01: Lexer Conformance** | [`tests/conformance/01_lexer/`](tests/conformance/01_lexer) | 5 `.R` suites (whitespace/UTF-8, context-sensitive newlines, numeric literals, strings/raw strings, identifiers/keywords/ops) | Lossless byte-exact round-trip + `rook-lit` `FileCheck` |
 | **Domain 02: Parser & Unparser** | [`tests/conformance/02_parser/`](tests/conformance/02_parser) | 148 `.R` suites: 4 hand-authored (`18`-tier precedence, dangling `else`, lambdas/pipes, replacements), 55 `tree-sitter-r` (MIT), 44 `posit-dev/air` (MIT), 45 negative syntax rejections | `FileCheck` S-exp AST + canonical & lossless round-trip + 10,000-AST fuzzer |
 | **Domains 03–11: Runtime & Language Conformance** | [`tests/conformance/`](tests/conformance) | Scalars/`NA` payloads, COW/compact vectors, indexing/replacement, arrays/linalg, closures/promises, environments, NSE, S3/S4 OOP, & conditions/restarts | End-to-end `rook run` / `RSession` `rook-lit` `FileCheck` |
-| **Domain 12: Multi-Level IR `lit` Suites** | [`tests/lit/`](tests/lit) | `.hlrir`, `.rir`, `.mlir`, and `.ll` `FileCheck` suites verifying fusion, unboxing, COW elision, fast/slow loop versioning, and `<4 x double>` SIMD emission | `rook-fc1` & in-process IR `FileCheck` |
+| **Domain 12: Multi-Level IR `lit` Suites** | [`tests/lit/`](tests/lit) | `.hlrir`, `.rir`, `.mlir`, `.ll`, and `.wat` `FileCheck` suites verifying fusion, unboxing, COW elision, fast/slow loop versioning, and `<4 x double>` / `<2 x double>` / `v128` SIMD emission | `rook-fc1` & in-process IR `FileCheck` |
+| **Domain 13: WebAssembly & `SIMD128` Suites** | [`tests/conformance/13_wasm/`](tests/conformance/13_wasm), [`share/wasm/tests/`](share/wasm/tests) | `NA_real_` (`1954`) NaN-canonicalization immunity (`wasmtime -W nan-canonicalization=y`), `SIMD128` `f64x2`/`i32x4` elemental & `4x4` `DGEMM`, zero-Asyncify `tryCatch`/recursion, & zero-copy `Float64Array`/`Int32Array` ESM/Worker SDK | `rook-lit`, `wasmtime`, & Node/V8 (`100.00%` V8 block coverage) |
 | **Numerical & Statistical Benchmarks** | [`benches/`](benches) & [`BENCHMARKS.md`](BENCHMARKS.md) | 7 clean-room R benchmarks (Mandelbrot, N-body, dense matrix ops, Monte Carlo, bootstrap, grouped reductions, S3 dispatch) | Verified via `cargo run -p rook-bench -- run-all` and compared head-to-head against GNU R `4.x` via `./benches/run_benchmarks.sh` or `.\benches\run_benchmarks.ps1` |
 | **Room-1 Spec Cards** | [`specs/`](specs) | Clean-room behavioral specification cards (e.g., [`specs/domain_03/na_real_payload.spec`](specs/domain_03/na_real_payload.spec)) | Validated & compiled via `rook-spec-gen` |
 
@@ -188,10 +190,10 @@ See [`USAGE.md`](USAGE.md) for complete Rust embedding recipes, `.hlrir` assembl
 
 GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs automatically on pushes/PRs to `main`/`master` and on version tags matching `v*`:
 
-- **`lint`**: Runs `rustfmt`, `cargo-deny` (`advisories licenses bans sources`), `clippy -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc`, `rook-doc-check` (including UTF-8 BOM rejection), and `aarch64-pc-windows-msvc` target checks across `ubuntu-latest` and `windows-latest`.
-- **`test`**: Runs the **entire 22-crate workspace + doctests + all 215+ `rook-lit` conformance & IR suites with zero exclusions** across `ubuntu-latest`, `macos-latest`, `windows-latest` (`x86_64-pc-windows-msvc`), and `windows-11-arm` (`aarch64-pc-windows-msvc`), plus bare-shell MSVC/SDK discovery, `clang-cl` + `lld-link`, `cl.exe` `/LTCG`, and `-O3` SIMD benchmark verification on Windows.
-- **`coverage`**: End-to-end `cargo run --locked -p rook-quality -- check-all` enforcing exact **100.00% fn/line/region/branch coverage** on both `ubuntu-latest` and `windows-latest` (`x86_64-pc-windows-msvc`).
-- **`build-release` & `release`** *(triggered on tags starting with `v`, gated on `lint`, `test`, and `coverage`)*: Executes a 2-stage LLVM PGO + Fat-LTO (`--profile dist`) pipeline across **6 release targets** (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`), stages `rook_driver.dll` / `.dll.lib` / `librook_driver.{so,dylib}` and `share/natvis/rook.natvis`, emits companion `*-windows-msvc-pdb.zip` symbol archives, runs out-of-tree archive smoke tests, benchmarks all 5 native OS+arch combinations (`Windows x86_64`, `Windows ARM64`, `macOS aarch64`, `Linux x86_64`, `Linux aarch64`) via `rook-bench release-run` & `release-report`, verifies `SHA256SUMS.txt`, signs SLSA build provenance attestations, and publishes archives + benchmark tables to GitHub Releases.
+- **`lint`**: Runs `rustfmt`, `cargo-deny` (`advisories licenses bans sources`), `clippy -- -D warnings` across host + `wasm32-unknown-unknown` + `wasm32-wasip1`, `wasm32-wasip2` & `aarch64-pc-windows-msvc` target checks, `RUSTDOCFLAGS="-D warnings" cargo doc`, `rook-doc-check` across Rust/WIT/WAT/ESM/TS, and `tsc --noEmit --strict` across `ubuntu-latest` and `windows-latest`.
+- **`test` & `test-wasm`**: Runs the **entire 23-crate workspace + doctests + all 220+ `rook-lit` conformance & IR suites with zero exclusions** across `ubuntu-latest`, `macos-latest`, `windows-latest` (`x86_64-pc-windows-msvc`), and `windows-11-arm` (`aarch64-pc-windows-msvc`), plus dedicated `wasmtime` (`-W nan-canonicalization=y`), Binaryen `wasm-opt`, `wasm-tools validate`, and Node.js V8 ESM SDK (`100.00%` V8 coverage) verification.
+- **`coverage`**: End-to-end `cargo run --locked -p rook-quality -- check-all` enforcing exact **100.00% fn/line/region/branch coverage** across all 23 Rust crates on both `ubuntu-latest` and `windows-latest` (`x86_64-pc-windows-msvc`).
+- **`build-release` & `release`** *(triggered on tags starting with `v`, gated on `lint`, `test`, `test-wasm`, and `coverage`)*: Executes 2-stage LLVM PGO + Fat-LTO (`--profile dist`) and Binaryen `wasm-opt --converge` (`--profile wasm-dist` / `wasm-size`) builds across **9 release targets** (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`, `wasm32-wasip1`, `wasm32-wasip2`, and `wasm32-unknown-unknown`), stages `rook_driver.dll` / `librook_driver.{so,dylib}`, `share/wit/rook.wit`, and the 3-variant zero-copy browser ESM/TS SDK (`rook_wasm_{simd128,relaxed_simd,size}.wasm` + `rook.mjs` + `rook.d.ts`), runs out-of-tree native, `wasmtime`, and V8 smoke tests + binary size budget checks, benchmarks **all 7 release platforms** (`5` native OS+arch + `WASM32 WASI SIMD128` + `WASM32 Browser/ESM V8`) via `rook-bench release-run` & `release-report`, verifies `SHA256SUMS.txt`, signs SLSA build provenance attestations, and publishes all archives + benchmark tables onto GitHub Releases.
 
 ---
 

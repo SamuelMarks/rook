@@ -5,8 +5,11 @@
 //! configuration (`NEON` `vector<4xf64>` / `AVX2` `vector<8xi32>`), and zero-`unwrap` MLIR SSA builders
 //! returning structured [`rook_error::RookError::Codegen`] errors.
 
-use crate::target_spec::{BinaryObjectFormat, CallingConvAbi, CrtLinkage, SimdIsaTier};
+use crate::target_spec::{
+    BinaryObjectFormat, CallingConvAbi, CrtLinkage, SimdIsaTier, TargetArchFamily,
+};
 use core::fmt;
+use rook_core::PointerWidth;
 use rook_error::{RookError, RookResult};
 
 /// Constructs a structured [`rook_error::RookError::Codegen`] diagnostic.
@@ -169,19 +172,27 @@ pub enum HostArch {
     Aarch64,
     /// 64-bit x86 (`x86_64`).
     X86_64,
+    /// 32-bit WebAssembly (`wasm32`).
+    Wasm32,
+    /// 64-bit `Memory64` WebAssembly (`wasm64`).
+    Wasm64,
 }
 
 impl HostArch {
     /// Classifies a Rust `std::env::consts::ARCH` identifier with zero `#[cfg]` branches.
     ///
     /// # Arguments
-    /// * `arch` - Architecture string (e.g., `"aarch64"`, `"arm64"`, or `"x86_64"`).
+    /// * `arch` - Architecture string (e.g., `"aarch64"`, `"arm64"`, `"x86_64"`, `"wasm32"`, or `"wasm64"`).
     ///
     /// # Returns
     /// Matching [`HostArch`].
     #[must_use]
     pub const fn from_env_arch(arch: &str) -> Self {
-        if arch.eq_ignore_ascii_case("aarch64") || arch.eq_ignore_ascii_case("arm64") {
+        if arch.eq_ignore_ascii_case("wasm64") {
+            Self::Wasm64
+        } else if arch.eq_ignore_ascii_case("wasm32") {
+            Self::Wasm32
+        } else if arch.eq_ignore_ascii_case("aarch64") || arch.eq_ignore_ascii_case("arm64") {
             Self::Aarch64
         } else {
             Self::X86_64
@@ -198,13 +209,17 @@ pub enum HostOs {
     Windows,
     /// Linux, BSD, or POSIX ELF (`"linux"`, `"freebsd"`, etc.).
     LinuxOrBsd,
+    /// WebAssembly System Interface (`"wasi"`, `"wasip1"`, `"wasip2"`).
+    Wasi,
+    /// Freestanding / browser WebAssembly guest (`"unknown"` / `"none"`).
+    UnknownFreestanding,
 }
 
 impl HostOs {
     /// Classifies a Rust `std::env::consts::OS` identifier with zero `#[cfg]` branches.
     ///
     /// # Arguments
-    /// * `os` - Operating system string (e.g., `"macos"`, `"windows"`, or `"linux"`).
+    /// * `os` - Operating system string (e.g., `"macos"`, `"windows"`, `"linux"`, `"wasi"`, or `"unknown"`).
     ///
     /// # Returns
     /// Matching [`HostOs`].
@@ -214,29 +229,38 @@ impl HostOs {
             Self::MacOs
         } else if os.eq_ignore_ascii_case("windows") {
             Self::Windows
+        } else if os.eq_ignore_ascii_case("wasi")
+            || os.eq_ignore_ascii_case("wasip1")
+            || os.eq_ignore_ascii_case("wasip2")
+        {
+            Self::Wasi
+        } else if os.eq_ignore_ascii_case("unknown") || os.eq_ignore_ascii_case("none") {
+            Self::UnknownFreestanding
         } else {
             Self::LinuxOrBsd
         }
     }
 }
 
-/// Target triple, CPU microarchitecture, MSVC CRT linkage, and SIMD lane configuration for LLVM code generation.
+/// Target triple, CPU microarchitecture, pointer width, MSVC CRT linkage, and SIMD lane configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetConfig {
-    /// LLVM target triple (e.g., `"arm64-apple-macosx14.0.0"`, `"x86_64-unknown-linux-gnu"`, or `"x86_64-pc-windows-msvc"`).
+    /// LLVM target triple (e.g., `"arm64-apple-macosx14.0.0"`, `"x86_64-unknown-linux-gnu"`, or `"wasm32-wasip1"`).
     pub triple: String,
-    /// LLVM target CPU name (e.g., `"apple-m1"`, `"x86-64-v3"`, or `"generic"`).
+    /// LLVM target CPU name (e.g., `"apple-m1"`, `"x86-64-v3"`, `"generic"`, or `"bleeding-edge"`).
     pub cpu: String,
-    /// LLVM target feature string (e.g., `"+neon,+fp-armv8"` or `"+avx2,+fma"`).
+    /// LLVM target feature string (e.g., `"+neon,+fp-armv8"`, `"+avx2,+fma"`, or `"+simd128,..."`).
     pub features: String,
     /// LLVM target datalayout string.
     pub data_layout: String,
-    /// Preferred SIMD lane count for `f64` elemental kernels (default `4` -> `vector<4xf64>`).
+    /// Preferred SIMD lane count for `f64` elemental kernels (`4` on native, `2` on `WASM` `SIMD128`).
     pub f64_simd_lanes: u32,
-    /// Preferred SIMD lane count for `i32` elemental kernels (default `8` -> `vector<8xi32>`).
+    /// Preferred SIMD lane count for `i32` elemental kernels (`8` on native, `4` on `WASM` `SIMD128`).
     pub i32_simd_lanes: u32,
-    /// Windows MSVC C runtime linkage mode (`/MD` dynamic vs `/MT` static; ignored on Unix).
+    /// Windows MSVC C runtime linkage mode (`/MD` dynamic vs `/MT` static; ignored on Unix/WASM).
     pub crt_linkage: CrtLinkage,
+    /// Target linear-memory / virtual-address pointer width (`Bits32` on `wasm32`, `Bits64` on 64-bit targets).
+    pub pointer_width: PointerWidth,
 }
 
 impl TargetConfig {
@@ -254,6 +278,7 @@ impl TargetConfig {
             f64_simd_lanes: 4,
             i32_simd_lanes: 8,
             crt_linkage: CrtLinkage::DynamicMd,
+            pointer_width: PointerWidth::Bits64,
         }
     }
 
@@ -273,6 +298,7 @@ impl TargetConfig {
             f64_simd_lanes: 4,
             i32_simd_lanes: 8,
             crt_linkage: CrtLinkage::DynamicMd,
+            pointer_width: PointerWidth::Bits64,
         }
     }
 
@@ -292,6 +318,7 @@ impl TargetConfig {
             f64_simd_lanes: 4,
             i32_simd_lanes: 8,
             crt_linkage: CrtLinkage::DynamicMd,
+            pointer_width: PointerWidth::Bits64,
         }
     }
 
@@ -309,6 +336,7 @@ impl TargetConfig {
             f64_simd_lanes: 4,
             i32_simd_lanes: 8,
             crt_linkage: CrtLinkage::DynamicMd,
+            pointer_width: PointerWidth::Bits64,
         }
     }
 
@@ -328,6 +356,7 @@ impl TargetConfig {
             f64_simd_lanes: 4,
             i32_simd_lanes: 8,
             crt_linkage: CrtLinkage::DynamicMd,
+            pointer_width: PointerWidth::Bits64,
         }
     }
 
@@ -345,6 +374,7 @@ impl TargetConfig {
             f64_simd_lanes: 4,
             i32_simd_lanes: 8,
             crt_linkage: CrtLinkage::DynamicMd,
+            pointer_width: PointerWidth::Bits64,
         }
     }
 
@@ -364,10 +394,84 @@ impl TargetConfig {
             f64_simd_lanes: 4,
             i32_simd_lanes: 8,
             crt_linkage: CrtLinkage::DynamicMd,
+            pointer_width: PointerWidth::Bits64,
         }
     }
 
-    /// Returns the [`BinaryObjectFormat`] (`MachO`, `Elf`, or `PeCoff`) for `self.triple`.
+    /// Constructs a [`TargetConfig`] tuned for freestanding / browser `wasm32-unknown-unknown` (`SIMD128`).
+    ///
+    /// # Returns
+    /// Freestanding 32-bit WebAssembly [`TargetConfig`].
+    #[must_use]
+    pub fn wasm32_unknown_unknown() -> Self {
+        let tier = SimdIsaTier::WasmSimd128;
+        Self {
+            triple: "wasm32-unknown-unknown".to_owned(),
+            cpu: tier.default_llvm_cpu().to_owned(),
+            features: tier.llvm_features().to_owned(),
+            data_layout:
+                "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-f128:64-n32:64-S128-ni:1:10:20"
+                    .to_owned(),
+            f64_simd_lanes: tier.f64_simd_lanes(),
+            i32_simd_lanes: tier.i32_simd_lanes(),
+            crt_linkage: CrtLinkage::DynamicMd,
+            pointer_width: PointerWidth::Bits32,
+        }
+    }
+
+    /// Constructs a [`TargetConfig`] tuned for `WASI` Preview 1 (`wasm32-wasip1` + `SIMD128`).
+    ///
+    /// # Returns
+    /// `wasm32-wasip1` [`TargetConfig`].
+    #[must_use]
+    pub fn wasm32_wasip1() -> Self {
+        let mut cfg = Self::wasm32_unknown_unknown();
+        "wasm32-wasip1".clone_into(&mut cfg.triple);
+        cfg
+    }
+
+    /// Constructs a [`TargetConfig`] tuned for `WASI` Preview 2 Component Model (`wasm32-wasip2` + `SIMD128`).
+    ///
+    /// # Returns
+    /// `wasm32-wasip2` [`TargetConfig`].
+    #[must_use]
+    pub fn wasm32_wasip2() -> Self {
+        let mut cfg = Self::wasm32_unknown_unknown();
+        "wasm32-wasip2".clone_into(&mut cfg.triple);
+        cfg
+    }
+
+    /// Constructs a [`TargetConfig`] tuned for 64-bit `Memory64` WebAssembly (`wasm64-unknown-unknown` + `SIMD128`).
+    ///
+    /// # Returns
+    /// `wasm64-unknown-unknown` [`TargetConfig`].
+    #[must_use]
+    pub fn wasm64_unknown_unknown() -> Self {
+        let tier = SimdIsaTier::WasmSimd128;
+        Self {
+            triple: "wasm64-unknown-unknown".to_owned(),
+            cpu: tier.default_llvm_cpu().to_owned(),
+            features: tier.llvm_features().to_owned(),
+            data_layout:
+                "e-m:e-p:64:64-p10:8:8-p20:8:8-i64:64-i128:128-f128:64-n32:64-S128-ni:1:10:20"
+                    .to_owned(),
+            f64_simd_lanes: tier.f64_simd_lanes(),
+            i32_simd_lanes: tier.i32_simd_lanes(),
+            crt_linkage: CrtLinkage::DynamicMd,
+            pointer_width: PointerWidth::Bits64,
+        }
+    }
+
+    /// Returns `true` when `self.triple` targets WebAssembly (`wasm32-*` or `wasm64-*`).
+    ///
+    /// # Returns
+    /// `true` when [`Self::object_format`] is [`BinaryObjectFormat::Wasm`].
+    #[must_use]
+    pub fn is_wasm(&self) -> bool {
+        self.object_format() == BinaryObjectFormat::Wasm
+    }
+
+    /// Returns the [`BinaryObjectFormat`] (`MachO`, `Elf`, `PeCoff`, or `Wasm`) for `self.triple`.
     ///
     /// # Returns
     /// Target [`BinaryObjectFormat`].
@@ -376,7 +480,7 @@ impl TargetConfig {
         BinaryObjectFormat::from_target_triple(&self.triple)
     }
 
-    /// Returns the C-ABI [`CallingConvAbi`] (`SysVAmd64`, `Win64Msvc`, or `Aapcs64`) for `self.triple`.
+    /// Returns the C-ABI [`CallingConvAbi`] (`SysVAmd64`, `Win64Msvc`, `Aapcs64`, or `WasmBasicCAbi`) for `self.triple`.
     ///
     /// # Returns
     /// Target [`CallingConvAbi`].
@@ -389,7 +493,7 @@ impl TargetConfig {
     ///
     /// # Arguments
     /// * `triple_override` - Optional canonical LLVM/Rust target triple (`None` selects [`Self::host`]).
-    /// * `cpu_override` - Optional CPU microarchitecture tier (`"x86-64-v2"`, `"x86-64-v3"`, `"x86-64-v4"`, `"native"`, `"generic"`, `"apple-m1"`, `"oryon-1"`).
+    /// * `cpu_override` - Optional CPU microarchitecture tier (`"x86-64-v2"`, `"x86-64-v3"`, `"x86-64-v4"`, `"native"`, `"generic"`, `"apple-m1"`, `"oryon-1"`, `"mvp"`, `"simd128"`, `"relaxed-simd"`, `"threads-simd128"`).
     /// * `crt_linkage` - Windows MSVC CRT linkage policy.
     ///
     /// # Returns
@@ -412,20 +516,23 @@ impl TargetConfig {
                 "aarch64-unknown-linux-gnu" => Self::aarch64_linux(),
                 "aarch64-apple-darwin" | "arm64-apple-macosx14.0.0" => Self::apple_silicon(),
                 "x86_64-apple-darwin" | "x86_64-apple-macosx14.0.0" => Self::x86_64_macos(),
+                "wasm32-unknown-unknown" => Self::wasm32_unknown_unknown(),
+                "wasm32-wasip1" | "wasm32-wasi" => Self::wasm32_wasip1(),
+                "wasm32-wasip2" => Self::wasm32_wasip2(),
+                "wasm64-unknown-unknown" => Self::wasm64_unknown_unknown(),
                 _ => {
                     return Err(RookError::UnsupportedTargetSpec {
                         flag: "--target",
                         value: raw.to_owned(),
-                        supported: "x86_64-pc-windows-msvc, aarch64-pc-windows-msvc, arm64ec-pc-windows-msvc, x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu, aarch64-apple-darwin, x86_64-apple-darwin",
+                        supported: "x86_64-pc-windows-msvc, aarch64-pc-windows-msvc, arm64ec-pc-windows-msvc, x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu, aarch64-apple-darwin, x86_64-apple-darwin, wasm32-unknown-unknown, wasm32-wasip1, wasm32-wasip2, wasm64-unknown-unknown",
                     });
                 }
             },
         };
         base.crt_linkage = crt_linkage;
         if let Some(cpu_str) = cpu_override {
-            let lower_triple = base.triple.to_ascii_lowercase();
-            let is_arm64 = lower_triple.contains("aarch64") || lower_triple.contains("arm64");
-            let (tier, resolved_cpu) = SimdIsaTier::from_cpu_str(is_arm64, cpu_str)?;
+            let arch = TargetArchFamily::from_target_triple(&base.triple);
+            let (tier, resolved_cpu) = SimdIsaTier::from_arch_and_cpu(arch, cpu_str)?;
             resolved_cpu.clone_into(&mut base.cpu);
             tier.llvm_features().clone_into(&mut base.features);
             base.f64_simd_lanes = tier.f64_simd_lanes();
@@ -445,12 +552,30 @@ impl TargetConfig {
     #[must_use]
     pub fn for_host_platform(arch: HostArch, os: HostOs) -> Self {
         match (arch, os) {
+            (HostArch::Wasm32, HostOs::Wasi) => Self::wasm32_wasip1(),
+            (
+                HostArch::Wasm32,
+                HostOs::MacOs | HostOs::Windows | HostOs::LinuxOrBsd | HostOs::UnknownFreestanding,
+            ) => Self::wasm32_unknown_unknown(),
+            (
+                HostArch::Wasm64,
+                HostOs::MacOs
+                | HostOs::Windows
+                | HostOs::LinuxOrBsd
+                | HostOs::Wasi
+                | HostOs::UnknownFreestanding,
+            ) => Self::wasm64_unknown_unknown(),
             (HostArch::Aarch64, HostOs::MacOs) => Self::apple_silicon(),
             (HostArch::X86_64, HostOs::MacOs) => Self::x86_64_macos(),
             (HostArch::Aarch64, HostOs::Windows) => Self::aarch64_windows_msvc(),
             (HostArch::X86_64, HostOs::Windows) => Self::x86_64_windows_msvc(),
-            (HostArch::Aarch64, HostOs::LinuxOrBsd) => Self::aarch64_linux(),
-            (HostArch::X86_64, HostOs::LinuxOrBsd) => Self::x86_64_avx2(),
+            (
+                HostArch::Aarch64,
+                HostOs::LinuxOrBsd | HostOs::Wasi | HostOs::UnknownFreestanding,
+            ) => Self::aarch64_linux(),
+            (HostArch::X86_64, HostOs::LinuxOrBsd | HostOs::Wasi | HostOs::UnknownFreestanding) => {
+                Self::x86_64_avx2()
+            }
         }
     }
 

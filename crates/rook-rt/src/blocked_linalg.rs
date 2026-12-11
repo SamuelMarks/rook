@@ -9,6 +9,7 @@
 
 use crate::lapack::CompactQr;
 use crate::linalg::{DenseMatrix, SvdDecomposition, clean_room_tiled_dgemm_finite};
+use rook_core::fast_contract_fma_f64;
 use rook_error::{RookError, RookResult};
 
 /// Default column-panel blocking width (`NB = 64`) for Level-3 `DGEMM` trailing updates.
@@ -32,7 +33,7 @@ fn solve_unit_lower_panel_in_place(lu: &mut DenseMatrix, jb: usize, pb: usize, t
             let mut sum = lu.get(r_abs, col);
             for k in 0..i {
                 let k_abs = jb.saturating_add(k);
-                sum = lu.get(r_abs, k_abs).mul_add(-lu.get(k_abs, col), sum);
+                sum = fast_contract_fma_f64(lu.get(r_abs, k_abs), -lu.get(k_abs, col), sum);
             }
             lu.set(r_abs, col, sum);
         }
@@ -133,7 +134,7 @@ pub fn clean_room_blocked_lu_with_nb(
                 let factor = lu.get(r, k) / diag;
                 lu.set(r, k, factor);
                 for col in k.saturating_add(1)..panel_end {
-                    let updated = factor.mul_add(-lu.get(k, col), lu.get(r, col));
+                    let updated = fast_contract_fma_f64(factor, -lu.get(k, col), lu.get(r, col));
                     lu.set(r, col, updated);
                 }
             }
@@ -191,7 +192,7 @@ pub fn clean_room_blocked_solve(coef: &DenseMatrix, rhs: &DenseMatrix) -> RookRe
             let p_row = piv.get(row_i).copied().unwrap_or(row_i);
             let mut sum = rhs.get(p_row, col);
             for col_j in 0..row_i {
-                sum = lu.get(row_i, col_j).mul_add(-sol.get(col_j, col), sum);
+                sum = fast_contract_fma_f64(lu.get(row_i, col_j), -sol.get(col_j, col), sum);
             }
             sol.set(row_i, col, sum);
         }
@@ -199,7 +200,7 @@ pub fn clean_room_blocked_solve(coef: &DenseMatrix, rhs: &DenseMatrix) -> RookRe
             let row_i = dim_n.saturating_sub(1).saturating_sub(rev);
             let mut sum = sol.get(row_i, col);
             for col_j in row_i.saturating_add(1)..dim_n {
-                sum = lu.get(row_i, col_j).mul_add(-sol.get(col_j, col), sum);
+                sum = fast_contract_fma_f64(lu.get(row_i, col_j), -sol.get(col_j, col), sum);
             }
             sol.set(row_i, col, sum / lu.get(row_i, row_i));
         }
@@ -251,7 +252,7 @@ pub fn clean_room_blocked_chol_with_nb(a: &DenseMatrix, nb: usize) -> RookResult
             for j in i..blk_end {
                 let mut sum = r_mat.get(i, j);
                 for k in jb..i {
-                    sum = r_mat.get(k, i).mul_add(-r_mat.get(k, j), sum);
+                    sum = fast_contract_fma_f64(r_mat.get(k, i), -r_mat.get(k, j), sum);
                 }
                 if i == j {
                     if sum <= 1e-14 {
@@ -272,7 +273,7 @@ pub fn clean_room_blocked_chol_with_nb(a: &DenseMatrix, nb: usize) -> RookResult
                 for i in jb..blk_end {
                     let mut sum = r_mat.get(i, col);
                     for k in jb..i {
-                        sum = r_mat.get(k, i).mul_add(-r_mat.get(k, col), sum);
+                        sum = fast_contract_fma_f64(r_mat.get(k, i), -r_mat.get(k, col), sum);
                     }
                     r_mat.set(i, col, sum / r_mat.get(i, i));
                 }
@@ -307,12 +308,12 @@ fn householder_col_in_place(mat: &mut DenseMatrix, k: usize) -> f64 {
     let mut tail_sq = 0.0_f64;
     for r in k.saturating_add(1)..m {
         let v = mat.get(r, k);
-        tail_sq = v.mul_add(v, tail_sq);
+        tail_sq = fast_contract_fma_f64(v, v, tail_sq);
     }
     if tail_sq <= 1e-30 {
         return 0.0;
     }
-    let norm = x0.mul_add(x0, tail_sq).sqrt();
+    let norm = fast_contract_fma_f64(x0, x0, tail_sq).sqrt();
     let beta = if x0 >= 0.0 { -norm } else { norm };
     let u0 = x0 - beta;
     let tau = (beta - x0) / beta;
@@ -361,16 +362,18 @@ fn build_compact_wy_panel(
         for prev in 0..i {
             let mut dot = 0.0_f64;
             for r in i..height {
-                dot = v_mat.get(r, prev).mul_add(v_mat.get(r, i), dot);
+                dot = fast_contract_fma_f64(v_mat.get(r, prev), v_mat.get(r, i), dot);
             }
             let _ = z.get_mut(prev).map(|slot| *slot = -tau_i * dot);
         }
         for row in 0..i {
             let mut acc = 0.0_f64;
             for col in row..i {
-                acc = t_mat
-                    .get(row, col)
-                    .mul_add(z.get(col).copied().unwrap_or(0.0), acc);
+                acc = fast_contract_fma_f64(
+                    t_mat.get(row, col),
+                    z.get(col).copied().unwrap_or(0.0),
+                    acc,
+                );
             }
             t_mat.set(row, i, acc);
         }
@@ -443,12 +446,16 @@ fn blocked_qr_unchecked(a: &DenseMatrix, nb: usize) -> CompactQr {
                 for col in k.saturating_add(1)..panel_end {
                     let mut dot = qr_mat.get(k, col);
                     for r in k.saturating_add(1)..m {
-                        dot = qr_mat.get(r, k).mul_add(qr_mat.get(r, col), dot);
+                        dot = fast_contract_fma_f64(qr_mat.get(r, k), qr_mat.get(r, col), dot);
                     }
                     let scale = tau * dot;
                     qr_mat.set(k, col, qr_mat.get(k, col) - scale);
                     for r in k.saturating_add(1)..m {
-                        qr_mat.set(r, col, scale.mul_add(-qr_mat.get(r, k), qr_mat.get(r, col)));
+                        qr_mat.set(
+                            r,
+                            col,
+                            fast_contract_fma_f64(scale, -qr_mat.get(r, k), qr_mat.get(r, col)),
+                        );
                     }
                 }
             }
@@ -630,11 +637,11 @@ fn rotate_cols(mat: &mut DenseMatrix, col_i: usize, col_j: usize, cos_c: f64, si
         let _ = mat
             .data
             .get_mut(off_i.saturating_add(r))
-            .map(|si| *si = cos_c.mul_add(vi, sin_s * vj));
+            .map(|si| *si = fast_contract_fma_f64(cos_c, vi, sin_s * vj));
         let _ = mat
             .data
             .get_mut(off_j.saturating_add(r))
-            .map(|sj| *sj = cos_c.mul_add(vj, -sin_s * vi));
+            .map(|sj| *sj = fast_contract_fma_f64(cos_c, vj, -sin_s * vi));
     }
 }
 
@@ -661,23 +668,31 @@ fn bidiagonalize_square(b_in: &DenseMatrix) -> (Vec<f64>, Vec<f64>, DenseMatrix,
             for col in k.saturating_add(1)..n {
                 let mut dot = w.get(k, col);
                 for r in k.saturating_add(1)..n {
-                    dot = w.get(r, k).mul_add(w.get(r, col), dot);
+                    dot = fast_contract_fma_f64(w.get(r, k), w.get(r, col), dot);
                 }
                 let sc = tau_l * dot;
                 w.set(k, col, w.get(k, col) - sc);
                 for r in k.saturating_add(1)..n {
-                    w.set(r, col, sc.mul_add(-w.get(r, k), w.get(r, col)));
+                    w.set(
+                        r,
+                        col,
+                        fast_contract_fma_f64(sc, -w.get(r, k), w.get(r, col)),
+                    );
                 }
             }
             for row in 0..n {
                 let mut dot = u_bi.get(row, k);
                 for c in k.saturating_add(1)..n {
-                    dot = u_bi.get(row, c).mul_add(w.get(c, k), dot);
+                    dot = fast_contract_fma_f64(u_bi.get(row, c), w.get(c, k), dot);
                 }
                 let sc = tau_l * dot;
                 u_bi.set(row, k, u_bi.get(row, k) - sc);
                 for c in k.saturating_add(1)..n {
-                    u_bi.set(row, c, sc.mul_add(-w.get(c, k), u_bi.get(row, c)));
+                    u_bi.set(
+                        row,
+                        c,
+                        fast_contract_fma_f64(sc, -w.get(c, k), u_bi.get(row, c)),
+                    );
                 }
             }
         }
@@ -687,12 +702,12 @@ fn bidiagonalize_square(b_in: &DenseMatrix) -> (Vec<f64>, Vec<f64>, DenseMatrix,
             let mut tail_sq = 0.0_f64;
             for c in k1.saturating_add(1)..n {
                 let vc = w.get(k, c);
-                tail_sq = vc.mul_add(vc, tail_sq);
+                tail_sq = fast_contract_fma_f64(vc, vc, tail_sq);
             }
             if tail_sq <= 1e-30 {
                 let _ = e.get_mut(k).map(|ek| *ek = x0);
             } else {
-                let norm = x0.mul_add(x0, tail_sq).sqrt();
+                let norm = fast_contract_fma_f64(x0, x0, tail_sq).sqrt();
                 let beta = if x0 >= 0.0 { -norm } else { norm };
                 let u0 = x0 - beta;
                 let tau_r = (beta - x0) / beta;
@@ -703,23 +718,27 @@ fn bidiagonalize_square(b_in: &DenseMatrix) -> (Vec<f64>, Vec<f64>, DenseMatrix,
                 for r in k1..n {
                     let mut dot = w.get(r, k1);
                     for c in k1.saturating_add(1)..n {
-                        dot = w.get(r, c).mul_add(w.get(k, c), dot);
+                        dot = fast_contract_fma_f64(w.get(r, c), w.get(k, c), dot);
                     }
                     let sc = tau_r * dot;
                     w.set(r, k1, w.get(r, k1) - sc);
                     for c in k1.saturating_add(1)..n {
-                        w.set(r, c, sc.mul_add(-w.get(k, c), w.get(r, c)));
+                        w.set(r, c, fast_contract_fma_f64(sc, -w.get(k, c), w.get(r, c)));
                     }
                 }
                 for r in 0..n {
                     let mut dot = v_bi.get(r, k1);
                     for c in k1.saturating_add(1)..n {
-                        dot = v_bi.get(r, c).mul_add(w.get(k, c), dot);
+                        dot = fast_contract_fma_f64(v_bi.get(r, c), w.get(k, c), dot);
                     }
                     let sc = tau_r * dot;
                     v_bi.set(r, k1, v_bi.get(r, k1) - sc);
                     for c in k1.saturating_add(1)..n {
-                        v_bi.set(r, c, sc.mul_add(-w.get(k, c), v_bi.get(r, c)));
+                        v_bi.set(
+                            r,
+                            c,
+                            fast_contract_fma_f64(sc, -w.get(k, c), v_bi.get(r, c)),
+                        );
                     }
                 }
             }
@@ -754,8 +773,8 @@ fn golub_kahan_qr_step(
     } else {
         0.0
     };
-    let t11 = dqm1.mul_add(dqm1, eqm2 * eqm2);
-    let t22 = dq.mul_add(dq, eqm1 * eqm1);
+    let t11 = fast_contract_fma_f64(dqm1, dqm1, eqm2 * eqm2);
+    let t22 = fast_contract_fma_f64(dq, dq, eqm1 * eqm1);
     let t12 = dqm1 * eqm1;
     let half_diff = 0.5 * (t11 - t22);
     let hypot_d = half_diff.hypot(t12);
@@ -767,7 +786,7 @@ fn golub_kahan_qr_step(
 
     let dp = diag.get(win_lo).copied().unwrap_or(0.0);
     let ep = sup.get(win_lo).copied().unwrap_or(0.0);
-    let mut bulge_y = dp.mul_add(dp, -mu);
+    let mut bulge_y = fast_contract_fma_f64(dp, dp, -mu);
     let mut bulge_z = dp * ep;
 
     for k in win_lo..win_hi {
@@ -779,18 +798,18 @@ fn golub_kahan_qr_step(
         let dk = diag.get(k).copied().unwrap_or(0.0);
         let ek = sup.get(k).copied().unwrap_or(0.0);
         let dkp1 = diag.get(kp1).copied().unwrap_or(0.0);
-        let f_val = cr.mul_add(dk, sr * ek);
-        let ek_new = cr.mul_add(ek, -sr * dk);
+        let f_val = fast_contract_fma_f64(cr, dk, sr * ek);
+        let ek_new = fast_contract_fma_f64(cr, ek, -sr * dk);
         let g_val = sr * dkp1;
         let dkp1_mid = cr * dkp1;
         rotate_cols(v_mat, k, kp1, cr, sr);
 
         let (cl, sl, r_left) = givens_cs(f_val, g_val);
         let _ = diag.get_mut(k).map(|dk_slot| *dk_slot = r_left);
-        bulge_y = cl.mul_add(ek_new, sl * dkp1_mid);
+        bulge_y = fast_contract_fma_f64(cl, ek_new, sl * dkp1_mid);
         let _ = diag
             .get_mut(kp1)
-            .map(|dkp1_slot| *dkp1_slot = cl.mul_add(dkp1_mid, -sl * ek_new));
+            .map(|dkp1_slot| *dkp1_slot = fast_contract_fma_f64(cl, dkp1_mid, -sl * ek_new));
         if kp1 < win_hi {
             let ekp1 = sup.get(kp1).copied().unwrap_or(0.0);
             bulge_z = sl * ekp1;

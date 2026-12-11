@@ -547,7 +547,7 @@ fn parse_release_report_args(rest: &[String]) -> RookResult<ReleaseReportArgs> {
     let mut iter = rest.iter();
     while let Some(arg) = iter.next() {
         if arg == "--require-all-targets" {
-            completeness = ReleaseTargetCompleteness::RequireAllFive;
+            completeness = ReleaseTargetCompleteness::RequireAllTargets;
             continue;
         }
         if arg == "--allow-partial" {

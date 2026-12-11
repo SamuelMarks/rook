@@ -4,8 +4,8 @@
 
 use core::num::NonZeroU32;
 use rook_core::{
-    EnvId, IntegerOverflow, InternedStr, NA_REAL_BITS, PromiseId, RComplex, RDouble, RInteger,
-    RLogical, RRaw, RefState, ReleaseOutcome,
+    EnvId, IntegerOverflow, InternedStr, NA_REAL_BITS, PointerWidth, PromiseId, RComplex, RDouble,
+    RInteger, RLogical, RRaw, RefState, ReleaseOutcome,
 };
 use rook_error::{RookResult, ensure};
 use rook_rt::abi::{
@@ -42,6 +42,14 @@ use std::collections::BTreeMap;
 fn abi_layout_refcount_and_sexp_roundtrips() -> RookResult<()> {
     ensure(size_of::<Sexp>() == 16, "Sexp is 16 bytes")?;
     ensure(size_of::<VecHeader>() == 32, "VecHeader is 32 bytes")?;
+    let hdr_low = VecHeader::new_unique(VecElemKind::Double, 2, true, 0x1000);
+    let hdr_high = VecHeader::new_unique(VecElemKind::Double, 2, true, 0x1_0000_0010);
+    ensure(
+        hdr_low.data_addr_for_width(PointerWidth::Bits32) == Some(0x1000)
+            && hdr_high.data_addr_for_width(PointerWidth::Bits32).is_none()
+            && hdr_high.data_addr_for_width(PointerWidth::Bits64) == Some(0x1_0000_0010),
+        "VecHeader::data_addr_for_width 32/64-bit checks",
+    )?;
     let mut out_sexp = Sexp::int(RInteger::ONE);
     rook_rt_sexp_write_null_out(&mut out_sexp);
     ensure(out_sexp.is_null(), "write_null_out")?;
@@ -1158,5 +1166,46 @@ fn verify_conditions_and_on_exit() -> RookResult<()> {
     ensure(
         matches!(uncaught, SignalResolution::UncaughtError { .. }),
         "uncaught error",
+    )
+}
+
+/// Verifies `RtHeap` scratch `f64`/`u64` slab pooling and `trim_scratch_pools`.
+#[test]
+fn heap_scratch_slab_pooling_and_trim_cover_all_branches() -> RookResult<()> {
+    let mut heap = RtHeap::new();
+    let f_a = heap.checkout_scratch_f64(16);
+    ensure(f_a.capacity() >= 16, "initial f64 checkout")?;
+    heap.checkin_scratch_f64(f_a);
+    let f_b = heap.checkout_scratch_f64(8);
+    let f_c = heap.checkout_scratch_f64(64);
+    heap.checkin_scratch_f64(f_b);
+    let f_grown = heap.checkout_scratch_f64(128);
+    ensure(
+        f_grown.capacity() >= 128 && f_c.capacity() >= 64,
+        "f64 reserve on reuse",
+    )?;
+    for _ in 0..10 {
+        heap.checkin_scratch_f64(Vec::with_capacity(4));
+    }
+    ensure(heap.scratch_f64_pool.len() == 8, "f64 pool capped at 8")?;
+
+    let u_a = heap.checkout_scratch_u64(16);
+    heap.checkin_scratch_u64(u_a);
+    let u_b = heap.checkout_scratch_u64(8);
+    heap.checkin_scratch_u64(u_b);
+    let u_grown = heap.checkout_scratch_u64(128);
+    ensure(u_grown.capacity() >= 128, "u64 reserve on reuse")?;
+    for _ in 0..10 {
+        heap.checkin_scratch_u64(Vec::with_capacity(4));
+    }
+    ensure(heap.scratch_u64_pool.len() == 8, "u64 pool capped at 8")?;
+
+    let (_, dead_s) = heap.alloc_vec(VecData::Double(vec![RDouble::ONE; 32]));
+    let _ = heap.alloc_vec(VecData::Double(vec![RDouble::ONE; 4]));
+    heap.release_sexp(dead_s);
+    heap.trim_scratch_pools();
+    ensure(
+        heap.scratch_f64_pool.is_empty() && heap.scratch_u64_pool.is_empty(),
+        "trim_scratch_pools cleared pools",
     )
 }

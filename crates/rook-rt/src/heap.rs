@@ -148,16 +148,16 @@ impl VecData {
         }
     }
 
-    /// Returns the contiguous backing slice base address (`0` when empty).
+    /// Returns the contiguous backing slice base address (`0` when empty) widened to `u64`.
     ///
     /// # Returns
-    /// Pointer address as `usize` for [`VecHeader::data_addr`].
+    /// Pointer address as `u64` for [`VecHeader::data_addr`].
     #[must_use]
-    pub fn base_addr(&self) -> usize {
+    pub fn base_addr(&self) -> u64 {
         if self.len_u64() == 0 {
             return 0;
         }
-        match self {
+        let raw_addr = match self {
             Self::Logical(v) => v.as_ptr().addr(),
             Self::Int(v) => v.as_ptr().addr(),
             Self::Double(v) => v.as_ptr().addr(),
@@ -165,7 +165,8 @@ impl VecData {
             Self::Raw(v) => v.as_ptr().addr(),
             Self::Character(v) => v.as_ptr().addr(),
             Self::List(v) => v.as_ptr().addr(),
-        }
+        };
+        u64::try_from(raw_addr).unwrap_or(0)
     }
 }
 
@@ -254,6 +255,10 @@ pub struct RtHeap {
     pub s4_objs: Vec<S4ObjSlot>,
     /// Cumulative number of vector/S4 duplications triggered by `COW` (`refcount >= 2` mutations).
     pub cow_copies: u64,
+    /// Reusable `Vec<f64>` scratch buffers avoiding repeated WASM `memory.grow` page allocations.
+    pub scratch_f64_pool: Vec<Vec<f64>>,
+    /// Reusable `Vec<u64>` radix-sort / histogram scratch buffers.
+    pub scratch_u64_pool: Vec<Vec<u64>>,
 }
 
 impl RtHeap {
@@ -915,6 +920,83 @@ impl RtHeap {
             }
         }
         swept
+    }
+
+    /// Checks out a pre-warmed `Vec<f64>` scratch buffer with capacity `>= min_cap`.
+    ///
+    /// # Arguments
+    /// * `min_cap` - Minimum required `f64` element capacity.
+    ///
+    /// # Returns
+    /// Empty `Vec<f64>` with `capacity() >= min_cap`.
+    #[must_use]
+    pub fn checkout_scratch_f64(&mut self, min_cap: usize) -> Vec<f64> {
+        self.scratch_f64_pool.pop().map_or_else(
+            || Vec::with_capacity(min_cap),
+            |mut buf| {
+                buf.clear();
+                if buf.capacity() < min_cap {
+                    buf.reserve(min_cap);
+                }
+                buf
+            },
+        )
+    }
+
+    /// Returns a `Vec<f64>` scratch buffer to `self.scratch_f64_pool` (retaining up to `8` slabs).
+    ///
+    /// # Arguments
+    /// * `buf` - Scratch buffer to recycle.
+    pub fn checkin_scratch_f64(&mut self, mut buf: Vec<f64>) {
+        if self.scratch_f64_pool.len() < 8 {
+            buf.clear();
+            self.scratch_f64_pool.push(buf);
+        }
+    }
+
+    /// Checks out a pre-warmed `Vec<u64>` scratch buffer with capacity `>= min_cap`.
+    ///
+    /// # Arguments
+    /// * `min_cap` - Minimum required `u64` element capacity.
+    ///
+    /// # Returns
+    /// Empty `Vec<u64>` with `capacity() >= min_cap`.
+    #[must_use]
+    pub fn checkout_scratch_u64(&mut self, min_cap: usize) -> Vec<u64> {
+        self.scratch_u64_pool.pop().map_or_else(
+            || Vec::with_capacity(min_cap),
+            |mut buf| {
+                buf.clear();
+                if buf.capacity() < min_cap {
+                    buf.reserve(min_cap);
+                }
+                buf
+            },
+        )
+    }
+
+    /// Returns a `Vec<u64>` scratch buffer to `self.scratch_u64_pool` (retaining up to `8` slabs).
+    ///
+    /// # Arguments
+    /// * `buf` - Scratch buffer to recycle.
+    pub fn checkin_scratch_u64(&mut self, mut buf: Vec<u64>) {
+        if self.scratch_u64_pool.len() < 8 {
+            buf.clear();
+            self.scratch_u64_pool.push(buf);
+        }
+    }
+
+    /// Releases pooled scratch slabs and shrinks dead heap vector backing allocations.
+    pub fn trim_scratch_pools(&mut self) {
+        self.scratch_f64_pool.clear();
+        self.scratch_f64_pool.shrink_to_fit();
+        self.scratch_u64_pool.clear();
+        self.scratch_u64_pool.shrink_to_fit();
+        for slot in &mut self.vecs {
+            if !slot.alive {
+                slot.data = VecData::Raw(Vec::new());
+            }
+        }
     }
 }
 

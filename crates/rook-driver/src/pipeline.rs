@@ -5,11 +5,15 @@
 //! `rook-hlrir` → `rook-rir` → `rook-codegen` (`MLIR` / `LLVM` / `JitEngine` / `AotCompiler`) →
 //! `rook-rt` / `rook-eval` (`RSession`).
 
-use crate::cli::{Fc1Action, Fc1Options, FmtMode, PassStage, RookCommand, driver_err};
+use crate::cli::{
+    Fc1Action, Fc1Options, FmtMode, PassStage, RookCommand, TargetOverrides, WasmLinkerMode,
+    driver_err,
+};
 use rook_ast::format_ast_sexp;
 use rook_codegen::{
-    AotCompiler, CodegenContext, JitEngine, LlvmToolDriver, MlirModule, OptLevel, TargetConfig,
-    lower_rir_to_mlir, print_mlir, run_mlir_passes,
+    AotCompiler, CodegenContext, JitEngine, LlvmToolDriver, MlirModule, OptLevel, OsWasmProbe,
+    TargetConfig, lower_mlir_to_wasm, lower_mlir_to_wasm_with_bundle, lower_rir_to_mlir,
+    print_mlir, run_mlir_passes, run_wasm_opt_pass,
 };
 use rook_core::{Unresolved, Verified};
 use rook_error::{RookError, RookResult, render_diagnostic};
@@ -297,7 +301,57 @@ pub fn execute_fc1(opts: &Fc1Options, llvm_driver: &dyn LlvmToolDriver) -> RookR
             let opt_mlir = lower_to_optimized_mlir(fmt, file_id, &src, &ctx)?;
             AotCompiler::new(&ctx, llvm_driver).emit_assembly(&opt_mlir)
         }
+        Fc1Action::EmitWat => lower_to_optimized_mlir(fmt, file_id, &src, &ctx)
+            .and_then(|opt_mlir| lower_mlir_to_wasm(&ctx, &opt_mlir))
+            .map(|wasm| wasm.print_wat()),
+        Fc1Action::EmitWasm => lower_to_optimized_mlir(fmt, file_id, &src, &ctx)
+            .and_then(|opt_mlir| lower_mlir_to_wasm(&ctx, &opt_mlir))
+            .and_then(|wasm| write_or_summarize_fc1_wasm(opts, &wasm.encode_binary())),
     }
+}
+
+/// Writes `rook-fc1 --emit-wasm` binary output to `-o <path>` (running `wasm-opt` when enabled)
+/// or formats a summary banner when no `-o` path was given.
+///
+/// # Arguments
+/// * `opts` - Parsed [`Fc1Options`].
+/// * `bytes` - Encoded `.wasm` binary bytes.
+///
+/// # Returns
+/// Human-readable status or summary banner line.
+///
+/// # Errors
+/// Propagates file write I/O or `wasm-opt` execution errors.
+fn write_or_summarize_fc1_wasm(opts: &Fc1Options, bytes: &[u8]) -> RookResult<String> {
+    opts.output.as_ref().map_or_else(
+        || {
+            Ok(format!(
+                "; rook-wasm-binary magic=\\0asm version=1 bytes={}\n",
+                bytes.len()
+            ))
+        },
+        |out_path| {
+            let (opt_cfg, opt_prof) = opts.target.resolved_wasm_opt();
+            fs::write(out_path, bytes)
+                .map_err(|e| RookError::io_with_path(out_path, e))
+                .and_then(|()| {
+                    run_wasm_opt_pass(
+                        &opt_cfg,
+                        opt_prof,
+                        opts.target.resolved_wasm_simd_tier(),
+                        out_path,
+                        &OsWasmProbe,
+                    )
+                })
+                .map(|_| {
+                    format!(
+                        "rook-fc1 wasm ok: {} ({} bytes)\n",
+                        out_path.display(),
+                        bytes.len()
+                    )
+                })
+        },
+    )
 }
 
 /// Compiles an R snippet in `jit` against `heap`, registering speculative `base_guard_epoch`
@@ -452,6 +506,68 @@ fn execute_fmt_command(input: &Path, mode: FmtMode, out_writer: &mut dyn Write) 
     }
 }
 
+/// Executes `rook build` for `.rookb` portable bundles, pure-Rust `.wasm` modules, or native AOT binaries.
+///
+/// # Arguments
+/// * `input` - Input `.R` path.
+/// * `output` - Output `.rookb`, `.wasm`, or native executable path.
+/// * `opt_level` - Optimization tier (`-O0`..`-O3`).
+/// * `target` - CLI target overrides.
+/// * `portable` - `true` to emit a portable `.rookb` bundle.
+/// * `llvm_driver` - External LLVM/Clang AOT driver.
+/// * `runtime_driver_bin` - Optional `rook` executable path.
+///
+/// # Returns
+/// `Ok(())` when `output` is written.
+///
+/// # Errors
+/// Propagates I/O, frontend, IR, or codegen errors.
+fn execute_build_command(
+    input: &Path,
+    output: &Path,
+    opt_level: OptLevel,
+    target: &TargetOverrides,
+    portable: bool,
+    llvm_driver: &dyn LlvmToolDriver,
+    runtime_driver_bin: Option<&Path>,
+) -> RookResult<()> {
+    if portable {
+        let (file_id, src) = load_disk_source(input)?;
+        let bundle = PreloweredBundle::compile_source(file_id, &src, opt_level_to_tag(opt_level))?;
+        return fs::write(output, bundle.encode()).map_err(|e| RookError::io_with_path(output, e));
+    }
+    let ctx = CodegenContext::from_validated_target(target.resolve()?, opt_level);
+    let (file_id, src) = load_disk_source(input)?;
+    let (bundle_bytes, opt_mlir) = compile_aot_bundle_and_mlir(file_id, &src, &ctx)?;
+    if target.wasm_linker == WasmLinkerMode::AutoPureRust
+        && (ctx.target.triple == "wasm32-unknown-unknown"
+            || ctx.target.triple == "wasm64-unknown-unknown")
+    {
+        let (opt_cfg, opt_prof) = target.resolved_wasm_opt();
+        return lower_mlir_to_wasm_with_bundle(&ctx, &opt_mlir, Some(&bundle_bytes))
+            .and_then(|wasm_mod| {
+                fs::write(output, wasm_mod.encode_binary())
+                    .map_err(|e| RookError::io_with_path(output, e))
+            })
+            .and_then(|()| {
+                run_wasm_opt_pass(
+                    &opt_cfg,
+                    opt_prof,
+                    target.resolved_wasm_simd_tier(),
+                    output,
+                    &OsWasmProbe,
+                )
+            })
+            .map(|_| ());
+    }
+    AotCompiler::new(&ctx, llvm_driver).emit_standalone_executable(
+        &opt_mlir,
+        output,
+        &bundle_bytes,
+        runtime_driver_bin,
+    )
+}
+
 /// Executes a validated [`RookCommand`] (`build`, `run`, `check`, `fmt`, `repl`, or `exec-bundle`).
 ///
 /// # Arguments
@@ -491,24 +607,15 @@ pub fn execute_rook_command(
             opt_level,
             target,
             portable,
-        } => {
-            if *portable {
-                let (file_id, src) = load_disk_source(input)?;
-                let bundle =
-                    PreloweredBundle::compile_source(file_id, &src, opt_level_to_tag(*opt_level))?;
-                return fs::write(output, bundle.encode())
-                    .map_err(|e| RookError::io_with_path(output, e));
-            }
-            let ctx = CodegenContext::from_validated_target(target.resolve()?, *opt_level);
-            let (file_id, src) = load_disk_source(input)?;
-            let (bundle_bytes, opt_mlir) = compile_aot_bundle_and_mlir(file_id, &src, &ctx)?;
-            AotCompiler::new(&ctx, llvm_driver).emit_standalone_executable(
-                &opt_mlir,
-                output,
-                &bundle_bytes,
-                runtime_driver_bin,
-            )
-        }
+        } => execute_build_command(
+            input,
+            output,
+            *opt_level,
+            target,
+            *portable,
+            llvm_driver,
+            runtime_driver_bin,
+        ),
         RookCommand::Run {
             input,
             opt_level,

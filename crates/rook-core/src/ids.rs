@@ -328,3 +328,144 @@ impl fmt::Display for DimExtent {
         write!(f, "{}", self.0)
     }
 }
+
+/// Target address and `usize` bit width (`32`-bit `wasm32` vs `64`-bit native / `wasm64`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PointerWidth {
+    /// 32-bit linear address space (`wasm32-unknown-unknown`, `wasm32-wasip1`, `wasm32-wasip2`).
+    Bits32,
+    /// 64-bit flat address space (`x86_64`, `aarch64`, `wasm64-unknown-unknown`).
+    Bits64,
+}
+
+impl PointerWidth {
+    /// Maximum single-slab byte count safe for 32-bit signed/unsigned pointer arithmetic (`2 GiB - 1`).
+    pub const MAX_BITS32_ALLOC_BYTES: u64 = 0x7fff_ffff;
+
+    /// Maximum single-slab byte count safe for 64-bit signed pointer offsets (`i64::MAX`).
+    pub const MAX_BITS64_ALLOC_BYTES: u64 = 0x7fff_ffff_ffff_ffff;
+
+    /// Classifies a pointer byte size (`4` vs `8`) into its [`PointerWidth`].
+    ///
+    /// # Arguments
+    /// * `pointer_bytes` - Target `size_of::<usize>()` in bytes.
+    ///
+    /// # Returns
+    /// [`PointerWidth::Bits32`] when `pointer_bytes <= 4`, otherwise [`PointerWidth::Bits64`].
+    #[must_use]
+    pub const fn from_pointer_bytes(pointer_bytes: usize) -> Self {
+        if pointer_bytes <= 4 {
+            Self::Bits32
+        } else {
+            Self::Bits64
+        }
+    }
+
+    /// Detects the active host compile-time [`PointerWidth`].
+    ///
+    /// # Returns
+    /// [`PointerWidth`] matching `core::mem::size_of::<usize>()`.
+    #[must_use]
+    pub const fn host() -> Self {
+        Self::from_pointer_bytes(core::mem::size_of::<usize>())
+    }
+
+    /// Pointer size in bytes (`4` or `8`).
+    ///
+    /// # Returns
+    /// Byte width of a pointer/word on this target.
+    #[must_use]
+    pub const fn byte_size(self) -> u32 {
+        match self {
+            Self::Bits32 => 4,
+            Self::Bits64 => 8,
+        }
+    }
+
+    /// Pointer size in bits (`32` or `64`).
+    ///
+    /// # Returns
+    /// Bit width of a pointer/word on this target.
+    #[must_use]
+    pub const fn bit_width(self) -> u32 {
+        match self {
+            Self::Bits32 => 32,
+            Self::Bits64 => 64,
+        }
+    }
+
+    /// Canonical LLVM IR integer type matching target `usize` (`"i32"` or `"i64"`).
+    ///
+    /// # Returns
+    /// Static LLVM IR integer type token.
+    #[must_use]
+    pub const fn llvm_int_ty(self) -> &'static str {
+        match self {
+            Self::Bits32 => "i32",
+            Self::Bits64 => "i64",
+        }
+    }
+
+    /// Maximum single allocation byte budget permitted under this [`PointerWidth`].
+    ///
+    /// # Returns
+    /// [`Self::MAX_BITS32_ALLOC_BYTES`] for `Bits32` or [`Self::MAX_BITS64_ALLOC_BYTES`] for `Bits64`.
+    #[must_use]
+    pub const fn max_alloc_bytes(self) -> u64 {
+        match self {
+            Self::Bits32 => Self::MAX_BITS32_ALLOC_BYTES,
+            Self::Bits64 => Self::MAX_BITS64_ALLOC_BYTES,
+        }
+    }
+
+    /// Validates that `elem_count * elem_size` does not overflow or exceed [`Self::max_alloc_bytes`].
+    ///
+    /// # Arguments
+    /// * `elem_count` - Number of elements requested.
+    /// * `elem_size` - Byte size of each element.
+    ///
+    /// # Returns
+    /// Checked total byte count on success.
+    ///
+    /// # Errors
+    /// Returns [`RookError::WasmMemoryLimitExceeded`] (`E0906`) if `elem_count` or `elem_count * elem_size`
+    /// overflows `u64` or exceeds [`Self::max_alloc_bytes`].
+    pub const fn check_alloc_bytes(self, elem_count: u64, elem_size: u64) -> RookResult<u64> {
+        let limit = self.max_alloc_bytes();
+        if elem_count > limit {
+            return Err(RookError::WasmMemoryLimitExceeded {
+                requested_bytes: elem_count,
+                max_bytes: limit,
+            });
+        }
+        let Some(total) = elem_count.checked_mul(elem_size) else {
+            return Err(RookError::WasmMemoryLimitExceeded {
+                requested_bytes: u64::MAX,
+                max_bytes: limit,
+            });
+        };
+        if total > limit {
+            return Err(RookError::WasmMemoryLimitExceeded {
+                requested_bytes: total,
+                max_bytes: limit,
+            });
+        }
+        Ok(total)
+    }
+
+    /// Validates `elem_count * elem_size` under `self` and converts `elem_count` to `usize`.
+    ///
+    /// # Arguments
+    /// * `elem_count` - Number of elements requested.
+    /// * `elem_size` - Byte size of each element.
+    ///
+    /// # Returns
+    /// Validated `usize` element count guaranteed to fit within `self`'s address space.
+    ///
+    /// # Errors
+    /// Returns [`RookError::WasmMemoryLimitExceeded`] (`E0906`) if bounds are exceeded.
+    pub fn try_len_to_usize(self, elem_count: u64, elem_size: u64) -> RookResult<usize> {
+        let _ = self.check_alloc_bytes(elem_count, elem_size)?;
+        Ok(usize::try_from(elem_count).unwrap_or(0))
+    }
+}

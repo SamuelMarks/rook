@@ -446,6 +446,25 @@ impl BenchProcessPort for ReleaseScriptedRunner<'_> {
         if bin_name.starts_with("Rscript") {
             return Ok(self.handle_rscript(&spec.working_dir, &joined));
         }
+        if bin_name.starts_with("wasmtime") || bin_name.starts_with("node") {
+            let last_tok = spec
+                .args
+                .last()
+                .and_then(|a| a.to_str())
+                .unwrap_or("rook_o3_bin.wasm");
+            if joined.contains(" build ") || joined.contains(" compile ") {
+                if self.fault != ReleaseRunnerFault::SkipWritingRookBin {
+                    self.fs
+                        .put(spec.working_dir.join(last_tok), "WASM_BUNDLE_BYTES");
+                }
+                return Ok(BenchCommandOutput {
+                    status: ProcessExitStatus::from_raw(0),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                });
+            }
+            return Ok(self.handle_aot_exe(last_tok));
+        }
         if bin_name.starts_with("rook_o2_bin") || bin_name.starts_with("rook_o3_bin") {
             return Ok(self.handle_aot_exe(bin_name));
         }
@@ -674,8 +693,25 @@ fn platform_types_clock_and_timing_stats_cover_all_branches() -> RookResult<()> 
             matches!(plat.expected_r_arch(), "x86_64" | "aarch64"),
             "expected_r_arch",
         )?;
-        ensure(matches!(plat.exe_suffix(), ".exe" | ""), "exe_suffix valid")?;
+        ensure(
+            matches!(plat.exe_suffix(), ".exe" | ".wasm" | ""),
+            "exe_suffix valid",
+        )?;
+        ensure(
+            plat.is_wasm()
+                == matches!(
+                    plat,
+                    ReleasePlatform::Wasm32WasiP1 | ReleasePlatform::Wasm32UnknownV8
+                ),
+            "is_wasm matches WASM variants",
+        )?;
     }
+    ensure(
+        ReleasePlatform::from_target_triple("wasm32-wasi")? == ReleasePlatform::Wasm32WasiP1
+            && ReleasePlatform::from_target_triple("wasm32-v8")?
+                == ReleasePlatform::Wasm32UnknownV8,
+        "wasm32-wasi and wasm32-v8 aliases resolve",
+    )?;
     ensure(
         ReleasePlatform::from_target_triple("riscv64gc-unknown-linux-gnu").is_err(),
         "unsupported triple rejected",
@@ -954,7 +990,7 @@ fn release_report_cli_parser_covers_flags_and_errors() -> RookResult<()> {
                 release_tag: "v0.0.1".to_owned(),
                 json_files: vec![PathBuf::from("/a.json")],
                 json_dir: Some(PathBuf::from("/dir")),
-                completeness: ReleaseTargetCompleteness::RequireAllFive,
+                completeness: ReleaseTargetCompleteness::RequireAllTargets,
                 markdown_out: PathBuf::from("/out/summary.md"),
                 release_body_out: Some(PathBuf::from("/out/body.md")),
             }),
@@ -1489,7 +1525,7 @@ fn release_json_decoder_validates_top_level_and_audit_fields() -> RookResult<()>
 
     for (key, val) in [
         ("schema_version", json!(99)),
-        ("target_triple", json!("wasm32-unknown-unknown")),
+        ("target_triple", json!("mips64-unknown-none")),
         ("measured_runs", json!(0)),
         ("official_r_version", json!(462)),
         ("official_r_version", json!("3.6.3")),
@@ -1675,9 +1711,11 @@ fn multi_platform_markdown_matrix_and_release_report_render_all_targets() -> Roo
             && full_sec.contains("macOS aarch64")
             && full_sec.contains("Linux x86_64")
             && full_sec.contains("Linux aarch64")
+            && full_sec.contains("WASM32 WASI SIMD128 (Wasmtime)")
+            && full_sec.contains("WASM32 Browser/ESM SIMD128 (V8)")
             && full_sec.contains("FAIL")
             && full_sec.contains("PASS"),
-        "all 5 platforms and audit badges rendered",
+        "all 7 platforms and audit badges rendered",
     )?;
     ensure(
         render_github_release_body("v0.0.1", &five_map)
@@ -1707,8 +1745,8 @@ fn multi_platform_markdown_matrix_and_release_report_render_all_targets() -> Roo
         &clock,
     )?;
     ensure(
-        cli_out.contains("aggregated 5 target(s) for 'v0.0.1'"),
-        "all 5 targets aggregated via CLI",
+        cli_out.contains("aggregated 7 target(s) for 'v0.0.1'"),
+        "all 7 targets aggregated via CLI",
     )
 }
 
@@ -1742,7 +1780,7 @@ fn release_report_rejects_incomplete_duplicate_and_malformed_reports() -> RookRe
     ensure(
         aggregate_release_benchmark_reports(
             &ReleaseReportArgs {
-                completeness: ReleaseTargetCompleteness::RequireAllFive,
+                completeness: ReleaseTargetCompleteness::RequireAllTargets,
                 ..partial_args.clone()
             },
             &fs,
@@ -1869,5 +1907,116 @@ fn release_report_propagates_filesystem_faults() -> RookResult<()> {
             "output write_bytes error propagates",
         )?;
     }
+    Ok(())
+}
+
+/// Covers `Wasm32WasiP1` (`wasmtime`) and `Wasm32UnknownV8` (`node`) execution & error paths in `run_release_benchmarks`.
+#[test]
+fn wasm_release_run_covers_wasmtime_and_node_v8_modes() -> RookResult<()> {
+    // Exercise `Wasm32WasiP1` (`wasmtime`) and `Wasm32UnknownV8` (`node`) in `run_release_benchmarks`
+    // across happy paths, missing runtime binaries, and V8 harness write failure!
+    let fs_wasm = ReleaseFakeFs::default();
+    fs_wasm.put("/sdk/rook.wasm", "WASI_CLI_WASM");
+    fs_wasm.put("/sdk/rook_wasm_simd128.wasm", "V8_SDK_WASM");
+    fs_wasm.put("/tools/wasmtime", "WASMTIME_BIN");
+    fs_wasm.put("/tools/node", "NODE_BIN");
+    fs_wasm.put("/tools/Rscript", "RSCRIPT_BIN");
+    fs_wasm.put("/suites/01_mandelbrot.R", "print(TRUE)\n");
+
+    let ok_llvm = ReleaseMockLlvmDriver { fail: false };
+    let empty_env = ToolDiscoveryEnv::new(Vec::new());
+    let tools_env = ToolDiscoveryEnv::new(vec![PathBuf::from("/tools")]);
+    let runner_x64 = ReleaseScriptedRunner::new(&fs_wasm, "4.6.2|x86_64");
+    let clock = SteppingClock::new(50);
+
+    let wasi_args = ReleaseRunArgs {
+        platform: ReleasePlatform::Wasm32WasiP1,
+        rook_bin: PathBuf::from("/sdk/rook.wasm"),
+        suite_dirs: vec![PathBuf::from("/suites")],
+        work_dir: PathBuf::from("/work"),
+        json_out: PathBuf::from("/out/wasi-benchmarks.json"),
+        markdown_out: Some(PathBuf::from("/out/wasi-benchmarks.md")),
+        warmup_runs: WarmupRuns::new(1),
+        measured_runs: MeasuredRuns::try_new(2)?,
+        suite_filter: None,
+        rscript_policy: RBaselinePolicy::AutoDetect,
+    };
+    ensure(
+        rook_bench::run_release_benchmarks(
+            &wasi_args,
+            &ok_llvm,
+            &empty_env,
+            &fs_wasm,
+            &runner_x64,
+            &clock,
+        )
+        .is_err(),
+        "Wasm32WasiP1 fails cleanly when wasmtime is missing on PATH",
+    )?;
+    let wasi_rep = rook_bench::run_release_benchmarks(
+        &wasi_args,
+        &ok_llvm,
+        &tools_env,
+        &fs_wasm,
+        &runner_x64,
+        &clock,
+    )?;
+    ensure(
+        wasi_rep.platform == ReleasePlatform::Wasm32WasiP1 && wasi_rep.official_r_version.is_some(),
+        "Wasm32WasiP1 release-run succeeded with native x86_64 Rscript comparison",
+    )?;
+
+    let v8_args = ReleaseRunArgs {
+        platform: ReleasePlatform::Wasm32UnknownV8,
+        rook_bin: PathBuf::from("/sdk/rook_wasm_simd128.wasm"),
+        json_out: PathBuf::from("/out/v8-benchmarks.json"),
+        markdown_out: None,
+        rscript_policy: RBaselinePolicy::Disabled,
+        ..wasi_args
+    };
+    ensure(
+        rook_bench::run_release_benchmarks(
+            &v8_args,
+            &ok_llvm,
+            &empty_env,
+            &fs_wasm,
+            &runner_x64,
+            &clock,
+        )
+        .is_err(),
+        "Wasm32UnknownV8 fails cleanly when node is missing on PATH",
+    )?;
+    let v8_rep = rook_bench::run_release_benchmarks(
+        &v8_args,
+        &ok_llvm,
+        &tools_env,
+        &fs_wasm,
+        &runner_x64,
+        &clock,
+    )?;
+    ensure(
+        v8_rep.platform == ReleasePlatform::Wasm32UnknownV8,
+        "Wasm32UnknownV8 release-run succeeded across O2 and O3",
+    )?;
+
+    let mut fs_v8_err = ReleaseFakeFs::default();
+    fs_v8_err.put("/sdk/rook_wasm_simd128.wasm", "V8_SDK_WASM");
+    fs_v8_err.put("/tools/node", "NODE_BIN");
+    fs_v8_err.put("/suites/01_mandelbrot.R", "print(TRUE)\n");
+    fs_v8_err.fail_write_bytes.insert(PathBuf::from(
+        "/work/wasm32-unknown-unknown/01_mandelbrot/_rook_v8_bench.mjs",
+    ));
+    ensure(
+        rook_bench::run_release_benchmarks(
+            &v8_args,
+            &ok_llvm,
+            &tools_env,
+            &fs_v8_err,
+            &runner_x64,
+            &clock,
+        )
+        .is_err(),
+        "V8 harness write_bytes error propagates",
+    )?;
     Ok(())
 }

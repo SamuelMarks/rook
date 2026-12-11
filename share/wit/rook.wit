@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+/// WASI Preview 2 Component Model WIT contract for the clean-room `rook` R 4.x compiler & runtime.
+package rook:runtime@0.1.0;
+
+/// Core strongly-typed R 4.x scalar, diagnostic, optimization, and evaluation summary types.
+interface types {
+    /// Compiler and runtime optimization level (`-O0`..`-O3`).
+    enum opt-tier {
+        /// Unoptimized fast compilation (`-O0`).
+        o0,
+        /// Local canonicalization, CSE, and LICM (`-O1`).
+        o1,
+        /// Production `linalg` fusion and `SIMD128` vectorization (`-O2`).
+        o2,
+        /// Aggressive loop tiling, FMA/Relaxed-SIMD, and BLAS microkernels (`-O3`).
+        o3,
+    }
+
+    /// Structured diagnostic returned on lexical, syntax, semantic, codegen, or runtime failure.
+    record rook-diagnostic {
+        /// Stable `RookError` diagnostic code (`"E0001"`..`"E0910"`).
+        code: string,
+        /// Rendered multi-span human-readable diagnostic message.
+        message: string,
+        /// Optional 1-based source line number.
+        line: option<u32>,
+        /// Optional 1-based source column number.
+        column: option<u32>,
+    }
+
+    /// Lossless R 4.x scalar representation preserving three-valued logic and `NA_real_` (`1954`) bit payloads.
+    variant r-scalar {
+        /// R `NULL` singleton.
+        null-val,
+        /// Three-valued R `logical` (`none` encodes `NA`).
+        logical(option<bool>),
+        /// Checked 32-bit R `integer` (`none` encodes `NA_integer_` / `i32::MIN`).
+        integer(option<s32>),
+        /// Raw IEEE-754 `u64` bit pattern preserving exact `NA_real_` (`0x7ff8_0000_0000_07a2`) vs `NaN`.
+        double-bits(u64),
+        /// UTF-8 R `character` element (`none` encodes `NA_character_`).
+        text(option<string>),
+        /// Single R `raw` byte (`0x00`..`0xFF`).
+        raw-byte(u8),
+    }
+
+    /// Summary of an evaluated R expression returned across component boundaries.
+    record eval-summary {
+        /// Canonical R `typeof` tag (`"double"`, `"integer"`, `"logical"`, `"character"`, `"list"`, `"null"`).
+        type-tag: string,
+        /// Element length of the resulting R value.
+        length: u64,
+        /// Canonically printed UTF-8 R value representation.
+        formatted: string,
+        /// Direct lossless scalar payload when `length == 1` and atomic (or `NULL`).
+        scalar-preview: option<r-scalar>,
+    }
+}
+
+/// Stateful, isolated R 4.x compiler and execution session interface.
+interface engine {
+    use types.{opt-tier, rook-diagnostic, eval-summary};
+
+    /// Isolated R 4.x evaluation session owning its `.GlobalEnv`, `RtHeap`, and captured `stdout`.
+    resource session {
+        /// Constructs a fresh R session initialized with `args` (`commandArgs()`).
+        constructor(args: list<string>);
+
+        /// Parses, analyzes, JIT-prepares, and evaluates UTF-8 R source `src`.
+        eval-source: func(src: string) -> result<eval-summary, rook-diagnostic>;
+
+        /// Deserializes and executes a pre-lowered `ROOKAOT\x02` binary bundle `rookb`.
+        eval-bundle: func(rookb: list<u8>) -> result<eval-summary, rook-diagnostic>;
+
+        /// Compiles UTF-8 R source `src` at `opt-level` into a portable `.rookb` byte vector.
+        compile-to-rookb: func(src: string, opt-level: opt-tier) -> result<list<u8>, rook-diagnostic>;
+
+        /// Compiles UTF-8 R source `src` at `opt-level` (with optional `relaxed-simd`) into a standalone `.wasm` module.
+        compile-to-wasm: func(src: string, opt-level: opt-tier, relaxed-simd: bool) -> result<list<u8>, rook-diagnostic>;
+
+        /// Formats UTF-8 R source `src` canonically (or trivia-preserving when `lossless` is `true`).
+        format-source: func(src: string, lossless: bool) -> result<string, rook-diagnostic>;
+
+        /// Runs static lexical, syntax, scope, purity, and type-lattice verification on `src`.
+        check-source: func(src: string) -> result<string, rook-diagnostic>;
+
+        /// Drains and returns all UTF-8 `stdout` emitted since the previous call.
+        take-stdout: func() -> string;
+
+        /// Returns live `RtHeap` byte usage for this session.
+        heap-bytes: func() -> u64;
+
+        /// Releases reusable scratch buffer pools to minimize linear-memory resident footprint.
+        trim-memory: func();
+    }
+}
+
+/// Self-contained WASI Preview 2 world exported by `rook` component builds (`wasm32-wasip2`).
+world rook-runtime {
+    /// Exported R scalar, diagnostic, and summary types.
+    export types;
+    /// Exported stateful R compiler and runtime engine.
+    export engine;
+}

@@ -239,7 +239,28 @@ pub struct RegisteredNativeKernel {
 }
 
 /// Default maximum nested closure/fast-plan call depth (`options(expressions = 5000)`).
+/// Default maximum closure recursion ceiling on 64-bit native targets (`5000`).
 pub const DEFAULT_MAX_RECURSION_DEPTH: usize = 5000;
+
+/// Safe host-frame recursion ceiling on WebAssembly targets (`1024`; heap-backed `FastExecStack`
+/// self-recursion supports `> 1,000,000` R frames without consuming WASM call-stack frames).
+pub const WASM_MAX_HOST_RECURSION_DEPTH: usize = 1024;
+
+/// Selects the default host-frame recursion limit for `arch` (`std::env::consts::ARCH`).
+///
+/// # Arguments
+/// * `arch` - Compile-time or runtime architecture identifier (`"wasm32"`, `"wasm64"`, `"aarch64"`, `"x86_64"`).
+///
+/// # Returns
+/// [`WASM_MAX_HOST_RECURSION_DEPTH`] on WebAssembly architectures, [`DEFAULT_MAX_RECURSION_DEPTH`] otherwise.
+#[must_use]
+pub const fn default_max_recursion_depth_for_arch(arch: &str) -> usize {
+    if arch.eq_ignore_ascii_case("wasm32") || arch.eq_ignore_ascii_case("wasm64") {
+        WASM_MAX_HOST_RECURSION_DEPTH
+    } else {
+        DEFAULT_MAX_RECURSION_DEPTH
+    }
+}
 
 /// Minimum live environment/promise threshold before automatic mark-sweep collection runs.
 pub const MIN_GC_THRESHOLD: usize = 4096;
@@ -365,7 +386,7 @@ impl Vm {
             gc_pinned_rvals: Vec::new(),
             fast_stack_pool: Vec::new(),
             active_fast_plans: 0,
-            max_recursion_depth: DEFAULT_MAX_RECURSION_DEPTH,
+            max_recursion_depth: default_max_recursion_depth_for_arch(std::env::consts::ARCH),
             call_stack: Vec::new(),
             handler_stack: Vec::new(),
             restart_stack: Vec::new(),

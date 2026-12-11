@@ -1,0 +1,27 @@
+{
+  "name": "@rook-lang/wasm",
+  "version": "0.0.1",
+  "description": "Zero-dependency WebAssembly SIMD128 ESM & TypeScript SDK for the clean-room rook R 4.x compiler and runtime.",
+  "license": "Apache-2.0 WITH LLVM-exception",
+  "type": "module",
+  "main": "./rook.mjs",
+  "types": "./rook.d.ts",
+  "exports": {
+    ".": {
+      "types": "./rook.d.ts",
+      "import": "./rook.mjs"
+    },
+    "./worker": {
+      "types": "./rook.d.ts",
+      "import": "./rook_worker.mjs"
+    }
+  },
+  "files": [
+    "rook.mjs",
+    "rook_worker.mjs",
+    "rook.d.ts"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

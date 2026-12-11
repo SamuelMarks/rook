@@ -32,6 +32,10 @@ rust-toolchain.toml   text eol=lf
 *.rir                 text eol=lf
 *.mlir                text eol=lf
 *.ll                  text eol=lf
+*.wat                 text eol=lf
+*.wit                 text eol=lf
+*.mjs                 text eol=lf
+*.d.ts                text eol=lf
 *.spec                text eol=lf
 
 # ==============================================================================

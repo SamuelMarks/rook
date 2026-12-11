@@ -26,11 +26,18 @@ pub mod mlir;
 pub mod msvc;
 /// Strongly-typed target container formats, C-ABI calling conventions, CRT linkage, and SIMD tiers.
 pub mod target_spec;
+/// Pure-Rust `.wasm` / `.wat` `SIMD128` encoder and validator.
+pub mod wasm_emit;
+/// `MlirModule` to `WasmModule` structured lowering.
+pub mod wasm_lower;
+/// Hexagonal `wasi-sdk` / `wasm-ld` / `wasm-opt` AOT driver.
+pub mod wasm_toolchain;
 
 pub use aot::{
     AotCompiler, ClangToolDriver, LinkerStripPolicy, LlvmToolDriver, build_pe_inproc_driver_ll,
-    build_self_contained_driver_ll, escape_win32_cmdline_arg, extract_link_dir_from_ir,
-    extract_triple_from_ir, locate_driver_shared_lib_dir, resolve_clang_toolchain,
+    build_self_contained_driver_ll, build_wasi_standalone_driver_ll, escape_win32_cmdline_arg,
+    extract_link_dir_from_ir, extract_triple_from_ir, locate_driver_shared_lib_dir,
+    resolve_clang_toolchain,
 };
 pub use context::{
     CodegenContext, HostArch, HostOs, MlirDialect, OptLevel, TargetConfig, codegen_err,
@@ -49,4 +56,20 @@ pub use msvc::{
 };
 pub use target_spec::{
     BinaryObjectFormat, CallingConvAbi, CrtLinkage, HostCpuCapabilities, MsvcArch, SimdIsaTier,
+    TargetArchFamily,
+};
+pub use wasm_emit::{
+    SharedMemoryWasmJitPort, TypedWasmModule, Unvalidated, Validated, WASM_MAGIC, WASM_VERSION,
+    WasmDataSegment, WasmDefinedFunc, WasmExport, WasmExportKind, WasmFuncType, WasmGlobal,
+    WasmImport, WasmImportKind, WasmInstr, WasmMemoryLimits, WasmModule, WasmValType,
+    decode_sleb128_i32, decode_sleb128_i64, decode_uleb128_u32, decode_uleb128_u64,
+    emit_shared_memory_simd_kernel_wasm, encode_instr, encode_sleb128_i32, encode_sleb128_i64,
+    encode_uleb128_u32, encode_uleb128_u64, encode_wasm_module, format_instr_wat, print_wat_module,
+    validate_wasm_binary_header, validate_wasm_module,
+};
+pub use wasm_lower::{lower_mlir_to_wasm, lower_mlir_to_wasm_with_bundle, mlir_type_to_wasm};
+pub use wasm_toolchain::{
+    OsWasmProbe, ResolvedWasmToolchain, WasmExecModel, WasmOptConfig, WasmOptProfile,
+    WasmProbePort, build_wasm_clang_link_args, build_wasm_opt_args, find_exe_in_dirs,
+    resolve_wasm_toolchain, run_wasm_opt_pass, wasm_linker_failed_err,
 };

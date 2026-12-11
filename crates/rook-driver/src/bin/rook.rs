@@ -12,7 +12,10 @@ use std::process::ExitCode;
 /// Process [`ExitCode`] (`0` on success, non-zero on failure).
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
+    #[cfg(not(target_family = "wasm"))]
     let self_exe = std::env::current_exe().ok();
+    #[cfg(target_family = "wasm")]
+    let self_exe: Option<std::path::PathBuf> = None;
     let stdin = io::stdin();
     let mut stdin_lock = stdin.lock();
     let mut stdout = io::stdout();

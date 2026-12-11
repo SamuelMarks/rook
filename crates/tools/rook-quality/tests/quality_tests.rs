@@ -183,6 +183,51 @@ fn cli_and_orchestrator_cover_all_success_and_error_paths() -> RookResult<()> {
 
     let _ = fs::remove_dir_all(&tmp);
 
+    // `check-v8-cov` missing arg, valid directory, and invalid directory
+    ensure(
+        run_cli_with_executor(
+            &["rook-quality".to_owned(), "check-v8-cov".to_owned()],
+            Path::new("/unused"),
+            &ok_stub,
+        )
+        .is_err(),
+        "check-v8-cov requires <v8_cov_dir>",
+    )?;
+    let v8_dir = std::env::temp_dir().join(format!("rook_qual_v8_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&v8_dir);
+    fs::create_dir_all(&v8_dir)?;
+    fs::write(
+        v8_dir.join("coverage-0.json"),
+        r#"{"result":[
+            {"url":"file:///share/wasm/rook.mjs","functions":[{"functionName":"f","isBlockCoverage":true,"ranges":[{"startOffset":0,"endOffset":10,"count":1}]}]},
+            {"url":"file:///share/wasm/rook_worker.mjs","functions":[{"functionName":"w","isBlockCoverage":true,"ranges":[{"startOffset":0,"endOffset":10,"count":1}]}]}
+        ]}"#,
+    )?;
+    let v8_msg = run_cli_with_executor(
+        &[
+            "rook-quality".to_owned(),
+            "check-v8-cov".to_owned(),
+            v8_dir.to_string_lossy().into_owned(),
+        ],
+        Path::new("/unused"),
+        &ok_stub,
+    )?;
+    let _ = fs::remove_dir_all(&v8_dir);
+    ensure(v8_msg.contains("v8-cov ok"), "check-v8-cov passing summary")?;
+    ensure(
+        run_cli_with_executor(
+            &[
+                "rook-quality".to_owned(),
+                "check-v8-cov".to_owned(),
+                "/nonexistent_v8_cov_dir_99999".to_owned(),
+            ],
+            Path::new("/unused"),
+            &ok_stub,
+        )
+        .is_err(),
+        "check-v8-cov propagates verification error",
+    )?;
+
     // Invoke the real `rook-quality` binary with no args so `src/main.rs` is 100% covered!
     let bin_out = Command::new(env!("CARGO_BIN_EXE_rook-quality")).output()?;
     ensure(

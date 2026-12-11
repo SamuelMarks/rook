@@ -7,7 +7,7 @@
 
 use rook_error::{RookError, RookResult};
 
-/// Native binary container format derived from an LLVM target triple.
+/// Native or WebAssembly binary container format derived from an LLVM target triple.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BinaryObjectFormat {
     /// Apple macOS / Darwin `Mach-O` container (`*-apple-*`).
@@ -16,6 +16,8 @@ pub enum BinaryObjectFormat {
     Elf,
     /// Microsoft Windows `PE`/`COFF` container (`*-windows-*`).
     PeCoff,
+    /// WebAssembly binary module container (`wasm32-*`, `wasm64-*`).
+    Wasm,
 }
 
 impl BinaryObjectFormat {
@@ -29,7 +31,9 @@ impl BinaryObjectFormat {
     #[must_use]
     pub fn from_target_triple(triple: &str) -> Self {
         let lower = triple.to_ascii_lowercase();
-        if lower.contains("apple") || lower.contains("darwin") {
+        if lower.starts_with("wasm32") || lower.starts_with("wasm64") {
+            Self::Wasm
+        } else if lower.contains("apple") || lower.contains("darwin") {
             Self::MachO
         } else if lower.contains("windows") {
             Self::PeCoff
@@ -38,31 +42,31 @@ impl BinaryObjectFormat {
         }
     }
 
-    /// Canonical relocatable object file extension (`"obj"` on `PE`/`COFF`, `"o"` on Unix).
+    /// Canonical relocatable object file extension (`"obj"` on `PE`/`COFF`, `"o"` on Unix and `WASM`).
     ///
     /// # Returns
     /// Object extension without leading dot.
     #[must_use]
     pub const fn object_ext(self) -> &'static str {
         match self {
-            Self::MachO | Self::Elf => "o",
+            Self::MachO | Self::Elf | Self::Wasm => "o",
             Self::PeCoff => "obj",
         }
     }
 
-    /// Canonical assembly text extension (`"asm"` on `PE`/`COFF`, `"s"` on Unix).
+    /// Canonical assembly text extension (`"asm"` on `PE`/`COFF`, `"s"` on Unix and `WASM`).
     ///
     /// # Returns
     /// Assembly extension without leading dot.
     #[must_use]
     pub const fn asm_ext(self) -> &'static str {
         match self {
-            Self::MachO | Self::Elf => "s",
+            Self::MachO | Self::Elf | Self::Wasm => "s",
             Self::PeCoff => "asm",
         }
     }
 
-    /// Canonical executable filename suffix (`".exe"` on `PE`/`COFF`, `""` on Unix).
+    /// Canonical executable filename suffix (`".exe"` on `PE`/`COFF`, `".wasm"` on `WASM`, `""` on Unix).
     ///
     /// # Returns
     /// Static executable suffix string.
@@ -71,24 +75,26 @@ impl BinaryObjectFormat {
         match self {
             Self::MachO | Self::Elf => "",
             Self::PeCoff => ".exe",
+            Self::Wasm => ".wasm",
         }
     }
 
-    /// Canonical dynamic shared-library filename for `rook-driver`.
+    /// Canonical dynamic shared-library or module filename for `rook-driver` / `rook-wasm`.
     ///
     /// # Returns
-    /// `"librook_driver.dylib"`, `"librook_driver.so"`, or `"rook_driver.dll"`.
+    /// `"librook_driver.dylib"`, `"librook_driver.so"`, `"rook_driver.dll"`, or `"rook_wasm.wasm"`.
     #[must_use]
     pub const fn driver_shared_lib_filename(self) -> &'static str {
         match self {
             Self::MachO => "librook_driver.dylib",
             Self::Elf => "librook_driver.so",
             Self::PeCoff => "rook_driver.dll",
+            Self::Wasm => "rook_wasm.wasm",
         }
     }
 }
 
-/// Hardware C-ABI calling convention for `extern "C"` aggregate parameters and returns.
+/// Hardware or virtual-machine C-ABI calling convention for `extern "C"` aggregate parameters and returns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CallingConvAbi {
     /// System V AMD64 (`x86_64` Unix): 16-byte structs in `RDI`+`RSI` / `RAX`+`RDX`.
@@ -97,6 +103,8 @@ pub enum CallingConvAbi {
     Win64Msvc,
     /// ARM 64-bit `AAPCS64` (`aarch64` Unix & Windows): 16-byte structs in `X0`+`X1`.
     Aapcs64,
+    /// WebAssembly Basic C ABI (`wasm32-*`, `wasm64-*`): multi-field aggregates use indirect `ptr` and `sret`.
+    WasmBasicCAbi,
 }
 
 impl CallingConvAbi {
@@ -110,7 +118,11 @@ impl CallingConvAbi {
     #[must_use]
     pub fn from_target_triple(triple: &str) -> Self {
         let lower = triple.to_ascii_lowercase();
-        if lower.contains("aarch64") || (lower.contains("arm64") && !lower.contains("arm64ec")) {
+        if lower.starts_with("wasm32") || lower.starts_with("wasm64") {
+            Self::WasmBasicCAbi
+        } else if lower.contains("aarch64")
+            || (lower.contains("arm64") && !lower.contains("arm64ec"))
+        {
             Self::Aapcs64
         } else if lower.contains("windows") {
             Self::Win64Msvc
@@ -120,13 +132,23 @@ impl CallingConvAbi {
     }
 
     /// Returns `true` when 16-byte `#[repr(C)]` aggregates (`Sexp`, `F64KernelResult`) must be
-    /// passed by hidden pointer and returned via `sret` (`Win64Msvc`).
+    /// passed by hidden pointer and returned via `sret` (`Win64Msvc` and `WasmBasicCAbi`).
     ///
     /// # Returns
-    /// `true` for [`Self::Win64Msvc`], `false` for [`Self::SysVAmd64`] and [`Self::Aapcs64`].
+    /// `true` for [`Self::Win64Msvc`] and [`Self::WasmBasicCAbi`], `false` otherwise.
     #[must_use]
     pub const fn passes_16byte_struct_indirectly(self) -> bool {
-        matches!(self, Self::Win64Msvc)
+        matches!(self, Self::Win64Msvc | Self::WasmBasicCAbi)
+    }
+
+    /// Returns `true` when multi-field 8-byte structs (`CheckedI32Result`, `AbiReleaseResult`)
+    /// also pass indirectly via `sret` (`WasmBasicCAbi` rule: any struct with `> 1` scalar field).
+    ///
+    /// # Returns
+    /// `true` for [`Self::WasmBasicCAbi`], `false` for hardware register-packing ABIs.
+    #[must_use]
+    pub const fn passes_multi_field_8byte_struct_indirectly(self) -> bool {
+        matches!(self, Self::WasmBasicCAbi)
     }
 }
 
@@ -249,7 +271,45 @@ impl CrtLinkage {
     }
 }
 
-/// Hardware SIMD instruction-set tier governing LLVM vector lane widths and target features.
+/// Architecture family used to validate `--target-cpu` overrides across native and WebAssembly targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TargetArchFamily {
+    /// 64-bit x86 (`x86_64-*`, `arm64ec-pc-windows-msvc`).
+    X86_64,
+    /// 64-bit ARM (`aarch64-*`, `arm64-apple-*`).
+    Arm64,
+    /// 32-bit WebAssembly (`wasm32-*`).
+    Wasm32,
+    /// 64-bit `Memory64` WebAssembly (`wasm64-*`).
+    Wasm64,
+}
+
+impl TargetArchFamily {
+    /// Classifies an LLVM target `triple` into its [`TargetArchFamily`].
+    ///
+    /// # Arguments
+    /// * `triple` - LLVM target triple string.
+    ///
+    /// # Returns
+    /// Matching [`TargetArchFamily`].
+    #[must_use]
+    pub fn from_target_triple(triple: &str) -> Self {
+        let lower = triple.to_ascii_lowercase();
+        if lower.starts_with("wasm64") {
+            Self::Wasm64
+        } else if lower.starts_with("wasm32") {
+            Self::Wasm32
+        } else if lower.contains("aarch64")
+            || (lower.contains("arm64") && !lower.contains("arm64ec"))
+        {
+            Self::Arm64
+        } else {
+            Self::X86_64
+        }
+    }
+}
+
+/// Hardware or WebAssembly SIMD instruction-set tier governing vector lane widths and target features.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SimdIsaTier {
     /// `x86-64-v2` (`SSE4.2` + `POPCNT`, 128-bit XMM: `2 x f64`, `4 x i32` — Windows 11 x64 baseline).
@@ -260,6 +320,14 @@ pub enum SimdIsaTier {
     X86_64V4,
     /// `AArch64` `NEON` + `FP-ARMv8` (`4 x f64` unrolled 2x128-bit, `8 x i32` unrolled 2x128-bit).
     Arm64Neon,
+    /// Portable scalar WebAssembly MVP (`+mutable-globals,+sign-ext,+nontrapping-fptoint`).
+    WasmMvpScalar,
+    /// IEEE-deterministic 128-bit WebAssembly `SIMD128` (`v128`: `2 x f64`, `4 x i32`).
+    WasmSimd128,
+    /// High-throughput WebAssembly `Relaxed-SIMD` + `Tail-Call` (`f64x2.relaxed_madd`, `return_call`).
+    WasmRelaxedSimd128,
+    /// Shared-memory multi-threaded WebAssembly `SIMD128` (`+atomics,+bulk-memory,+simd128`).
+    WasmThreadsSimd128,
 }
 
 impl SimdIsaTier {
@@ -273,7 +341,9 @@ impl SimdIsaTier {
             Self::X86_64V2 => "x86-64-v2",
             Self::X86_64V3 => "x86-64-v3",
             Self::X86_64V4 => "x86-64-v4",
-            Self::Arm64Neon => "generic",
+            Self::Arm64Neon | Self::WasmSimd128 | Self::WasmThreadsSimd128 => "generic",
+            Self::WasmMvpScalar => "mvp",
+            Self::WasmRelaxedSimd128 => "bleeding-edge",
         }
     }
 
@@ -288,49 +358,70 @@ impl SimdIsaTier {
             Self::X86_64V3 => "+avx2,+fma,+bmi,+bmi2,+lzcnt,+movbe,+f16c",
             Self::X86_64V4 => "+avx512f,+avx512dq,+avx512bw,+avx512vl,+fma",
             Self::Arm64Neon => "+neon,+fp-armv8",
+            Self::WasmMvpScalar => "+mutable-globals,+sign-ext,+nontrapping-fptoint",
+            Self::WasmSimd128 => {
+                "+simd128,+bulk-memory,+mutable-globals,+sign-ext,+nontrapping-fptoint,+reference-types,+multivalue"
+            }
+            Self::WasmRelaxedSimd128 => {
+                "+simd128,+relaxed-simd,+tail-call,+extended-const,+bulk-memory,+mutable-globals,+sign-ext,+nontrapping-fptoint,+reference-types,+multivalue"
+            }
+            Self::WasmThreadsSimd128 => {
+                "+atomics,+bulk-memory,+mutable-globals,+simd128,+sign-ext,+nontrapping-fptoint"
+            }
         }
     }
 
-    /// Preferred `f64` SIMD lane count (`2`, `4`, or `8`).
+    /// Preferred `f64` SIMD lane count (`1`, `2`, `4`, or `8`).
     ///
     /// # Returns
     /// Non-zero `f64` lane count.
     #[must_use]
     pub const fn f64_simd_lanes(self) -> u32 {
         match self {
-            Self::X86_64V2 => 2,
+            Self::WasmMvpScalar => 1,
+            Self::X86_64V2
+            | Self::WasmSimd128
+            | Self::WasmRelaxedSimd128
+            | Self::WasmThreadsSimd128 => 2,
             Self::X86_64V3 | Self::Arm64Neon => 4,
             Self::X86_64V4 => 8,
         }
     }
 
-    /// Preferred `i32` SIMD lane count (`4`, `8`, or `16`).
+    /// Preferred `i32` SIMD lane count (`1`, `4`, `8`, or `16`).
     ///
     /// # Returns
     /// Non-zero `i32` lane count.
     #[must_use]
     pub const fn i32_simd_lanes(self) -> u32 {
         match self {
-            Self::X86_64V2 => 4,
+            Self::WasmMvpScalar => 1,
+            Self::X86_64V2
+            | Self::WasmSimd128
+            | Self::WasmRelaxedSimd128
+            | Self::WasmThreadsSimd128 => 4,
             Self::X86_64V3 | Self::Arm64Neon => 8,
             Self::X86_64V4 => 16,
         }
     }
 
-    /// Parses a `--target-cpu <cpu>` CLI override against whether the target is `AArch64` (`is_arm64`).
+    /// Parses a `--target-cpu <cpu>` CLI override against a [`TargetArchFamily`].
     ///
     /// # Arguments
-    /// * `is_arm64` - `true` when the target architecture is `aarch64` / `arm64` (excluding `arm64ec` x64-emulated CPU strings).
-    /// * `cpu` - Requested CPU identifier (`"native"`, `"generic"`, `"x86-64-v2"`, `"x86-64-v3"`, `"x86-64-v4"`, `"apple-m1"`, `"oryon-1"`).
+    /// * `arch` - Target architecture family (`X86_64`, `Arm64`, `Wasm32`, or `Wasm64`).
+    /// * `cpu` - Requested CPU identifier.
     ///
     /// # Returns
     /// Pair `(SimdIsaTier, resolved_llvm_cpu_name)`.
     ///
     /// # Errors
-    /// Returns [`RookError::UnsupportedTargetSpec`] (`E0803`) when `cpu` is unknown or incompatible with `is_arm64`.
-    pub fn from_cpu_str(is_arm64: bool, cpu: &str) -> RookResult<(Self, &'static str)> {
-        if is_arm64 {
-            match cpu {
+    /// Returns [`RookError::UnsupportedTargetSpec`] (`E0803`) when `cpu` is unknown for `arch`.
+    pub fn from_arch_and_cpu(
+        arch: TargetArchFamily,
+        cpu: &str,
+    ) -> RookResult<(Self, &'static str)> {
+        match arch {
+            TargetArchFamily::Arm64 => match cpu {
                 "generic" => Ok((Self::Arm64Neon, "generic")),
                 "native" | "apple-m1" => Ok((Self::Arm64Neon, "apple-m1")),
                 "oryon-1" | "snapdragon-x" => Ok((Self::Arm64Neon, "oryon-1")),
@@ -339,9 +430,8 @@ impl SimdIsaTier {
                     value: cpu.to_owned(),
                     supported: "generic, native, apple-m1, oryon-1",
                 }),
-            }
-        } else {
-            match cpu {
+            },
+            TargetArchFamily::X86_64 => match cpu {
                 "x86-64-v2" | "generic" => Ok((Self::X86_64V2, "x86-64-v2")),
                 "x86-64-v3" | "native" | "avx2" => Ok((Self::X86_64V3, "x86-64-v3")),
                 "x86-64-v4" | "avx512" => Ok((Self::X86_64V4, "x86-64-v4")),
@@ -350,8 +440,39 @@ impl SimdIsaTier {
                     value: cpu.to_owned(),
                     supported: "generic, x86-64-v2, x86-64-v3, x86-64-v4, native",
                 }),
-            }
+            },
+            TargetArchFamily::Wasm32 | TargetArchFamily::Wasm64 => match cpu {
+                "mvp" => Ok((Self::WasmMvpScalar, "mvp")),
+                "generic" | "simd128" | "native" => Ok((Self::WasmSimd128, "generic")),
+                "relaxed-simd" | "bleeding-edge" => Ok((Self::WasmRelaxedSimd128, "bleeding-edge")),
+                "threads-simd128" => Ok((Self::WasmThreadsSimd128, "generic")),
+                _ => Err(RookError::UnsupportedTargetSpec {
+                    flag: "--target-cpu",
+                    value: cpu.to_owned(),
+                    supported: "mvp, generic, simd128, relaxed-simd, bleeding-edge, threads-simd128",
+                }),
+            },
         }
+    }
+
+    /// Parses a `--target-cpu <cpu>` CLI override for native `AArch64` vs `x86_64` targets.
+    ///
+    /// # Arguments
+    /// * `is_arm64` - `true` when the target architecture is `aarch64` / `arm64`.
+    /// * `cpu` - Requested CPU identifier.
+    ///
+    /// # Returns
+    /// Pair `(SimdIsaTier, resolved_llvm_cpu_name)`.
+    ///
+    /// # Errors
+    /// Returns [`RookError::UnsupportedTargetSpec`] (`E0803`) when `cpu` is unknown.
+    pub fn from_cpu_str(is_arm64: bool, cpu: &str) -> RookResult<(Self, &'static str)> {
+        let arch = if is_arm64 {
+            TargetArchFamily::Arm64
+        } else {
+            TargetArchFamily::X86_64
+        };
+        Self::from_arch_and_cpu(arch, cpu)
     }
 }
 

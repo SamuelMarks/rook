@@ -8,7 +8,7 @@
 
 use crate::fast_plan::{FastArithKind, FastCmpKind, LocalSlotIdx};
 use crate::value::{AtomicStorage, EvalOutput, FlowResult, LangCall, RVal};
-use rook_core::{RDouble, RInteger};
+use rook_core::{CANONICAL_NAN_BITS, RDouble, RInteger, fast_contract_fma_f64};
 use rook_error::RookError;
 use rook_rt::kernels::{
     NAN_PRODUCED_WARNING, rook_rt_f64_idiv, rook_rt_f64_mod, rook_rt_f64_neg, rook_rt_f64_pow,
@@ -1347,9 +1347,9 @@ pub fn exec_inline_small_axpy(
             *d1 = eval_unboxed_f64_fma(eff_alpha, y1, x1);
             *d2 = eval_unboxed_f64_fma(eff_alpha, y2, x2);
         } else {
-            *d0 = eff_alpha.mul_add(y0, x0);
-            *d1 = eff_alpha.mul_add(y1, x1);
-            *d2 = eff_alpha.mul_add(y2, x2);
+            *d0 = fast_contract_fma_f64(eff_alpha, y0, x0);
+            *d1 = fast_contract_fma_f64(eff_alpha, y1, x1);
+            *d2 = fast_contract_fma_f64(eff_alpha, y2, x2);
         }
     } else {
         for i in 0..usize::from(x.len) {
@@ -1360,6 +1360,26 @@ pub fn exec_inline_small_axpy(
     }
     dst.len = x.len;
     true
+}
+
+/// Normalizes any fresh IEEE-754 `NaN` produced from non-`NaN` operands to [`CANONICAL_NAN_BITS`].
+///
+/// Prevents non-deterministic WebAssembly or x86 `NaN` sign bits and payloads (`0.0 * Inf`, `Inf - Inf`,
+/// `0.0 / 0.0`) from colliding with `NA_real_` (`1954`).
+///
+/// # Arguments
+/// * `raw` - Raw IEEE-754 `f64` result from non-`NaN` inputs.
+///
+/// # Returns
+/// `raw` unchanged when non-`NaN`, or canonical quiet `NaN` when `raw.is_nan()`.
+#[inline]
+#[must_use]
+pub const fn canonicalize_fresh_nan_f64(raw: f64) -> f64 {
+    if raw.is_nan() {
+        f64::from_bits(CANONICAL_NAN_BITS)
+    } else {
+        raw
+    }
 }
 
 /// Evaluates an unboxed scalar `f64` binary arithmetic operation preserving `NA_real_` (`1954`)
@@ -1382,10 +1402,10 @@ pub fn eval_unboxed_f64_arith(
 ) -> f64 {
     if !(a.is_nan() | b.is_nan()) {
         match kind {
-            FastArithKind::Add => return a + b,
-            FastArithKind::Sub => return a - b,
-            FastArithKind::Mul => return a * b,
-            FastArithKind::Div => return a / b,
+            FastArithKind::Add => return canonicalize_fresh_nan_f64(a + b),
+            FastArithKind::Sub => return canonicalize_fresh_nan_f64(a - b),
+            FastArithKind::Mul => return canonicalize_fresh_nan_f64(a * b),
+            FastArithKind::Div => return canonicalize_fresh_nan_f64(a / b),
             FastArithKind::Pow => return f64::from_bits(rook_rt_f64_pow(a.to_bits(), b.to_bits())),
             FastArithKind::Mod => {
                 let res = RDouble::from_raw_bits(rook_rt_f64_mod(a.to_bits(), b.to_bits()));
@@ -1429,7 +1449,7 @@ pub fn eval_unboxed_f64_arith(
 #[must_use]
 pub fn eval_unboxed_f64_fma(a: f64, b: f64, c: f64) -> f64 {
     if !(a.is_nan() | b.is_nan() | c.is_nan()) {
-        return a.mul_add(b, c);
+        return canonicalize_fresh_nan_f64(fast_contract_fma_f64(a, b, c));
     }
     let prod = RDouble::from_raw_bits(a.to_bits()).r_mul(RDouble::from_raw_bits(b.to_bits()));
     f64::from_bits(prod.r_add(RDouble::from_raw_bits(c.to_bits())).to_bits())
@@ -1446,7 +1466,7 @@ pub fn eval_unboxed_f64_fma(a: f64, b: f64, c: f64) -> f64 {
 #[must_use]
 pub fn eval_unboxed_f64_sub(a: f64, b: f64) -> f64 {
     if !(a.is_nan() | b.is_nan()) {
-        return a - b;
+        return canonicalize_fresh_nan_f64(a - b);
     }
     f64::from_bits(
         RDouble::from_raw_bits(a.to_bits())
@@ -1469,7 +1489,9 @@ pub fn eval_unboxed_f64_sub(a: f64, b: f64) -> f64 {
 #[must_use]
 pub fn eval_unboxed_sum_sq3_eps(va: f64, vb: f64, vc: f64, eps: f64) -> f64 {
     if !(va.is_nan() | vb.is_nan() | vc.is_nan() | eps.is_nan()) {
-        return vc.mul_add(vc, vb.mul_add(vb, va * va)) + eps;
+        return canonicalize_fresh_nan_f64(
+            fast_contract_fma_f64(vc, vc, fast_contract_fma_f64(vb, vb, va * va)) + eps,
+        );
     }
     let s1 = RDouble::from_raw_bits(va.to_bits()).r_mul(RDouble::from_raw_bits(va.to_bits()));
     let s2 = eval_unboxed_f64_fma(vb, vb, f64::from_bits(s1.to_bits()));
@@ -1497,11 +1519,11 @@ pub fn eval_unboxed_sum_sq3_eps(va: f64, vb: f64, vc: f64, eps: f64) -> f64 {
 pub fn eval_unboxed_scaled_prod_acc(cur: f64, m_val: f64, va: f64, vb: f64, negate: bool) -> f64 {
     if !(cur.is_nan() | m_val.is_nan() | va.is_nan() | vb.is_nan()) {
         let ma = m_val * va;
-        return if negate {
-            ma.mul_add(-vb, cur)
+        return canonicalize_fresh_nan_f64(if negate {
+            fast_contract_fma_f64(ma, -vb, cur)
         } else {
-            ma.mul_add(vb, cur)
-        };
+            fast_contract_fma_f64(ma, vb, cur)
+        });
     }
     let ma = f64::from_bits(
         RDouble::from_raw_bits(m_val.to_bits())

@@ -1,6 +1,6 @@
 # Rook Compiler & Toolchain Architecture
 
-This document provides the comprehensive architectural blueprint for **Rook** (`rook`): its multi-stage compilation philosophy, 22-crate workspace dependency graph, foundational data structures, clean-room R scalar domains, frontend prescanner/parser/unparser internals, static semantic analyzer (including static frame-escape & self-recursion analysis), High-Level R IR (`HLRIR`) and optimization passes (including small-vector SROA), mid-level bufferized `RIR`, clean-room `rook-rt` runtime (radix `sort`/`order`, open-addressed hash `match`, `LapackBackend` + blocked `WY` factorizations, and `.RookCall` foreign C-ABI), `rook-eval` register VM (`FastExecStack`, unboxed `f64`/`i32` registers, `EnvArena`/`PromiseArena` mark-sweep GC, and portable `ROOKAOT\x02` `.rookb` bytecode bundles), MLIR/LLVM `rook-codegen` (with `@ROOK_NATIVE_KERNELS` AOT dispatch), and `rook-driver` CLIs.
+This document provides the comprehensive architectural blueprint for **Rook** (`rook`): its multi-stage compilation philosophy, 23-crate workspace dependency graph, foundational data structures, clean-room R scalar domains, frontend prescanner/parser/unparser internals, static semantic analyzer (including static frame-escape & self-recursion analysis), High-Level R IR (`HLRIR`) and optimization passes (including small-vector SROA), mid-level bufferized `RIR`, clean-room `rook-rt` runtime (radix `sort`/`order`, open-addressed hash `match`, `LapackBackend` + blocked `WY` factorizations, WebAssembly `SIMD128` `v128` microkernels, and `.RookCall` foreign C-ABI), `rook-eval` register VM (`FastExecStack`, unboxed `f64`/`i32` registers, `EnvArena`/`PromiseArena` mark-sweep GC, and portable `ROOKAOT\x02` `.rookb` bytecode bundles), MLIR/LLVM/WASM `rook-codegen` (`wasm_emit`, `wasm_lower`, `wasm_toolchain`, and `@ROOK_NATIVE_KERNELS` AOT dispatch), `rook-wasm` zero-copy browser/ESM C-ABI bridge, and `rook-driver` CLIs.
 
 Rook is a clean-room **R 4.x AOT/JIT compiler, static analyzer, high-level optimizer, register VM, and runtime** written in Rust (Edition 2024) under the **`Apache-2.0 WITH LLVM-exception`** license, taking direct architectural inspiration from [LLVM Flang (`f18`)](https://flang.llvm.org/).
 
@@ -58,7 +58,7 @@ Attempting to lower R ASTs directly into low-level LLVM IR mixes high-level sema
 | `flang` / `flang -fc1` | [`rook-driver`](crates/rook-driver) | User-facing `rook` CLI (`build`, `build --portable` `.rookb`, `run`, `exec-bundle`, `check`, `fmt`, `repl`) and developer `rook-fc1` stage emitter | **Implemented (Workspace)** |
 | `lit` + `FileCheck` | [`rook-lit`](crates/tools/rook-lit) | Pure-Rust directive parser, `[[VAR:regex]]` capture engine, and `rayon` parallel sandboxed runner | **Implemented (Workspace)** |
 
-> **Workspace Boundary Note:** Root [`Cargo.toml`](Cargo.toml) defines **22 active workspace members** (14 compiler, runtime, evaluator, codegen, and driver crates under `crates/`, plus 8 verification, conformance, and differential benchmarking crates under `crates/tools/`).
+> **Workspace Boundary Note:** Root [`Cargo.toml`](Cargo.toml) defines **23 active workspace members** (15 compiler, runtime, evaluator, codegen, WebAssembly bridge, and driver crates under `crates/`, plus 8 verification, conformance, and differential benchmarking crates under `crates/tools/`).
 
 ---
 
@@ -880,6 +880,7 @@ Rook provides first-class, zero-`vcvarsall.bat` native compilation and optimizat
 | **`Win64Msvc`** | `x86_64-pc-windows-msvc`, `arm64ec-pc-windows-msvc` | Hidden `sret(%rook.sexp)` pointer in `RCX`; 16 B params passed indirectly via `ptr align 8` | Single 64-bit integer register (`RAX`) | `XMM6`–`XMM15` non-volatile; 32 B shadow space; mandatory `uwtable` (`.pdata`/`.xdata` SEH) |
 | **`Aapcs64`** | `aarch64-pc-windows-msvc`, `aarch64-apple-darwin`, `aarch64-unknown-linux-gnu` | Direct two-register aggregate in `X0`+`X1` (`X8` indirect result reg) | Single 64-bit register (`X0`) | 128-bit `NEON` (`v8`–`v15` low 64 bits callee-saved); `.pdata`/`.xdata` SEH on PE/COFF |
 | **`SysVAmd64`** | `x86_64-unknown-linux-gnu`, `x86_64-apple-darwin` | Direct two-register aggregate in `RAX`+`RDX` | Single 64-bit register (`RAX`) | `XMM0`–`XMM15`/`YMM` volatile; `x86-64-v2`/`v3`/`v4` (`2`/`4`/`8`-lane `f64` SIMD) |
+| **`WasmBasicCAbi`** | `wasm32-unknown-unknown`, `wasm32-wasip1`, `wasm32-wasip2`, `wasm64-unknown-unknown` | Hidden `sret(%rook.sexp)` linear-memory pointer; multi-field `>= 8 B` structs passed indirectly | Indirect `ptr` unless single-primitive `#[repr(transparent)]` | 128-bit `v128` (`f64x2`/`i32x4` + `f64x2.relaxed_madd`); zero-Asyncify `Result` unwinding; `return_call` tail recursion |
 
 ```mermaid
 flowchart LR
@@ -893,6 +894,21 @@ flowchart LR
 ```
 
 - **Clean-Room Cache-Blocked `DGEMM` (`crates/rook-rt/src/linalg.rs`)**: On Windows `MSVC` and Linux hosts (where macOS `Accelerate` is absent), `clean_room_tiled_dgemm_finite` executes an L1/L2 cache-blocked (`MC = 96`, `KC = 256`, `NC = 128`), zero-transpose-clone `DGEMM` with a `4 x 4` `[f64; 4]` `f64::mul_add` (`vfmadd213pd` / `fmla`) register microkernel, alongside `ExternalCblasProvider` for dynamic `OpenBLAS` / Intel `oneMKL` / `BLIS` registration.
+
+### 10.2 WebAssembly (`WASI` Preview 1/2 & Freestanding Browser/ESM `SIMD128`) Architecture
+
+Rook treats WebAssembly as a first-class compilation and execution target across three tiers (`wasm32-wasip1`, `wasm32-wasip2` WIT Component Model via [`share/wit/rook.wit`](share/wit/rook.wit), and freestanding `wasm32-unknown-unknown` via [`crates/rook-wasm`](crates/rook-wasm) + [`share/wasm/`](share/wasm)):
+
+1. **32/64-Bit Linear-Memory Layout Parity (`PointerWidth` & Fixed-Width `u64` ABI Headers)**:
+   - `VecHeader` (`24 B`, `align(8)`), `NativeKernelDescriptor` (`40 B`, `align(8)`), and `FfiVecView` store all lengths, offsets, and function/data addresses in fixed-width `u64` fields (`data_addr: u64`, `fn_addr: u64`) rather than pointer-sized `usize`/`*const T`, guaranteeing identical struct offsets across 32-bit `wasm32`, 64-bit `wasm64`, and 64-bit native hosts.
+2. **100% WebAssembly NaN-Canonicalization Immunity (`NA_real_` Payload `1954`)**:
+   - WebAssembly hardware `f64.add`/`f64x2.add` instructions are permitted by the W3C spec to canonicalize quiet NaN payloads. Rook inspects raw `u64` NaN payload bits (`0x7ff8_0000_0000_07a2`) *prior* to executing floating-point arithmetic, routes `no_na`-proven vectors (`Simd128Kernels::prescan_f64_is_no_na`) through unguarded `f64x2` fast paths, and normalizes freshly generated domain NaNs via `canonicalize_fresh_nan_f64` — verified mechanically in CI under `wasmtime run -W nan-canonicalization=y`.
+3. **Contracted vs. `Relaxed-SIMD` FMA & `Simd128Kernels` (`rook-rt::simd_wasm`, `rook-codegen::llvm_ir`)**:
+   - Because baseline WebAssembly `SIMD128` lacks an IEEE-754 fused `fma` opcode (causing `@llvm.fma.v2f64` to lower to scalar `libm::fma` software calls!), `rook` emits `fmul contract <2 x double>` + `fadd contract <2 x double>` on baseline `simd128` and upgrades to `@llvm.fmuladd.v2f64` / `f64x2.relaxed_madd` (`0xFD 0x87 0x02`) when `+relaxed-simd` is enabled, powering an 8-accumulator `4 x 4` `f64x2` `DGEMM` microkernel and `O(N / 8)` `NA` prescanners.
+4. **Pure-Rust Direct `.wasm`/`.wat` Encoder, Validator, & In-Browser Shared-Memory JIT (`rook-codegen::wasm_emit` & `wasm_lower`)**:
+   - `TypedWasmModule<Unvalidated>::validate() -> RookResult<TypedWasmModule<Validated>>` enforces section ordering, index bounds, structured `block`/`loop`/`if` balance, and operand stack types before emitting W3C binary `\0asm\x01\0\0\0` or `.wat` text (`rook-fc1 --emit-wat`), enabling both zero-dependency `rook build --target wasm32-unknown-unknown` builds and in-browser `< 2 KiB` shared-`WebAssembly.Memory` kernel JIT compilation (`RookWasm.jitRunKernel`).
+5. **Generational Handle Arena & Zero-Copy `TypedArray` Bridge (`crates/rook-wasm`, `share/wasm/rook.mjs`)**:
+   - Host JavaScript/TypeScript callers never touch raw Rust pointers; sessions (`WasmSessionId`), buffers (`WasmBufferId`), and R values (`WasmValueId`) use 32-bit `NonZeroU32` handles packing `(12-bit generation, 20-bit slot index)`. `rook_wasm_bind_f64_vec` / `rook_wasm_val_f64_ptr` expose contiguous linear-memory slices directly to `Float64Array` / `Int32Array` with zero intermediate copies, paired with `MemoryVfs`, `HostClockState`, and `RookWorkerClient` off-main-thread RPC.
 
 ---
 

@@ -3,9 +3,10 @@
 
 use rook_error::{RookError, RookResult, ensure};
 use rook_lit::{
-    CheckDirective, CheckKind, LitConfig, LitOutcome, LitRunnerMode, compile_pattern,
-    expand_substitutions, normalize_lit_output, parse_lit_directives, run_internal_tokens,
-    run_lit_file, run_lit_suite, split_and_chained_commands, tokenize_lit_argv, verify_filecheck,
+    CheckDirective, CheckKind, ExecutionParallelism, LitConfig, LitOutcome, LitRunnerMode,
+    compile_pattern, expand_substitutions, normalize_lit_output, parse_lit_directives,
+    run_internal_tokens, run_lit_file, run_lit_suite, split_and_chained_commands,
+    tokenize_lit_argv, verify_filecheck,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -461,6 +462,39 @@ fn internal_builtins_process_timeouts_and_external_shell_pass() -> RookResult<()
     Ok(())
 }
 
+/// Verifies `ExecutionParallelism::SequentialInProcess` and `for_env_arch` for WASM hosts.
+#[test]
+fn execution_parallelism_sequential_and_arch_selection() -> RookResult<()> {
+    ensure(
+        ExecutionParallelism::default() == ExecutionParallelism::RayonThreadPool
+            && ExecutionParallelism::for_env_arch("wasm32")
+                == ExecutionParallelism::SequentialInProcess
+            && ExecutionParallelism::for_env_arch("wasm64")
+                == ExecutionParallelism::SequentialInProcess
+            && ExecutionParallelism::for_env_arch("x86_64")
+                == ExecutionParallelism::RayonThreadPool,
+        "ExecutionParallelism::for_env_arch",
+    )?;
+    let base = std::env::temp_dir().join(format!("rook_lit_seq_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base)?;
+    let t_pass = base.join("01_seq.R");
+    fs::write(&t_pass, "# RUN: echo seq_ok\n# CHECK: seq_ok\n")?;
+    let cfg = LitConfig::new(
+        PathBuf::from("rook"),
+        PathBuf::from("rook-fc1"),
+        base.join("sb"),
+        Duration::from_secs(5),
+    )
+    .with_parallelism(ExecutionParallelism::SequentialInProcess);
+    let rep = run_lit_suite(&[t_pass], &cfg)?;
+    let _ = fs::remove_dir_all(&base);
+    ensure(
+        rep.passed == 1 && rep.xfailed == 0,
+        "sequential suite passed",
+    )
+}
+
 /// Verifies substitutions, single-file outcomes, timeouts, spawn errors, and parallel suite runs.
 #[test]
 fn lit_runner_substitutions_timeouts_and_parallel_suite() -> RookResult<()> {
@@ -542,11 +576,20 @@ fn lit_runner_substitutions_timeouts_and_parallel_suite() -> RookResult<()> {
         "bad shell spawn failure",
     )?;
 
-    // Missing test file propagates `RookError::Io` from `run_lit_suite`.
+    // Missing test file propagates `RookError::Io` from `run_lit_suite` under both parallelism modes.
     let missing_file = base.join("nonexistent_test.R");
+    let seq_cfg = cfg
+        .clone()
+        .with_parallelism(ExecutionParallelism::SequentialInProcess);
     ensure(
-        matches!(run_lit_suite(&[missing_file], &cfg), Err(RookError::Io(_))),
-        "missing test file Io error",
+        matches!(
+            run_lit_suite(core::slice::from_ref(&missing_file), &cfg),
+            Err(RookError::Io(_))
+        ) && matches!(
+            run_lit_suite(&[missing_file], &seq_cfg),
+            Err(RookError::Io(_))
+        ),
+        "missing test file Io error across RayonThreadPool and SequentialInProcess",
     )?;
 
     // Malformed directives in `run_lit_file` propagate `RookError::LitDirective`.

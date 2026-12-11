@@ -19,6 +19,82 @@ pub const NA_REAL_BITS: u64 = 0x7ff8_0000_0000_07a2;
 /// Canonical IEEE-754 binary64 positive quiet `NaN` bit pattern (`0x7ff8_0000_0000_0000`).
 pub const CANONICAL_NAN_BITS: u64 = 0x7ff8_0000_0000_0000;
 
+/// Multiply-add lowering policy distinguishing single-rounded hardware `FMA` from IEEE-contracted
+/// `(a * b) + c` on targets (such as WebAssembly MVP / `SIMD128`) that lack hardware scalar `fma`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FmaLoweringPolicy {
+    /// Hardware single-rounded `f64::mul_add(a, b, c)` (`aarch64` or `x86_64` with `+fma`).
+    HardwareSingleRounded,
+    /// Contracted `(a * b) + c` avoiding software `libm::fma` emulation on `wasm32` / `wasm64`.
+    ContractedMulAdd,
+}
+
+impl FmaLoweringPolicy {
+    /// Selects the optimal [`FmaLoweringPolicy`] for `(is_wasm, has_hardware_fma)`.
+    ///
+    /// # Arguments
+    /// * `is_wasm` - `true` when targeting `wasm32` or `wasm64` without single-rounded scalar `fma`.
+    /// * `has_hardware_fma` - `true` when the target ISA provides single-instruction hardware `fma`.
+    ///
+    /// # Returns
+    /// [`FmaLoweringPolicy::HardwareSingleRounded`] when `!is_wasm && has_hardware_fma`, else [`FmaLoweringPolicy::ContractedMulAdd`].
+    #[must_use]
+    pub const fn for_target_capabilities(is_wasm: bool, has_hardware_fma: bool) -> Self {
+        if !is_wasm && has_hardware_fma {
+            Self::HardwareSingleRounded
+        } else {
+            Self::ContractedMulAdd
+        }
+    }
+
+    /// Detects the active host compile-time [`FmaLoweringPolicy`].
+    ///
+    /// # Returns
+    /// Compile-time [`FmaLoweringPolicy`].
+    #[must_use]
+    pub const fn host() -> Self {
+        Self::for_target_capabilities(
+            cfg!(any(target_arch = "wasm32", target_arch = "wasm64")),
+            cfg!(any(target_arch = "aarch64", target_feature = "fma")),
+        )
+    }
+
+    /// Evaluates `a * b + c` according to this [`FmaLoweringPolicy`].
+    ///
+    /// # Arguments
+    /// * `a` - First multiplicative `f64` factor.
+    /// * `b` - Second multiplicative `f64` factor.
+    /// * `c` - Additive `f64` term.
+    ///
+    /// # Returns
+    /// Computed `a * b + c` result.
+    #[inline]
+    #[must_use]
+    #[allow(clippy::suboptimal_flops)]
+    pub fn eval_f64(self, a: f64, b: f64, c: f64) -> f64 {
+        match self {
+            Self::HardwareSingleRounded => a.mul_add(b, c),
+            Self::ContractedMulAdd => (a * b) + c,
+        }
+    }
+}
+
+/// Evaluates throughput-critical `a * b + c` using [`FmaLoweringPolicy::host`] (hardware `fmadd` on
+/// `aarch64` / `x86_64+fma`, vectorizable `f64.mul` + `f64.add` without software `libm::fma` on WASM).
+///
+/// # Arguments
+/// * `a` - First multiplicative `f64` factor.
+/// * `b` - Second multiplicative `f64` factor.
+/// * `c` - Additive `f64` term.
+///
+/// # Returns
+/// Computed `a * b + c` value.
+#[inline]
+#[must_use]
+pub fn fast_contract_fma_f64(a: f64, b: f64, c: f64) -> f64 {
+    FmaLoweringPolicy::host().eval_f64(a, b, c)
+}
+
 /// Low 32-bit payload marker (`1954`) identifying `NA_real_` among IEEE-754 `NaN` bit patterns.
 const NA_REAL_LOW_WORD: u64 = 1954;
 
@@ -209,6 +285,7 @@ pub enum IntegerOverflow {
 }
 
 /// Strongly-typed 32-bit R integer scalar guarding `i32::MIN` exclusively as `NA_integer_`.
+#[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RInteger(
     /// Raw 32-bit integer representation (`i32::MIN` == `NA_integer_`).
@@ -461,6 +538,7 @@ impl fmt::Display for RInteger {
 ///
 /// Stores the raw 64-bit IEEE-754 pattern so `NA_real_` (`0x7ff8_0000_0000_07a2`, payload `1954`)
 /// is preserved bit-exactly across platforms, hash tables, and constant folding passes.
+#[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RDouble(
     /// Raw IEEE-754 binary64 bit pattern.

@@ -69,7 +69,7 @@ repos:
         name: SPDX & 100% AST documentation gate (rook-doc-check)
         entry: cargo test -p rook-doc-check --test doc_check_tests
         language: system
-        files: '\.(rs|toml|R|hlrir|rir|spec)$'
+        files: '\.(rs|toml|R|hlrir|rir|spec|wit|wat|mjs|ts)$'
         pass_filenames: false
 
       # --- Build ---

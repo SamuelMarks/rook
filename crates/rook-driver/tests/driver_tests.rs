@@ -5,9 +5,9 @@
 
 use rook_codegen::{ClangToolDriver, CrtLinkage, OptLevel};
 use rook_driver::{
-    Fc1Action, FmtMode, InputFormat, PassStage, RookCommand, TargetOverrides, exec_bundle_status,
-    fc1_exit_code, parse_fc1_args, parse_rook_args, rook_driver_exec_bundle_c, rook_exit_code,
-    run_fc1_cli, run_repl, run_rook_cli,
+    Fc1Action, FmtMode, InputFormat, PassStage, RookCommand, TargetOverrides, WasmFeaturesPreset,
+    WasmLinkerMode, exec_bundle_status, fc1_exit_code, parse_fc1_args, parse_rook_args,
+    rook_driver_exec_bundle_c, rook_exit_code, run_fc1_cli, run_repl, run_rook_cli,
 };
 use rook_error::{RookError, RookResult, ensure};
 use rook_lit::{LitConfig, run_lit_suite};
@@ -220,6 +220,16 @@ fn cli_parsers_cover_all_flags_opt_levels_and_error_branches() -> RookResult<()>
             Fc1Action::EmitAsm,
             OptLevel::O3,
         ),
+        (
+            &["rook-fc1", "--emit-wat", "a.R"][..],
+            Fc1Action::EmitWat,
+            OptLevel::O3,
+        ),
+        (
+            &["rook-fc1", "--emit-wasm", "-o", "out.wasm", "a.R"][..],
+            Fc1Action::EmitWasm,
+            OptLevel::O3,
+        ),
     ] {
         let parsed = parse_fc1_args(&argv(flags))?;
         ensure(parsed.action == expected_act, "fc1 action match")?;
@@ -234,7 +244,17 @@ fn cli_parsers_cover_all_flags_opt_levels_and_error_branches() -> RookResult<()>
         &["rook-fc1", "--emit-tokens", "--emit-ast", "a.R"][..],
         &["rook-fc1", "--emit-ast", "a.R", "b.R"][..],
         &["rook-fc1", "--target"][..],
+        &["rook-fc1", "--emit-wasm", "-o"][..],
         &["rook-fc1", "--msvc-crt", "invalid", "--emit-llvm", "a.R"][..],
+        &["rook-fc1", "--wasm-opt", "invalid", "--emit-wat", "a.R"][..],
+        &[
+            "rook-fc1",
+            "--wasm-features",
+            "invalid",
+            "--emit-wat",
+            "a.R",
+        ][..],
+        &["rook-fc1", "--wasm-linker", "invalid", "--emit-wat", "a.R"][..],
     ] {
         ensure(
             parse_fc1_args(&argv(bad_fc1)).is_err(),
@@ -276,6 +296,7 @@ fn cli_parsers_cover_all_flags_opt_levels_and_error_branches() -> RookResult<()>
                     triple: Some("x86_64-pc-windows-msvc".to_owned()),
                     cpu: Some("x86-64-v3".to_owned()),
                     crt_linkage: CrtLinkage::StaticMt,
+                    ..TargetOverrides::default()
                 },
                 portable: false,
             },
@@ -315,6 +336,7 @@ fn cli_parsers_cover_all_flags_opt_levels_and_error_branches() -> RookResult<()>
                     triple: None,
                     cpu: Some("native".to_owned()),
                     crt_linkage: CrtLinkage::DynamicMd,
+                    ..TargetOverrides::default()
                 },
                 trailing_args: vec!["--flag".to_owned(), "val".to_owned()],
             },
@@ -1158,7 +1180,7 @@ fn all_twelve_conformance_and_lit_domains_pass_end_to_end() -> RookResult<()> {
     collect_lit_files(&ws_root.join("tests/conformance"), &["R"], &mut suite_files)?;
     collect_lit_files(
         &ws_root.join("tests/lit"),
-        &["hlrir", "rir", "mlir", "ll"],
+        &["hlrir", "rir", "mlir", "ll", "R"],
         &mut suite_files,
     )?;
     ensure(
@@ -1246,7 +1268,7 @@ fn driver_c_abi_native_kernels_and_rt_exports_cover_all_branches() -> RookResult
     let descs = [
         NativeKernelDescriptor {
             symbol_name_ptr: sym.as_ptr(),
-            symbol_name_len: sym.len(),
+            symbol_name_len: u64::try_from(sym.len()).unwrap_or(0),
             fn_ptr,
             arity: 1,
             sig_hash: sig.sig_hash(),
@@ -1331,4 +1353,220 @@ fn driver_c_abi_native_kernels_and_rt_exports_cover_all_branches() -> RookResult
     rook_rt_release(p1);
     rook_rt_release(p2);
     Ok(())
+}
+
+/// Verifies `rook-fc1 --emit-wat`, `--emit-wasm`, `--wasm-features`, `--wasm-opt`, and `rook build --target wasm32-unknown-unknown`.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn wasm_fc1_and_build_cli_modes_cover_all_branches() -> RookResult<()> {
+    for (raw, expected) in [
+        ("mvp", WasmFeaturesPreset::Mvp),
+        ("simd128", WasmFeaturesPreset::Simd128),
+        ("relaxed-simd", WasmFeaturesPreset::RelaxedSimd),
+        ("threads", WasmFeaturesPreset::Threads),
+    ] {
+        let p = WasmFeaturesPreset::from_cli_str(raw)?;
+        ensure(
+            p == expected && !p.as_cpu_tier_str().is_empty(),
+            "WasmFeaturesPreset parsing",
+        )?;
+        let ov = TargetOverrides {
+            triple: Some("wasm32-unknown-unknown".to_owned()),
+            wasm_features: Some(p),
+            ..TargetOverrides::default()
+        };
+        ensure(
+            ov.resolve()?.is_wasm() && ov.resolved_wasm_simd_tier() == p.as_simd_tier(),
+            "TargetOverrides::resolve with wasm_features",
+        )?;
+    }
+    ensure(
+        WasmLinkerMode::from_cli_str("auto")? == WasmLinkerMode::AutoPureRust
+            && WasmLinkerMode::from_cli_str("pure")? == WasmLinkerMode::AutoPureRust
+            && WasmLinkerMode::from_cli_str("clang")? == WasmLinkerMode::ExternalClang,
+        "WasmLinkerMode parsing",
+    )?;
+
+    let tmp = std::env::temp_dir().join(format!("rook_driver_wasm_{}", std::process::id()));
+    fs::create_dir_all(&tmp)?;
+    let r_src = tmp.join("kern.R");
+    let fc1_wasm = tmp.join("fc1_out.wasm");
+    let build_wasm = tmp.join("build_out.wasm");
+    fs::write(&r_src, "f <- function(x) x + 1.0\nprint(f(41.0))\n")?;
+    let r_str = r_src.to_string_lossy().into_owned();
+    let fc1_wasm_str = fc1_wasm.to_string_lossy().into_owned();
+    let build_wasm_str = build_wasm.to_string_lossy().into_owned();
+
+    let clang = ClangToolDriver::default();
+    let mut wat_out = Vec::new();
+    run_fc1_cli(
+        &argv(&[
+            "rook-fc1",
+            "--emit-wat",
+            "--target",
+            "wasm32-unknown-unknown",
+            "--wasm-features",
+            "relaxed-simd",
+            &r_str,
+        ]),
+        &clang,
+        &mut wat_out,
+    )?;
+    ensure(
+        String::from_utf8_lossy(&wat_out).contains("(module $rook_module"),
+        "--emit-wat output",
+    )?;
+
+    let mut summary_out = Vec::new();
+    run_fc1_cli(
+        &argv(&["rook-fc1", "--emit-wasm", &r_str]),
+        &clang,
+        &mut summary_out,
+    )?;
+    ensure(
+        String::from_utf8_lossy(&summary_out).contains("rook-wasm-binary"),
+        "--emit-wasm stdout summary",
+    )?;
+
+    let mut file_out = Vec::new();
+    run_fc1_cli(
+        &argv(&[
+            "rook-fc1",
+            "--emit-wasm",
+            "--wasm-opt",
+            "none",
+            "-o",
+            &fc1_wasm_str,
+            &r_str,
+        ]),
+        &clang,
+        &mut file_out,
+    )?;
+    ensure(fc1_wasm.is_file(), "--emit-wasm -o wrote file")?;
+
+    let mut empty_in = Cursor::new(Vec::<u8>::new());
+    let mut build_stdout = Vec::new();
+    run_rook_cli(
+        &argv(&[
+            "rook",
+            "build",
+            "--target",
+            "wasm32-unknown-unknown",
+            "--wasm-features",
+            "simd128",
+            "--wasm-opt",
+            "none",
+            "--wasm-linker",
+            "pure",
+            "-O3",
+            &r_str,
+            "-o",
+            &build_wasm_str,
+        ]),
+        &clang,
+        None,
+        &mut empty_in,
+        &mut build_stdout,
+    )?;
+    let wasm_bytes = fs::read(&build_wasm)?;
+    let wasm64_out = tmp.join("build_out64.wasm");
+    let wasm64_str = wasm64_out.to_string_lossy().into_owned();
+    let bad_src = tmp.join("bad_wasm.R");
+    fs::write(&bad_src, "f <- function(x) {")?;
+    let bad_src_str = bad_src.to_string_lossy().into_owned();
+    let tmp_dir_str = tmp.to_string_lossy().into_owned();
+
+    run_rook_cli(
+        &argv(&[
+            "rook",
+            "build",
+            "--target",
+            "wasm64-unknown-unknown",
+            "--wasm-opt",
+            "none",
+            "-O2",
+            &r_str,
+            "-o",
+            &wasm64_str,
+        ]),
+        &clang,
+        None,
+        &mut empty_in,
+        &mut build_stdout,
+    )?;
+    let fail_clang = ClangToolDriver::with_binary_and_temp(
+        PathBuf::from("/nonexistent_clang_driver_xyz"),
+        tmp.clone(),
+    );
+    ensure(
+        wasm64_out.is_file()
+            && run_fc1_cli(
+                &argv(&["rook-fc1", "--emit-wat", &bad_src_str]),
+                &clang,
+                &mut Vec::new(),
+            )
+            .is_err()
+            && run_fc1_cli(
+                &argv(&["rook-fc1", "--emit-wasm", &bad_src_str]),
+                &clang,
+                &mut Vec::new(),
+            )
+            .is_err()
+            && run_fc1_cli(
+                &argv(&[
+                    "rook-fc1",
+                    "--emit-wasm",
+                    "--wasm-opt",
+                    "none",
+                    "-o",
+                    &tmp_dir_str,
+                    &r_str,
+                ]),
+                &clang,
+                &mut Vec::new(),
+            )
+            .is_err()
+            && run_rook_cli(
+                &argv(&[
+                    "rook",
+                    "build",
+                    "--target",
+                    "wasm32-unknown-unknown",
+                    "--wasm-opt",
+                    "none",
+                    &r_str,
+                    "-o",
+                    &tmp_dir_str,
+                ]),
+                &clang,
+                None,
+                &mut empty_in,
+                &mut Vec::new(),
+            )
+            .is_err()
+            && run_rook_cli(
+                &argv(&[
+                    "rook",
+                    "build",
+                    "--target",
+                    "wasm32-unknown-unknown",
+                    "--wasm-linker",
+                    "clang",
+                    &r_str,
+                    "-o",
+                    &build_wasm_str,
+                ]),
+                &fail_clang,
+                None,
+                &mut empty_in,
+                &mut Vec::new(),
+            )
+            .is_err(),
+        "wasm64 build, fc1/build error propagation, and --wasm-linker clang branch covered",
+    )?;
+    let _ = fs::remove_dir_all(&tmp);
+    ensure(
+        wasm_bytes.starts_with(b"\0asm\x01\0\0\0") && wasm_bytes.len() <= 16_384,
+        "rook build --target wasm32-unknown-unknown emitted valid <= 16 KiB .wasm",
+    )
 }

@@ -279,6 +279,22 @@ fn ffi_allocators_error_reporting_and_invoke_cover_all_branches() -> RookResult<
     let out_dbl = ctx.invoke(c_scale_dbl, &[in_dbl])?;
     let out_int = ctx.invoke(c_make_int_pair, &[])?;
     ensure(
+        rook_rt::check_ffi_alloc_len(16, 8, rook_core::PointerWidth::Bits32)? == 16
+            && rook_rt::check_ffi_alloc_len(
+                MAX_FFI_ALLOC_ELEMS.saturating_add(1),
+                8,
+                rook_core::PointerWidth::Bits64,
+            )
+            .is_err()
+            && rook_rt::check_ffi_alloc_len(
+                MAX_FFI_ALLOC_ELEMS,
+                32,
+                rook_core::PointerWidth::Bits32,
+            )
+            .is_err(),
+        "check_ffi_alloc_len 32/64-bit checks",
+    )?;
+    ensure(
         !out_dbl.is_null()
             && !out_int.is_null()
             && ctx.invoke(c_scale_dbl, &[]).is_err()

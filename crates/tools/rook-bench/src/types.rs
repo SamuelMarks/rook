@@ -484,7 +484,7 @@ pub struct OptimizationAuditReport {
     pub jit_fast_path_nanos: u128,
 }
 
-/// Canonical native OS + CPU architecture combination benchmarked on `GitHub` Releases.
+/// Canonical native or WebAssembly target platform benchmarked on `GitHub` Releases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ReleasePlatform {
     /// Windows `x86_64` (`x86_64-pc-windows-msvc`).
@@ -497,20 +497,26 @@ pub enum ReleasePlatform {
     LinuxX86_64,
     /// Linux aarch64 (`aarch64-unknown-linux-gnu`).
     LinuxAarch64,
+    /// WebAssembly `WASI` Preview 1 `SIMD128` executed under `Wasmtime` (`wasm32-wasip1`).
+    Wasm32WasiP1,
+    /// Freestanding WebAssembly Browser/ESM `SIMD128` SDK executed under `V8` (`wasm32-unknown-unknown`).
+    Wasm32UnknownV8,
 }
 
 impl ReleasePlatform {
-    /// Canonical ordered list of all five native `GitHub` Releases benchmark platforms.
-    pub const ALL: [Self; 5] = [
+    /// Canonical ordered list of all seven `GitHub` Releases benchmark platforms (`5` native + `2` WASM).
+    pub const ALL: [Self; 7] = [
         Self::WindowsX86_64,
         Self::WindowsArm64,
         Self::MacosAarch64,
         Self::LinuxX86_64,
         Self::LinuxAarch64,
+        Self::Wasm32WasiP1,
+        Self::Wasm32UnknownV8,
     ];
 
     /// Comma-separated list of supported canonical release benchmark target triples.
-    pub const SUPPORTED_TRIPLES: &'static str = "x86_64-pc-windows-msvc, aarch64-pc-windows-msvc, aarch64-apple-darwin, x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu";
+    pub const SUPPORTED_TRIPLES: &'static str = "x86_64-pc-windows-msvc, aarch64-pc-windows-msvc, aarch64-apple-darwin, x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu, wasm32-wasip1, wasm32-unknown-unknown";
 
     /// Parses a canonical LLVM target `triple` into its [`ReleasePlatform`].
     ///
@@ -521,8 +527,8 @@ impl ReleasePlatform {
     /// Matching [`ReleasePlatform`].
     ///
     /// # Errors
-    /// Returns [`RookError::UnsupportedTargetSpec`] when `triple` is not one of the five
-    /// supported native release benchmark targets.
+    /// Returns [`RookError::UnsupportedTargetSpec`] when `triple` is not one of the seven
+    /// supported release benchmark targets.
     pub fn from_target_triple(triple: &str) -> RookResult<Self> {
         match triple.trim() {
             "x86_64-pc-windows-msvc" => Ok(Self::WindowsX86_64),
@@ -530,6 +536,8 @@ impl ReleasePlatform {
             "aarch64-apple-darwin" => Ok(Self::MacosAarch64),
             "x86_64-unknown-linux-gnu" => Ok(Self::LinuxX86_64),
             "aarch64-unknown-linux-gnu" => Ok(Self::LinuxAarch64),
+            "wasm32-wasip1" | "wasm32-wasi" => Ok(Self::Wasm32WasiP1),
+            "wasm32-unknown-unknown" | "wasm32-v8" => Ok(Self::Wasm32UnknownV8),
             _ => Err(RookError::UnsupportedTargetSpec {
                 flag: "--target",
                 value: triple.to_owned(),
@@ -550,13 +558,15 @@ impl ReleasePlatform {
             Self::MacosAarch64 => "aarch64-apple-darwin",
             Self::LinuxX86_64 => "x86_64-unknown-linux-gnu",
             Self::LinuxAarch64 => "aarch64-unknown-linux-gnu",
+            Self::Wasm32WasiP1 => "wasm32-wasip1",
+            Self::Wasm32UnknownV8 => "wasm32-unknown-unknown",
         }
     }
 
     /// Returns the human-readable column header and display name for this [`ReleasePlatform`].
     ///
     /// # Returns
-    /// Static display label (e.g., `"Windows x86_64"`, `"Windows ARM64"`, `"macOS aarch64"`).
+    /// Static display label (e.g., `"Windows x86_64"`, `"WASM32 WASI SIMD128 (Wasmtime)"`).
     #[must_use]
     pub const fn display_name(self) -> &'static str {
         match self {
@@ -565,6 +575,8 @@ impl ReleasePlatform {
             Self::MacosAarch64 => "macOS aarch64",
             Self::LinuxX86_64 => "Linux x86_64",
             Self::LinuxAarch64 => "Linux aarch64",
+            Self::Wasm32WasiP1 => "WASM32 WASI SIMD128 (Wasmtime)",
+            Self::Wasm32UnknownV8 => "WASM32 Browser/ESM SIMD128 (V8)",
         }
     }
 
@@ -575,20 +587,33 @@ impl ReleasePlatform {
     #[must_use]
     pub const fn expected_r_arch(self) -> &'static str {
         match self {
-            Self::WindowsX86_64 | Self::LinuxX86_64 => "x86_64",
+            Self::WindowsX86_64
+            | Self::LinuxX86_64
+            | Self::Wasm32WasiP1
+            | Self::Wasm32UnknownV8 => "x86_64",
             Self::WindowsArm64 | Self::MacosAarch64 | Self::LinuxAarch64 => "aarch64",
         }
     }
 
-    /// Returns the native executable suffix (`".exe"` on Windows, `""` on Unix).
+    /// Returns `true` when `self` is a WebAssembly target (`Wasm32WasiP1` or `Wasm32UnknownV8`).
     ///
     /// # Returns
-    /// Static executable filename suffix.
+    /// `true` for WebAssembly benchmark targets, `false` for native OS+silicon targets.
+    #[must_use]
+    pub const fn is_wasm(self) -> bool {
+        matches!(self, Self::Wasm32WasiP1 | Self::Wasm32UnknownV8)
+    }
+
+    /// Returns the compiled artifact suffix (`".exe"` on Windows, `".wasm"` on WASM, `""` on Unix).
+    ///
+    /// # Returns
+    /// Static executable or module filename suffix.
     #[must_use]
     pub const fn exe_suffix(self) -> &'static str {
         match self {
             Self::WindowsX86_64 | Self::WindowsArm64 => ".exe",
             Self::MacosAarch64 | Self::LinuxX86_64 | Self::LinuxAarch64 => "",
+            Self::Wasm32WasiP1 | Self::Wasm32UnknownV8 => ".wasm",
         }
     }
 }
@@ -610,8 +635,8 @@ pub enum RBaselinePolicy {
 /// Completeness policy when aggregating per-target `JSON` benchmark reports into release notes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReleaseTargetCompleteness {
-    /// Require all five [`ReleasePlatform::ALL`] targets to be present (`--require-all-targets`).
-    RequireAllFive,
+    /// Require all seven [`ReleasePlatform::ALL`] targets (`5` native + `2` WASM) to be present (`--require-all-targets`).
+    RequireAllTargets,
     /// Allow rendering a partial subset of [`ReleasePlatform::ALL`] (`--allow-partial`).
     AllowPartial,
 }

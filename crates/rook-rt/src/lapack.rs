@@ -12,6 +12,7 @@ use crate::blocked_linalg::{
     clean_room_blocked_solve, clean_room_blocked_svd, clean_room_orgqr_blocked,
 };
 use crate::linalg::{DenseMatrix, EigenSymmetric, SvdDecomposition, eigen_symmetric_jacobi};
+use rook_core::fast_contract_fma_f64;
 use rook_error::{RookError, RookResult};
 
 #[cfg(target_os = "macos")]
@@ -861,7 +862,7 @@ fn solve_from_upper_chol(r_fac: &DenseMatrix, rhs: &DenseMatrix) -> DenseMatrix 
         for i in 0..n {
             let mut sum = sol.get(i, col);
             for k in 0..i {
-                sum = r_fac.get(k, i).mul_add(-sol.get(k, col), sum);
+                sum = fast_contract_fma_f64(r_fac.get(k, i), -sol.get(k, col), sum);
             }
             sol.set(i, col, sum / r_fac.get(i, i));
         }
@@ -869,7 +870,7 @@ fn solve_from_upper_chol(r_fac: &DenseMatrix, rhs: &DenseMatrix) -> DenseMatrix 
             let i = n.saturating_sub(1).saturating_sub(rev);
             let mut sum = sol.get(i, col);
             for k in i.saturating_add(1)..n {
-                sum = r_fac.get(i, k).mul_add(-sol.get(k, col), sum);
+                sum = fast_contract_fma_f64(r_fac.get(i, k), -sol.get(k, col), sum);
             }
             sol.set(i, col, sum / r_fac.get(i, i));
         }

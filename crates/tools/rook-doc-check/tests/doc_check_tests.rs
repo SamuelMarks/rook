@@ -293,3 +293,305 @@ fn directory_traversal_skips_ignored_dirs_and_reports_errors() -> RookResult<()>
         "missing root dir must return RookError::Io",
     )
 }
+
+/// Exercises 100% of branches across `.wit`, `.wat`, `.mjs`, and `.d.ts` documentation verifiers.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn wit_wat_mjs_and_dts_verifiers_cover_all_branches() -> RookResult<()> {
+    ensure(
+        classify_path(Path::new("rook.wit")) == FileCheckKind::SlashSpdxWit
+            && classify_path(Path::new("mod.wat")) == FileCheckKind::SemicolonSpdxWat
+            && classify_path(Path::new("rook.mjs")) == FileCheckKind::JsTsAstDoc
+            && classify_path(Path::new("rook.d.ts")) == FileCheckKind::JsTsAstDoc,
+        "classify_path recognizes wit, wat, mjs, and d.ts",
+    )?;
+
+    // 1. `.wat` valid + BOM + missing SPDX + empty/missing `;;!`
+    let mut wat_ok = Vec::new();
+    check_file_content(
+        "ok.wat",
+        FileCheckKind::SemicolonSpdxWat,
+        ";; SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n;;! Summary\n(module)\n",
+        &mut wat_ok,
+    );
+    ensure(wat_ok.is_empty(), "valid wat passes")?;
+
+    let mut wat_bad = Vec::new();
+    check_file_content(
+        "bad.wat",
+        FileCheckKind::SemicolonSpdxWat,
+        "\u{feff};;!   \n(module)\n",
+        &mut wat_bad,
+    );
+    ensure(
+        wat_bad.len() == 3,
+        "wat BOM + missing SPDX + empty ;;! summary caught",
+    )?;
+
+    // 2. `.wit` valid + all violation arms
+    let valid_wit = [
+        "// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception",
+        "// section comment",
+        "/// Package doc.",
+        "package rook:demo@0.1.0;",
+        "",
+        "/// Types interface.",
+        "interface types {",
+        "    use other.{thing};",
+        "    /// Color enum.",
+        "    enum color {",
+        "        /// Red.",
+        "        red,",
+        "    }",
+        "    /// Point record.",
+        "    record pt {",
+        "        /// X coord.",
+        "        x: u32,",
+        "    }",
+        "    /// Item variant.",
+        "    variant item {",
+        "        /// Empty.",
+        "        none,",
+        "    }",
+        "    /// Helper with `a` and `b`.",
+        "    add: func(a: u32, b: u32) -> u32;",
+        "    /// Zero-arg ping.",
+        "    ping: func();",
+        "    /// Opaque resource.",
+        "    resource box {",
+        "        /// New box with `init`.",
+        "        constructor(init: u32);",
+        "    }",
+        "}",
+        "/// Demo world.",
+        "world demo {",
+        "    /// Export types.",
+        "    export types;",
+        "}",
+        "top-note;",
+    ]
+    .join("\n");
+    let mut contract_ok = Vec::new();
+    check_file_content(
+        "ok.wit",
+        FileCheckKind::SlashSpdxWit,
+        &valid_wit,
+        &mut contract_ok,
+    );
+    ensure(contract_ok.is_empty(), "valid wit passes with 0 violations")?;
+
+    let bad_wit = [
+        "package bad:pkg@0.1.0;",
+        "interface api {",
+        "    enum e { a }",
+        "    enum open_e {",
+        "        undoc_case,",
+        "    }",
+        "    undoc-fn: func(x: u32);",
+        "    /// Documented summary missing param backtick.",
+        "    bad-param: func(x: u32, bare) -> u32;",
+        "    /// Malformed callable without parens.",
+        "    no-parens: u32;",
+        "    /// Unclosed paren callable.",
+        "    unclosed: func(x: u32;",
+        "}",
+        "world w {",
+        "    export api;",
+        "}",
+    ]
+    .join("\n");
+    let mut contract_bad = Vec::new();
+    check_file_content(
+        "bad.wit",
+        FileCheckKind::SlashSpdxWit,
+        &bad_wit,
+        &mut contract_bad,
+    );
+    ensure(contract_bad.len() >= 7, "all wit violation arms covered")?;
+
+    // 3. `.mjs` & `.d.ts` valid + all violation arms (including nested generic/arrow params & EOF comment)
+    let valid_dts = [
+        "// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception",
+        "/** @file Demo TypeScript declarations. */",
+        "// module note",
+        "import {",
+        "   Something,",
+        "} from './other.mjs';",
+        "import x from './single.mjs';",
+        "/** Constant flag. */",
+        "export declare const FLAG = 1;",
+        "/** Multi-line const. */",
+        "const TABLE = [",
+        "  1,",
+        "];",
+        "/** Alias. */",
+        "export type Id = number;",
+        "/** Mode enum. */",
+        "export enum Mode {",
+        "  Fast = 1,",
+        "}",
+        "/** Port interface. */",
+        "export interface Port {",
+        "  /** Name prop. */",
+        "  name: string;",
+        "  /**",
+        "   * Complex callback method.",
+        "   * @param cb - Callback.",
+        "   * @param map - Generic map.",
+        "   * @param rest - Variadic tail.",
+        "   */",
+        "  send(",
+        "    cb: (v: number) => void,",
+        "    map: Map<string, { k: number }>,",
+        "    ...rest: number[]",
+        "  ): void;",
+        "  /**",
+        "   * Non-void query.",
+        "   * @returns Count.",
+        "   */",
+        "  count(): number;",
+        "}",
+        "/** Box class. */",
+        "export declare class Box {",
+        "  /** Readonly tag. */",
+        "  readonly tag: string;",
+        "  /**",
+        "   * Ctor.",
+        "   * @param [tag] - Optional tag.",
+        "   */",
+        "  constructor(tag?: string);",
+        "  /** Dispose hook. */",
+        "  [Symbol.dispose](): void;",
+        "}",
+        "/**",
+        " * Top-level helper.",
+        " * @param a - Value.",
+        " * @returns Doubled.",
+        " */",
+        "export declare function helper(a: number): number;",
+        "/**",
+        " * Complex parameter types & multi-line signature.",
+        " * @param cb - Callback.",
+        " * @param map - Generic map.",
+        " * @param obj - Object literal.",
+        " */",
+        "export declare function complexParams(",
+        "  cb: (x: number, y: number) => void,",
+        "  map: Record<string, number>,",
+        "  obj: { k: string, v: number }",
+        "): void;",
+        "export default Box;",
+    ]
+    .join("\n");
+    let mut dts_ok = Vec::new();
+    check_file_content(
+        "ok.d.ts",
+        FileCheckKind::JsTsAstDoc,
+        &valid_dts,
+        &mut dts_ok,
+    );
+    ensure(dts_ok.is_empty(), "valid .d.ts passes with 0 violations")?;
+
+    let valid_mjs = [
+        "// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception",
+        "/** @file Demo ESM module. */",
+        "/** No-op single-line fn. */",
+        "function noop() {}",
+        "/**",
+        " * Adds one.",
+        " * @param x - Number.",
+        " * @returns Sum.",
+        " */",
+        "export async function addOne(x) {",
+        "  if (!x) {",
+        "    return;",
+        "  }",
+        "  return x + 1;",
+        "}",
+        "/** Runner class. */",
+        "export class Runner {",
+        "  /** Empty single-line method. */",
+        "  idle() {}",
+        "  /**",
+        "   * Computes two.",
+        "   * @returns Two.",
+        "   */",
+        "  two() {",
+        "    return 2;",
+        "  }",
+        "  // trailing member comment",
+        "}",
+        "test(",
+        "  'multiline paren close',",
+        "  noop",
+        ");",
+    ]
+    .join("\n");
+    let mut mjs_ok = Vec::new();
+    check_file_content("ok.mjs", FileCheckKind::JsTsAstDoc, &valid_mjs, &mut mjs_ok);
+    ensure(mjs_ok.is_empty(), "valid .mjs passes with 0 violations")?;
+
+    let bad_jsts = [
+        "const UNDOC = 1;",
+        "  const TOP_INDENTED = 2;",
+        "export interface BadIface {",
+        "  undocProp: number;",
+        "  /** Missing param and returns, plus destructured param. */",
+        "  compute(a: number, { x }: Opts, , ...): number;",
+        "}",
+        "export class BadCls {",
+        "  readonly badField: number;",
+        "  /** Malformed member without parens. */",
+        "  malformedNoParen;",
+        "  undocMethod() {",
+        "    return 1;",
+        "  }",
+        "  /** Missing returns in mjs. */",
+        "  noRetTag(z) {",
+        "    return z;",
+        "  }",
+        "}",
+        "function undocFn() {",
+        "  return 1;",
+        "}",
+        "/** Unclosed jsdoc at EOF",
+        " * still open",
+    ]
+    .join("\n");
+    let mut jsts_bad = Vec::new();
+    check_file_content(
+        "bad.mjs",
+        FileCheckKind::JsTsAstDoc,
+        &bad_jsts,
+        &mut jsts_bad,
+    );
+    let mut dts_bad = Vec::new();
+    check_file_content(
+        "bad.d.ts",
+        FileCheckKind::JsTsAstDoc,
+        &bad_jsts,
+        &mut dts_bad,
+    );
+    for eof_snippet in [
+        "const UNCLOSED = [\n  1",
+        "function unclosedFn() {\n  const x = 1;",
+        "class C {\n  unclosedMethod() {\n    const x = 1;",
+        "function unclosedSig(\n  a",
+    ] {
+        let mut eof_v = Vec::new();
+        check_file_content(
+            "eof.mjs",
+            FileCheckKind::JsTsAstDoc,
+            eof_snippet,
+            &mut eof_v,
+        );
+        ensure(
+            !eof_v.is_empty(),
+            "unclosed EOF snippet produces violations",
+        )?;
+    }
+    ensure(
+        jsts_bad.len() >= 6 && dts_bad.len() >= 6,
+        "all .mjs and .d.ts violation branches covered",
+    )
+}

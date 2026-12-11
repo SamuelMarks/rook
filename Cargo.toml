@@ -16,6 +16,7 @@ members = [
     "crates/rook-rt",
     "crates/rook-codegen",
     "crates/rook-eval",
+    "crates/rook-wasm",
     "crates/rook-driver",
     "crates/tools/rook-doc-check",
     "crates/tools/rook-cov-check",
@@ -39,7 +40,7 @@ categories = ["compilers"]
 [workspace.dependencies]
 derive_more = { version = "2", default-features = false, features = ["std", "display", "error", "from"] }
 rayon = { version = "1.10", default-features = false }
-regex = { version = "1.11", default-features = false, features = ["std", "perf"] }
+regex = { version = "1.11", default-features = false, features = ["std"] }
 serde_json = { version = "1", default-features = false, features = ["std"] }
 syn = { version = "2", default-features = false, features = ["full", "parsing"] }
 rook-error = { path = "crates/rook-error", version = "0.0.1" }
@@ -113,3 +114,19 @@ panic = "abort"
 strip = "none"
 debug = "line-tables-only"
 split-debuginfo = "packed"
+
+[profile.wasm-dist]
+inherits = "release"
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[profile.wasm-size]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

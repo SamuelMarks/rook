@@ -404,6 +404,115 @@ pub enum RookError {
         /// Detailed failure message.
         detail: String,
     },
+
+    /// Required WebAssembly C/LLVM linker toolchain (`wasi-sdk`, `clang`, or `wasm-ld`) could not be found.
+    #[display("WebAssembly toolchain not found (searched: {searched_locations}): {reason}")]
+    WasmToolchainNotFound {
+        /// Summary of environment variables (`WASI_SDK_PATH`, `ROOK_CLANG`) and `PATH` directories searched.
+        searched_locations: String,
+        /// Detailed explanation of why discovery failed.
+        reason: String,
+    },
+
+    /// Configured `WASI` SDK sysroot layout is missing required headers, `libc`, or `crt1` startup objects.
+    #[display("incomplete WASI SDK sysroot ({component}): {detail}")]
+    WasiSdkIncomplete {
+        /// Missing sysroot component (e.g., `"share/wasi-sysroot/lib"`, `"crt1-command.o"`).
+        component: &'static str,
+        /// Detailed filesystem path or version diagnostic.
+        detail: String,
+    },
+
+    /// WebAssembly linker (`wasm-ld` or `clang --target=wasm32-*`) exited with a non-zero status code.
+    #[display(
+        "WebAssembly linker '{}' failed with exit status {exit_code}: {stderr}",
+        linker.display()
+    )]
+    WasmLinkerFailed {
+        /// Linker executable path (`wasm-ld` or `clang`).
+        linker: PathBuf,
+        /// Observed non-zero exit code.
+        exit_code: i32,
+        /// Captured standard error diagnostic text.
+        stderr: String,
+    },
+
+    /// Binaryen `wasm-opt` post-link superoptimizer or `--validate` pass exited with a non-zero status code.
+    #[display(
+        "Binaryen wasm-opt '{}' failed with exit status {exit_code}: {stderr}",
+        binary.display()
+    )]
+    WasmOptFailed {
+        /// `wasm-opt` executable path.
+        binary: PathBuf,
+        /// Observed non-zero exit code.
+        exit_code: i32,
+        /// Captured standard error diagnostic text.
+        stderr: String,
+    },
+
+    /// Pure-Rust WebAssembly binary/text encoder or structural validator rejected an invalid module.
+    #[display("invalid WebAssembly module ({section}): {reason}")]
+    WasmModuleInvalid {
+        /// Logical WebAssembly section or phase (`"header"`, `"type"`, `"code"`, `"stack"`).
+        section: &'static str,
+        /// Detailed structural validation failure message.
+        reason: String,
+    },
+
+    /// Requested vector or linear-memory allocation exceeded WebAssembly address-space or page limits.
+    #[display(
+        "WebAssembly memory limit exceeded: requested {requested_bytes} bytes (limit {max_bytes} bytes)"
+    )]
+    WasmMemoryLimitExceeded {
+        /// Requested byte count.
+        requested_bytes: u64,
+        /// Configured or architectural maximum byte count (`<= 4 GiB` on `wasm32`).
+        max_bytes: u64,
+    },
+
+    /// Host caller passed a zero, out-of-range, or generation-mismatched handle across the WASM ABI.
+    #[display("invalid WebAssembly {kind} handle #{raw_handle}: {reason}")]
+    WasmInvalidHandle {
+        /// Handle domain (`"session"`, `"buffer"`, or `"value"`).
+        kind: &'static str,
+        /// Raw 32-bit handle word supplied by the caller.
+        raw_handle: u32,
+        /// Reason the handle was rejected.
+        reason: &'static str,
+    },
+
+    /// Operation requiring host OS subprocesses or dynamic library loading was invoked on freestanding WASM.
+    #[display("unsupported operation '{operation}' in freestanding WebAssembly guest: {detail}")]
+    WasmUnsupportedOperation {
+        /// Logical operation name (e.g., `"spawn_external_linker"`, `"dlopen"`).
+        operation: &'static str,
+        /// Actionable explanation or pure-Rust alternative.
+        detail: String,
+    },
+
+    /// External WebAssembly runtime (`wasmtime` or `NodeJS` V8) exited with an error during execution.
+    #[display(
+        "WebAssembly runtime '{}' failed with exit status {exit_code}: {stderr}",
+        runtime.display()
+    )]
+    WasmRuntimeExecFailed {
+        /// Runtime binary path (`wasmtime` or `node`).
+        runtime: PathBuf,
+        /// Observed non-zero exit status.
+        exit_code: i32,
+        /// Captured runtime trap or stderr message.
+        stderr: String,
+    },
+
+    /// `WIT` component model contract or `TypeScript`/`JSDoc` host SDK verification failed.
+    #[display("WIT / WebAssembly SDK contract violation in '{artifact}': {message}")]
+    WitContractViolation {
+        /// Path or logical artifact identifier (`"share/wit/rook.wit"`, `"share/wasm/rook.d.ts"`).
+        artifact: String,
+        /// Detailed violation summary.
+        message: String,
+    },
 }
 
 impl From<std::io::Error> for RookError {
@@ -439,7 +548,7 @@ impl RookError {
     /// Returns the deterministic [`DiagnosticCode`] corresponding to this error variant.
     ///
     /// # Returns
-    /// Stable [`DiagnosticCode`] (`E0001`..`E0805`).
+    /// Stable [`DiagnosticCode`] (`E0001`..`E0910`).
     #[must_use]
     pub const fn code(&self) -> DiagnosticCode {
         match self {
@@ -482,6 +591,16 @@ impl RookError {
             Self::UnsupportedTargetSpec { .. } => DiagnosticCode::UnsupportedTargetSpec,
             Self::PeLinkerFailed { .. } => DiagnosticCode::PeLinkerFailed,
             Self::PgoWorkflowFailed { .. } => DiagnosticCode::PgoWorkflowFailed,
+            Self::WasmToolchainNotFound { .. } => DiagnosticCode::WasmToolchainNotFound,
+            Self::WasiSdkIncomplete { .. } => DiagnosticCode::WasiSdkIncomplete,
+            Self::WasmLinkerFailed { .. } => DiagnosticCode::WasmLinkerFailed,
+            Self::WasmOptFailed { .. } => DiagnosticCode::WasmOptFailed,
+            Self::WasmModuleInvalid { .. } => DiagnosticCode::WasmModuleInvalid,
+            Self::WasmMemoryLimitExceeded { .. } => DiagnosticCode::WasmMemoryLimitExceeded,
+            Self::WasmInvalidHandle { .. } => DiagnosticCode::WasmInvalidHandle,
+            Self::WasmUnsupportedOperation { .. } => DiagnosticCode::WasmUnsupportedOperation,
+            Self::WasmRuntimeExecFailed { .. } => DiagnosticCode::WasmRuntimeExecFailed,
+            Self::WitContractViolation { .. } => DiagnosticCode::WitContractViolation,
         }
     }
 
@@ -550,7 +669,17 @@ impl RookError {
             | Self::WindowsSdkIncomplete { .. }
             | Self::UnsupportedTargetSpec { .. }
             | Self::PeLinkerFailed { .. }
-            | Self::PgoWorkflowFailed { .. } => Vec::new(),
+            | Self::PgoWorkflowFailed { .. }
+            | Self::WasmToolchainNotFound { .. }
+            | Self::WasiSdkIncomplete { .. }
+            | Self::WasmLinkerFailed { .. }
+            | Self::WasmOptFailed { .. }
+            | Self::WasmModuleInvalid { .. }
+            | Self::WasmMemoryLimitExceeded { .. }
+            | Self::WasmInvalidHandle { .. }
+            | Self::WasmUnsupportedOperation { .. }
+            | Self::WasmRuntimeExecFailed { .. }
+            | Self::WitContractViolation { .. } => Vec::new(),
         }
     }
 
@@ -585,6 +714,24 @@ impl RookError {
             Self::PgoWorkflowFailed { .. } => Some(
                 "install the rustup 'llvm-tools-preview' component so 'llvm-profdata' is available",
             ),
+            Self::WasmToolchainNotFound { .. } => Some(
+                "install wasi-sdk (set WASI_SDK_PATH) or LLVM clang + lld ('wasm-ld'), or target wasm32-unknown-unknown for pure-Rust direct .wasm emission",
+            ),
+            Self::WasiSdkIncomplete { .. } => Some(
+                "point WASI_SDK_PATH to a complete wasi-sdk installation containing share/wasi-sysroot",
+            ),
+            Self::WasmLinkerFailed { .. } => {
+                Some("check wasm-ld flags, exported kernel symbols, and WASI sysroot library paths")
+            }
+            Self::WasmOptFailed { .. } => Some(
+                "install Binaryen ('wasm-opt') with SIMD128 / Relaxed-SIMD support or pass --wasm-opt none",
+            ),
+            Self::WasmMemoryLimitExceeded { .. } => Some(
+                "reduce vector allocation size below the 32-bit WebAssembly 4 GiB linear-memory ceiling or target 64-bit native / wasm64",
+            ),
+            Self::WasmUnsupportedOperation { .. } => Some(
+                "use 'rook build --portable' (.rookb) or pure-Rust direct '.wasm' emission inside freestanding WASM sandboxes",
+            ),
             Self::InvalidSpanBounds { .. }
             | Self::SpanFileMismatch { .. }
             | Self::SourceOffsetOutOfBounds { .. }
@@ -613,7 +760,11 @@ impl RookError {
             | Self::BenchmarkCliUsage { .. }
             | Self::BenchmarkJsonParse { .. }
             | Self::BenchmarkProcessFailed { .. }
-            | Self::BenchmarkParityMismatch { .. } => None,
+            | Self::BenchmarkParityMismatch { .. }
+            | Self::WasmModuleInvalid { .. }
+            | Self::WasmInvalidHandle { .. }
+            | Self::WasmRuntimeExecFailed { .. }
+            | Self::WitContractViolation { .. } => None,
         }
     }
 

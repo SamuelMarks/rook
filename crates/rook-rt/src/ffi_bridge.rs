@@ -10,13 +10,36 @@
 use crate::abi::{DecodedSexp, Sexp, VecElemKind, VecId};
 use crate::heap::{RtHeap, VecData};
 use core::fmt;
-use rook_core::{RDouble, RInteger};
+use rook_core::{PointerWidth, RDouble, RInteger};
 use rook_error::{RookError, RookResult};
 use rook_source::SymbolInterner;
 use std::collections::BTreeMap;
 
 /// Maximum element count allocatable in a single `rook_ffi_alloc_*` call (`134,217,728` elements).
 pub const MAX_FFI_ALLOC_ELEMS: u64 = 134_217_728;
+
+/// Validates a foreign allocation element count `len` against [`MAX_FFI_ALLOC_ELEMS`] and `width`.
+///
+/// # Arguments
+/// * `len` - Requested element count.
+/// * `elem_bytes` - Byte size per element (`8` for `f64`, `4` for `i32`).
+/// * `width` - Target [`PointerWidth`] (`Bits32` vs `Bits64`).
+///
+/// # Returns
+/// Validated `usize` element count.
+///
+/// # Errors
+/// Returns [`RookError::WasmMemoryLimitExceeded`] (`E0906`) when `len > MAX_FFI_ALLOC_ELEMS` or
+/// `len * elem_bytes` exceeds `width.max_alloc_bytes()`.
+pub fn check_ffi_alloc_len(len: u64, elem_bytes: u64, width: PointerWidth) -> RookResult<usize> {
+    if len > MAX_FFI_ALLOC_ELEMS {
+        return Err(RookError::WasmMemoryLimitExceeded {
+            requested_bytes: len.saturating_mul(elem_bytes),
+            max_bytes: MAX_FFI_ALLOC_ELEMS.saturating_mul(elem_bytes),
+        });
+    }
+    width.try_len_to_usize(len, elem_bytes)
+}
 
 /// Clean-room `#[repr(u8)]` runtime value type tag exposed across the foreign C-ABI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -433,15 +456,14 @@ pub unsafe extern "C" fn rook_ffi_alloc_dbl(
     }
     // SAFETY: Caller guarantees non-null `ctx` references a valid mutable `RookFfiContext`.
     let ctx_ref = unsafe { &mut *ctx };
-    if len > MAX_FFI_ALLOC_ELEMS {
+    let Ok(n) = check_ffi_alloc_len(len, 8, PointerWidth::host()) else {
         ctx_ref.pending_error = Some(format!("rook_ffi_alloc_dbl length {len} exceeds limit"));
         if !out_ptr.is_null() {
             // SAFETY: Caller guarantees non-null `out_ptr` is writable.
             unsafe { *out_ptr = core::ptr::null_mut() };
         }
         return Sexp::NULL;
-    }
-    let n = usize::try_from(len).unwrap_or(0);
+    };
     let (vid, sexp) = ctx_ref
         .heap
         .alloc_vec(VecData::Double(vec![RDouble::ZERO; n]));
@@ -484,15 +506,14 @@ pub unsafe extern "C" fn rook_ffi_alloc_int(
     }
     // SAFETY: Caller guarantees non-null `ctx` references a valid mutable `RookFfiContext`.
     let ctx_ref = unsafe { &mut *ctx };
-    if len > MAX_FFI_ALLOC_ELEMS {
+    let Ok(n) = check_ffi_alloc_len(len, 4, PointerWidth::host()) else {
         ctx_ref.pending_error = Some(format!("rook_ffi_alloc_int length {len} exceeds limit"));
         if !out_ptr.is_null() {
             // SAFETY: Caller guarantees non-null `out_ptr` is writable.
             unsafe { *out_ptr = core::ptr::null_mut() };
         }
         return Sexp::NULL;
-    }
-    let n = usize::try_from(len).unwrap_or(0);
+    };
     let (vid, sexp) = ctx_ref
         .heap
         .alloc_vec(VecData::Int(vec![RInteger::ZERO; n]));

@@ -572,3 +572,121 @@ fn kernel_recursion_and_lapack_error_variants_cover_all_arms() -> RookResult<()>
     ];
     verify_error_batch(&batch, &mock)
 }
+
+/// Verifies hinted WebAssembly toolchain, memory, and sandbox variants (`E0901`..`E0904`, `E0906`, `E0908`).
+#[test]
+fn wasm_toolchain_and_memory_error_variants_cover_all_arms() -> RookResult<()> {
+    let mock = MockSource {
+        file: FileId::MIN,
+        name: "wasm.R",
+        text: "x <- 1.0 + 2.0",
+    };
+    let hinted_batch = vec![
+        (
+            RookError::WasmToolchainNotFound {
+                searched_locations: "WASI_SDK_PATH, PATH".into(),
+                reason: "no wasm-ld".into(),
+            },
+            "E0901",
+            false,
+        ),
+        (
+            RookError::WasiSdkIncomplete {
+                component: "crt1-command.o",
+                detail: "missing startup object".into(),
+            },
+            "E0902",
+            false,
+        ),
+        (
+            RookError::WasmLinkerFailed {
+                linker: PathBuf::from("wasm-ld"),
+                exit_code: 1,
+                stderr: "undefined symbol".into(),
+            },
+            "E0903",
+            false,
+        ),
+        (
+            RookError::WasmOptFailed {
+                binary: PathBuf::from("wasm-opt"),
+                exit_code: 2,
+                stderr: "SIMD disabled".into(),
+            },
+            "E0904",
+            false,
+        ),
+        (
+            RookError::WasmMemoryLimitExceeded {
+                requested_bytes: 5_000_000_000,
+                max_bytes: 4_294_967_296,
+            },
+            "E0906",
+            false,
+        ),
+        (
+            RookError::WasmUnsupportedOperation {
+                operation: "spawn_external_linker",
+                detail: "std::process::Command unavailable".into(),
+            },
+            "E0908",
+            false,
+        ),
+    ];
+    for (err, _, _) in &hinted_batch {
+        ensure(err.hint().is_some(), "hinted E09xx variants provide hints")?;
+        ensure(err.labels().is_empty(), "E09xx variants have empty labels")?;
+    }
+    verify_error_batch(&hinted_batch, &mock)
+}
+
+/// Verifies unhinted WebAssembly module, handle, runtime, and WIT variants (`E0905`, `E0907`, `E0909`, `E0910`).
+#[test]
+fn wasm_module_handle_and_wit_error_variants_cover_all_arms() -> RookResult<()> {
+    let mock = MockSource {
+        file: FileId::MIN,
+        name: "wasm.R",
+        text: "x <- 1.0 + 2.0",
+    };
+    let unhinted_batch = vec![
+        (
+            RookError::WasmModuleInvalid {
+                section: "code",
+                reason: "type mismatch on operand stack".into(),
+            },
+            "E0905",
+            false,
+        ),
+        (
+            RookError::WasmInvalidHandle {
+                kind: "session",
+                raw_handle: 0,
+                reason: "zero handle is reserved",
+            },
+            "E0907",
+            false,
+        ),
+        (
+            RookError::WasmRuntimeExecFailed {
+                runtime: PathBuf::from("wasmtime"),
+                exit_code: 134,
+                stderr: "wasm trap: unreachable".into(),
+            },
+            "E0909",
+            false,
+        ),
+        (
+            RookError::WitContractViolation {
+                artifact: "share/wit/rook.wit".into(),
+                message: "missing doc comment".into(),
+            },
+            "E0910",
+            false,
+        ),
+    ];
+    for (err, _, _) in &unhinted_batch {
+        ensure(err.hint().is_none(), "unhinted E09xx variants return None")?;
+        ensure(err.labels().is_empty(), "E09xx variants have empty labels")?;
+    }
+    verify_error_batch(&unhinted_batch, &mock)
+}

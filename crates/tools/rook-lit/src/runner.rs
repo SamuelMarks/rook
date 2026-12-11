@@ -29,6 +29,34 @@ pub enum LitRunnerMode {
     },
 }
 
+/// Parallelism strategy governing suite-wide `rook-lit` test execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExecutionParallelism {
+    /// Parallel multi-core execution backed by `rayon` thread pools (default on native hosts).
+    #[default]
+    RayonThreadPool,
+    /// Single-threaded sequential execution (selected automatically on `wasm32` / `wasm64` or `--threads=1`).
+    SequentialInProcess,
+}
+
+impl ExecutionParallelism {
+    /// Selects the default [`ExecutionParallelism`] for a host architecture name (`std::env::consts::ARCH`).
+    ///
+    /// # Arguments
+    /// * `arch` - Architecture identifier (e.g., `"wasm32"`, `"wasm64"`, `"aarch64"`, `"x86_64"`).
+    ///
+    /// # Returns
+    /// [`Self::SequentialInProcess`] for `"wasm32"` / `"wasm64"`, [`Self::RayonThreadPool`] otherwise.
+    #[must_use]
+    pub const fn for_env_arch(arch: &str) -> Self {
+        if arch.eq_ignore_ascii_case("wasm32") || arch.eq_ignore_ascii_case("wasm64") {
+            Self::SequentialInProcess
+        } else {
+            Self::RayonThreadPool
+        }
+    }
+}
+
 /// Lexer quote state used by [`tokenize_lit_argv`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QuoteState {
@@ -51,6 +79,8 @@ pub struct LitConfig {
     pub sandbox_root: PathBuf,
     /// Execution backend mode (`InternalCrossPlatform` by default).
     pub runner_mode: LitRunnerMode,
+    /// Suite parallelism strategy (`RayonThreadPool` on native hosts, `SequentialInProcess` on WASM).
+    pub parallelism: ExecutionParallelism,
     /// Maximum wall-clock duration permitted for each `RUN:` command.
     pub timeout: Duration,
 }
@@ -78,8 +108,22 @@ impl LitConfig {
             rook_fc1_bin,
             sandbox_root,
             runner_mode: LitRunnerMode::InternalCrossPlatform,
+            parallelism: ExecutionParallelism::for_env_arch(std::env::consts::ARCH),
             timeout,
         }
+    }
+
+    /// Returns a copy of `self` configured with explicit suite [`ExecutionParallelism`].
+    ///
+    /// # Arguments
+    /// * `parallelism` - Desired [`ExecutionParallelism`] strategy.
+    ///
+    /// # Returns
+    /// Updated [`LitConfig`].
+    #[must_use]
+    pub const fn with_parallelism(mut self, parallelism: ExecutionParallelism) -> Self {
+        self.parallelism = parallelism;
+        self
     }
 
     /// Returns a copy of `self` configured to execute commands via `shell_bin -c`.
@@ -555,15 +599,26 @@ pub fn run_lit_suite(test_files: &[PathBuf], config: &LitConfig) -> RookResult<L
     let mut sorted = test_files.to_vec();
     sorted.sort();
 
-    let indexed_results: Vec<RookResult<(PathBuf, LitOutcome)>> = sorted
-        .par_iter()
-        .enumerate()
-        .map(|(idx, path)| {
-            let sandbox = config.sandbox_root.join(format!("lit_case_{idx}"));
-            let outcome = run_lit_file(path, &sandbox, config)?;
-            Ok((path.clone(), outcome))
-        })
-        .collect();
+    let indexed_results: Vec<RookResult<(PathBuf, LitOutcome)>> = match config.parallelism {
+        ExecutionParallelism::RayonThreadPool => sorted
+            .par_iter()
+            .enumerate()
+            .map(|(idx, path)| {
+                let sandbox = config.sandbox_root.join(format!("lit_case_{idx}"));
+                let outcome = run_lit_file(path, &sandbox, config)?;
+                Ok((path.clone(), outcome))
+            })
+            .collect(),
+        ExecutionParallelism::SequentialInProcess => sorted
+            .iter()
+            .enumerate()
+            .map(|(idx, path)| {
+                let sandbox = config.sandbox_root.join(format!("lit_case_{idx}"));
+                let outcome = run_lit_file(path, &sandbox, config)?;
+                Ok((path.clone(), outcome))
+            })
+            .collect(),
+    };
 
     let mut passed: usize = 0;
     let mut xfailed: usize = 0;

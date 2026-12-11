@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+[package]
+name = "rook-wasm"
+description = "Freestanding WebAssembly C-ABI handle bridge, zero-copy TypedArray views, and virtual filesystem for rook."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+readme = "../../README.md"
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "rook_wasm"
+path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+rook-codegen.workspace = true
+rook-core.workspace = true
+rook-error.workspace = true
+rook-eval.workspace = true
+rook-hlrir.workspace = true
+rook-parser.workspace = true
+rook-rir.workspace = true
+rook-rt.workspace = true
+rook-sema.workspace = true
+rook-source.workspace = true
+rook-unparser.workspace = true
+
+[lints]
+workspace = true

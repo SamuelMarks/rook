@@ -24,13 +24,13 @@ use rook_eval::fast_plan::{
     try_upgrade_self_plan,
 };
 use rook_eval::fast_scalar::{
-    classify_closure_slots, compile_unboxed_i32_self_program, eval_unboxed_f64_arith,
-    eval_unboxed_f64_fma, eval_unboxed_f64_neg, eval_unboxed_f64_sub, eval_unboxed_i32_add_imm,
-    eval_unboxed_scaled_prod_acc, eval_unboxed_sum_sq3_eps, exec_inline_small_axpy,
-    exec_small_f64_axpy_slots, literal_finite_i32, literal_scalar_f64, match_small_axpy_reps,
-    read_inline_small_vec_f64, read_vec_f64_by_i32, try_exec_unboxed_i32_self_program,
-    unwrap_parens, write_inline_small_vec_f64, write_small_f64_vec_in_place,
-    write_vec_f64_by_i32_in_place,
+    canonicalize_fresh_nan_f64, classify_closure_slots, compile_unboxed_i32_self_program,
+    eval_unboxed_f64_arith, eval_unboxed_f64_fma, eval_unboxed_f64_neg, eval_unboxed_f64_sub,
+    eval_unboxed_i32_add_imm, eval_unboxed_scaled_prod_acc, eval_unboxed_sum_sq3_eps,
+    exec_inline_small_axpy, exec_small_f64_axpy_slots, literal_finite_i32, literal_scalar_f64,
+    match_small_axpy_reps, read_inline_small_vec_f64, read_vec_f64_by_i32,
+    try_exec_unboxed_i32_self_program, unwrap_parens, write_inline_small_vec_f64,
+    write_small_f64_vec_in_place, write_vec_f64_by_i32_in_place,
 };
 use rook_eval::lower_ast::parse_and_lower_r;
 use rook_eval::oop::{
@@ -2455,6 +2455,31 @@ fn unboxed_scalar_helpers_and_self_recursion_cover_all_paths() -> RookResult<()>
         let _ = eval_unboxed_f64_arith(kind, 6.0, 0.0, &mut a_warns);
         let _ = eval_unboxed_f64_arith(kind, na_f, 2.0, &mut a_warns);
     }
+    ensure(
+        canonicalize_fresh_nan_f64(42.0).to_bits() == 42.0_f64.to_bits()
+            && canonicalize_fresh_nan_f64(f64::from_bits(0xfff8_0000_0000_07a2)).to_bits()
+                == rook_core::CANONICAL_NAN_BITS
+            && eval_unboxed_f64_arith(
+                FastArithKind::Add,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                &mut a_warns,
+            )
+            .to_bits()
+                == rook_core::CANONICAL_NAN_BITS
+            && eval_unboxed_f64_arith(FastArithKind::Mul, 0.0, f64::INFINITY, &mut a_warns)
+                .to_bits()
+                == rook_core::CANONICAL_NAN_BITS
+            && eval_unboxed_f64_sub(f64::INFINITY, f64::INFINITY).to_bits()
+                == rook_core::CANONICAL_NAN_BITS
+            && eval_unboxed_f64_fma(0.0, f64::INFINITY, 1.0).to_bits()
+                == rook_core::CANONICAL_NAN_BITS
+            && eval_unboxed_sum_sq3_eps(f64::INFINITY, 1.0, 1.0, f64::NEG_INFINITY).to_bits()
+                == rook_core::CANONICAL_NAN_BITS
+            && eval_unboxed_scaled_prod_acc(f64::INFINITY, 1.0, 1.0, f64::INFINITY, true).to_bits()
+                == rook_core::CANONICAL_NAN_BITS,
+        "fresh domain NaNs canonicalize deterministically across WASM/native",
+    )?;
     ensure(
         eval_unboxed_f64_fma(2.0, 3.0, 4.0).to_bits() == 10.0_f64.to_bits()
             && eval_unboxed_f64_fma(na_f, 3.0, 4.0).to_bits() == RDouble::NA.to_bits(),
@@ -4904,6 +4929,18 @@ fn phase_2_no_na_simd_mandelbrot_count_le_and_native_kernel_dispatch_cover_all_b
         fp_s.take_stdout().trim() == "[1] TRUE",
         "all Phase 2 fast_plan S3, fallback, Fms, and matcher guard branches covered",
     )?;
+
+    ensure(
+        rook_eval::vm::default_max_recursion_depth_for_arch("wasm32")
+            == rook_eval::vm::WASM_MAX_HOST_RECURSION_DEPTH
+            && rook_eval::vm::default_max_recursion_depth_for_arch("wasm64")
+                == rook_eval::vm::WASM_MAX_HOST_RECURSION_DEPTH
+            && rook_eval::vm::default_max_recursion_depth_for_arch("x86_64")
+                == rook_eval::vm::DEFAULT_MAX_RECURSION_DEPTH
+            && fp_s.estimated_heap_bytes() > 0,
+        "WASM recursion ceiling and estimated_heap_bytes",
+    )?;
+    fp_s.trim_scratch_pools();
 
     Ok(())
 }

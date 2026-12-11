@@ -4,11 +4,121 @@
 //! Mirrors LLVM Flang's `flang` user driver vs `flang -fc1` developer frontend split, parsing raw
 //! `argv` slices into validated [`RookCommand`] and [`Fc1Options`] values without panics.
 
-use rook_codegen::{CrtLinkage, OptLevel, TargetConfig};
+use rook_codegen::{
+    CrtLinkage, OptLevel, SimdIsaTier, TargetConfig, WasmOptConfig, WasmOptProfile,
+};
 use rook_error::{RookError, RookResult};
 use std::path::PathBuf;
 
-/// Optional CLI target triple, microarchitecture CPU, and MSVC CRT linkage overrides.
+/// Strongly-typed WebAssembly ISA feature preset selectable via `--wasm-features`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WasmFeaturesPreset {
+    /// Portable scalar WebAssembly MVP (`--wasm-features mvp`).
+    Mvp,
+    /// IEEE-deterministic 128-bit WebAssembly `SIMD128` (`--wasm-features simd128`).
+    #[default]
+    Simd128,
+    /// High-throughput `Relaxed-SIMD` + `Tail-Call` (`--wasm-features relaxed-simd`).
+    RelaxedSimd,
+    /// Shared-memory `SharedArrayBuffer` / `wasi-threads` + `SIMD128` (`--wasm-features threads`).
+    Threads,
+}
+
+impl WasmFeaturesPreset {
+    /// Parses `--wasm-features <mvp|simd128|relaxed-simd|threads>`.
+    ///
+    /// # Arguments
+    /// * `raw` - CLI flag value.
+    ///
+    /// # Returns
+    /// Validated [`WasmFeaturesPreset`].
+    ///
+    /// # Errors
+    /// Returns [`RookError::UnsupportedTargetSpec`] (`E0803`) on unrecognized feature preset.
+    pub fn from_cli_str(raw: &str) -> RookResult<Self> {
+        if raw.eq_ignore_ascii_case("mvp") {
+            Ok(Self::Mvp)
+        } else if raw.eq_ignore_ascii_case("simd128") {
+            Ok(Self::Simd128)
+        } else if raw.eq_ignore_ascii_case("relaxed-simd") {
+            Ok(Self::RelaxedSimd)
+        } else if raw.eq_ignore_ascii_case("threads") {
+            Ok(Self::Threads)
+        } else {
+            Err(RookError::UnsupportedTargetSpec {
+                flag: "--wasm-features",
+                value: raw.to_owned(),
+                supported: "mvp, simd128, relaxed-simd, threads",
+            })
+        }
+    }
+
+    /// Maps this preset to its canonical `--target-cpu` identifier for WebAssembly triples.
+    ///
+    /// # Returns
+    /// Static CPU tier name.
+    #[must_use]
+    pub const fn as_cpu_tier_str(self) -> &'static str {
+        match self {
+            Self::Mvp => "mvp",
+            Self::Simd128 => "simd128",
+            Self::RelaxedSimd => "relaxed-simd",
+            Self::Threads => "threads-simd128",
+        }
+    }
+
+    /// Maps this preset to its [`SimdIsaTier`] for `wasm-opt` feature selection.
+    ///
+    /// # Returns
+    /// Corresponding [`SimdIsaTier`].
+    #[must_use]
+    pub const fn as_simd_tier(self) -> SimdIsaTier {
+        match self {
+            Self::Mvp => SimdIsaTier::WasmMvpScalar,
+            Self::Simd128 => SimdIsaTier::WasmSimd128,
+            Self::RelaxedSimd => SimdIsaTier::WasmRelaxedSimd128,
+            Self::Threads => SimdIsaTier::WasmThreadsSimd128,
+        }
+    }
+}
+
+/// WebAssembly `.wasm` emission backend selectable via `--wasm-linker <auto|pure|clang>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WasmLinkerMode {
+    /// Pure-Rust direct `.wasm` emitter on freestanding WASM targets (external `clang` on WASI).
+    #[default]
+    AutoPureRust,
+    /// Force external `clang` / `wasi-sdk` / `wasm-ld` AOT linker invocation.
+    ExternalClang,
+}
+
+impl WasmLinkerMode {
+    /// Parses `--wasm-linker <auto|pure|clang>`.
+    ///
+    /// # Arguments
+    /// * `raw` - CLI flag value.
+    ///
+    /// # Returns
+    /// Validated [`WasmLinkerMode`].
+    ///
+    /// # Errors
+    /// Returns [`RookError::UnsupportedTargetSpec`] (`E0803`) on unrecognized value.
+    pub fn from_cli_str(raw: &str) -> RookResult<Self> {
+        if raw.eq_ignore_ascii_case("auto") || raw.eq_ignore_ascii_case("pure") {
+            Ok(Self::AutoPureRust)
+        } else if raw.eq_ignore_ascii_case("clang") {
+            Ok(Self::ExternalClang)
+        } else {
+            Err(RookError::UnsupportedTargetSpec {
+                flag: "--wasm-linker",
+                value: raw.to_owned(),
+                supported: "auto, pure, clang",
+            })
+        }
+    }
+}
+
+/// Optional CLI target triple, microarchitecture CPU, MSVC CRT, and WebAssembly overrides.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TargetOverrides {
     /// Optional `--target <triple>` override (`None` selects [`TargetConfig::host`]).
@@ -17,6 +127,12 @@ pub struct TargetOverrides {
     pub cpu: Option<String>,
     /// Windows `MSVC` CRT linkage mode (`--msvc-crt <md|mt>`, defaults to [`CrtLinkage::DynamicMd`]).
     pub crt_linkage: CrtLinkage,
+    /// Optional Binaryen `--wasm-opt <none|auto|O3|O4|Oz>` superoptimizer override.
+    pub wasm_opt: Option<(WasmOptConfig, WasmOptProfile)>,
+    /// Optional `--wasm-features <mvp|simd128|relaxed-simd|threads>` preset.
+    pub wasm_features: Option<WasmFeaturesPreset>,
+    /// WebAssembly emission backend (`--wasm-linker <auto|pure|clang>`).
+    pub wasm_linker: WasmLinkerMode,
 }
 
 impl TargetOverrides {
@@ -28,11 +144,32 @@ impl TargetOverrides {
     /// # Errors
     /// Returns [`RookError::UnsupportedTargetSpec`] (`E0803`) if `self.triple` or `self.cpu` is unrecognized.
     pub fn resolve(&self) -> RookResult<TargetConfig> {
-        TargetConfig::from_cli_overrides(
-            self.triple.as_deref(),
-            self.cpu.as_deref(),
-            self.crt_linkage,
-        )
+        let effective_cpu = self
+            .cpu
+            .as_deref()
+            .or_else(|| self.wasm_features.map(WasmFeaturesPreset::as_cpu_tier_str));
+        TargetConfig::from_cli_overrides(self.triple.as_deref(), effective_cpu, self.crt_linkage)
+    }
+
+    /// Returns the effective `(WasmOptConfig, WasmOptProfile)` for post-link `.wasm` optimization.
+    ///
+    /// # Returns
+    /// Configured or default `(AutoIfAvailable, SpeedO3)` pair.
+    #[must_use]
+    pub fn resolved_wasm_opt(&self) -> (WasmOptConfig, WasmOptProfile) {
+        self.wasm_opt
+            .clone()
+            .unwrap_or((WasmOptConfig::AutoIfAvailable, WasmOptProfile::SpeedO3))
+    }
+
+    /// Returns the effective WebAssembly [`SimdIsaTier`] for `wasm-opt` feature flags.
+    ///
+    /// # Returns
+    /// Selected [`SimdIsaTier`] (defaulting to [`SimdIsaTier::WasmSimd128`]).
+    #[must_use]
+    pub fn resolved_wasm_simd_tier(&self) -> SimdIsaTier {
+        self.wasm_features
+            .map_or(SimdIsaTier::WasmSimd128, WasmFeaturesPreset::as_simd_tier)
     }
 }
 
@@ -76,6 +213,10 @@ pub enum Fc1Action {
     EmitLlvm,
     /// `--emit-asm`: Native target assembly (`.s` / `.asm`).
     EmitAsm,
+    /// `--emit-wat`: Pure-Rust WebAssembly Text Format (`.wat`).
+    EmitWat,
+    /// `--emit-wasm`: Pure-Rust WebAssembly binary module (`.wasm`, written to `-o <path>` when given).
+    EmitWasm,
 }
 
 /// Validated `rook-fc1` developer frontend invocation.
@@ -87,9 +228,11 @@ pub struct Fc1Options {
     pub action: Fc1Action,
     /// Input `.R`, `.hlrir`, or `.rir` file path (empty when `version_only` is `true`).
     pub input: PathBuf,
+    /// Optional output path (`-o <out.wasm>`) used by `--emit-wasm`.
+    pub output: Option<PathBuf>,
     /// Optimization tier (`-O0`..`-O3`, defaults to `OptLevel::O3`).
     pub opt_level: OptLevel,
-    /// Optional `--target`, `--target-cpu`, and `--msvc-crt` overrides.
+    /// Optional `--target`, `--target-cpu`, `--msvc-crt`, and `--wasm-*` overrides.
     pub target: TargetOverrides,
 }
 
@@ -220,6 +363,9 @@ fn try_parse_target_flag(
         "--target" => 1_u8,
         "--target-cpu" => 2_u8,
         "--msvc-crt" => 3_u8,
+        "--wasm-opt" => 4_u8,
+        "--wasm-features" => 5_u8,
+        "--wasm-linker" => 6_u8,
         _ => return Ok(None),
     };
     let val_idx = idx.saturating_add(1);
@@ -229,9 +375,47 @@ fn try_parse_target_flag(
     match flag_kind {
         1 => overrides.triple = Some(val.clone()),
         2 => overrides.cpu = Some(val.clone()),
-        _ => overrides.crt_linkage = CrtLinkage::from_cli_str(val)?,
+        3 => overrides.crt_linkage = CrtLinkage::from_cli_str(val)?,
+        4 => overrides.wasm_opt = Some(WasmOptProfile::parse_cli_mode(val)?),
+        5 => overrides.wasm_features = Some(WasmFeaturesPreset::from_cli_str(val)?),
+        _ => overrides.wasm_linker = WasmLinkerMode::from_cli_str(val)?,
     }
     Ok(Some(idx.saturating_add(2)))
+}
+
+/// Matches a `rook-fc1` `--emit-*` / `--opt-*` / `--unparse` action token.
+///
+/// # Arguments
+/// * `tok` - Candidate CLI flag string.
+///
+/// # Returns
+/// `Some(Fc1Action)` when `tok` is an emit action flag, else `None`.
+#[must_use]
+fn match_fc1_emit_action(tok: &str) -> Option<Fc1Action> {
+    match tok {
+        "--emit-tokens" => Some(Fc1Action::EmitTokens),
+        "--emit-ast" => Some(Fc1Action::EmitAst),
+        "--unparse" => Some(Fc1Action::Unparse { lossless: false }),
+        "--emit-sema" => Some(Fc1Action::EmitSema),
+        "--emit-hlrir" => Some(Fc1Action::EmitHlrir {
+            stage: PassStage::Raw,
+        }),
+        "--opt-hlrir" => Some(Fc1Action::EmitHlrir {
+            stage: PassStage::Optimized,
+        }),
+        "--emit-rir" => Some(Fc1Action::EmitRir {
+            stage: PassStage::Raw,
+        }),
+        "--opt-rir" => Some(Fc1Action::EmitRir {
+            stage: PassStage::Optimized,
+        }),
+        "--emit-mlir" => Some(Fc1Action::EmitMlir),
+        "--emit-llvm" => Some(Fc1Action::EmitLlvm),
+        "--emit-asm" => Some(Fc1Action::EmitAsm),
+        "--emit-wat" => Some(Fc1Action::EmitWat),
+        "--emit-wasm" => Some(Fc1Action::EmitWasm),
+        _ => None,
+    }
 }
 
 /// Parses `rook-fc1` arguments (including `argv[0]`) into a strongly-typed [`Fc1Options`].
@@ -251,6 +435,7 @@ pub fn parse_fc1_args(args: &[String]) -> RookResult<Fc1Options> {
     let mut opt_level = OptLevel::O3;
     let mut target = TargetOverrides::default();
     let mut input: Option<PathBuf> = None;
+    let mut output: Option<PathBuf> = None;
     let mut idx: usize = 0;
 
     while let Some(arg) = rest.get(idx) {
@@ -259,6 +444,7 @@ pub fn parse_fc1_args(args: &[String]) -> RookResult<Fc1Options> {
                 version_only: true,
                 action: Fc1Action::EmitTokens,
                 input: PathBuf::new(),
+                output: None,
                 opt_level,
                 target,
             });
@@ -272,29 +458,7 @@ pub fn parse_fc1_args(args: &[String]) -> RookResult<Fc1Options> {
             idx = idx.saturating_add(1);
             continue;
         }
-        let parsed_act = match arg.as_str() {
-            "--emit-tokens" => Some(Fc1Action::EmitTokens),
-            "--emit-ast" => Some(Fc1Action::EmitAst),
-            "--unparse" => Some(Fc1Action::Unparse { lossless: false }),
-            "--emit-sema" => Some(Fc1Action::EmitSema),
-            "--emit-hlrir" => Some(Fc1Action::EmitHlrir {
-                stage: PassStage::Raw,
-            }),
-            "--opt-hlrir" => Some(Fc1Action::EmitHlrir {
-                stage: PassStage::Optimized,
-            }),
-            "--emit-rir" => Some(Fc1Action::EmitRir {
-                stage: PassStage::Raw,
-            }),
-            "--opt-rir" => Some(Fc1Action::EmitRir {
-                stage: PassStage::Optimized,
-            }),
-            "--emit-mlir" => Some(Fc1Action::EmitMlir),
-            "--emit-llvm" => Some(Fc1Action::EmitLlvm),
-            "--emit-asm" => Some(Fc1Action::EmitAsm),
-            _ => None,
-        };
-        if let Some(next_act) = parsed_act {
+        if let Some(next_act) = match_fc1_emit_action(arg) {
             if action.is_some() {
                 return Err(driver_err("rook-fc1", "multiple emit actions supplied"));
             }
@@ -304,6 +468,18 @@ pub fn parse_fc1_args(args: &[String]) -> RookResult<Fc1Options> {
         }
         match arg.as_str() {
             "--lossless" => lossless = true,
+            "-o" => {
+                let next_idx = idx.saturating_add(1);
+                let Some(out_str) = rest.get(next_idx) else {
+                    return Err(driver_err(
+                        "rook-fc1",
+                        "flag '-o' requires an output file path",
+                    ));
+                };
+                output = Some(PathBuf::from(out_str));
+                idx = idx.saturating_add(2);
+                continue;
+            }
             flag if flag.starts_with('-') => {
                 return Err(driver_err(
                     "rook-fc1",
@@ -343,6 +519,7 @@ pub fn parse_fc1_args(args: &[String]) -> RookResult<Fc1Options> {
         version_only: false,
         action: resolved_action,
         input: input_path,
+        output,
         opt_level,
         target,
     })

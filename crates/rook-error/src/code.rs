@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-//! Strongly-typed stable diagnostic error codes (`E0001`..`E0899`) for `rook`.
+//! Strongly-typed stable diagnostic error codes (`E0001`..`E0999`) for `rook`.
 //!
 //! Every [`crate::RookError`] maps deterministically to a [`DiagnosticCode`] so tests,
 //! IDE integrations, and `rook-lit` `FileCheck` assertions can match stable codes.
@@ -83,6 +83,26 @@ pub enum DiagnosticCode {
     PeLinkerFailed,
     /// `E0805`: Multi-stage LLVM PGO instrumentation, training, or `llvm-profdata` merge failed.
     PgoWorkflowFailed,
+    /// `E0901`: No WebAssembly compiler/linker toolchain (`wasi-sdk`, `clang`, `wasm-ld`) was found.
+    WasmToolchainNotFound,
+    /// `E0902`: Configured `WASI` SDK sysroot is missing required headers, libraries, or `crt1` objects.
+    WasiSdkIncomplete,
+    /// `E0903`: `wasm-ld` or `clang --target=wasm32-*` exited with a non-zero status.
+    WasmLinkerFailed,
+    /// `E0904`: Binaryen `wasm-opt` optimization or `--validate` invocation failed.
+    WasmOptFailed,
+    /// `E0905`: WebAssembly binary/text encoder or validator rejected a malformed module.
+    WasmModuleInvalid,
+    /// `E0906`: Requested buffer or heap allocation exceeded 32-bit WebAssembly linear-memory bounds.
+    WasmMemoryLimitExceeded,
+    /// `E0907`: Host supplied a zero, out-of-bounds, or stale-generation WebAssembly handle.
+    WasmInvalidHandle,
+    /// `E0908`: Host OS subprocess or dynamic-library operation is unsupported on freestanding WebAssembly.
+    WasmUnsupportedOperation,
+    /// `E0909`: External WebAssembly runtime (`wasmtime` or `NodeJS` V8) execution failed.
+    WasmRuntimeExecFailed,
+    /// `E0910`: `WIT` interface or `TypeScript`/`JSDoc` host SDK contract verification failed.
+    WitContractViolation,
 }
 
 impl DiagnosticCode {
@@ -130,6 +150,16 @@ impl DiagnosticCode {
             Self::UnsupportedTargetSpec => "E0803",
             Self::PeLinkerFailed => "E0804",
             Self::PgoWorkflowFailed => "E0805",
+            Self::WasmToolchainNotFound => "E0901",
+            Self::WasiSdkIncomplete => "E0902",
+            Self::WasmLinkerFailed => "E0903",
+            Self::WasmOptFailed => "E0904",
+            Self::WasmModuleInvalid => "E0905",
+            Self::WasmMemoryLimitExceeded => "E0906",
+            Self::WasmInvalidHandle => "E0907",
+            Self::WasmUnsupportedOperation => "E0908",
+            Self::WasmRuntimeExecFailed => "E0909",
+            Self::WitContractViolation => "E0910",
         }
     }
 }

@@ -5,7 +5,8 @@
 //! `rook-driver` and `rook-eval` without `pipe` or serialization overhead.
 
 use core::fmt;
-use rook_core::RDouble;
+use rook_core::{PointerWidth, RDouble};
+use rook_error::RookResult;
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -221,14 +222,16 @@ impl NativeKernelSig {
 
 /// `#[repr(C)]` native kernel descriptor emitted into `@ROOK_NATIVE_KERNELS` by `rook-codegen::aot`.
 ///
-/// Exact 48-byte, 8-byte-aligned layout across all 64-bit targets (`LP64` and `LLP64`).
+/// Exact 48-byte layout on 64-bit targets (`LP64`, `LLP64`, `wasm64`) and 40-byte layout on 32-bit
+/// `wasm32` targets, matching LLVM IR `%rook.kernel_desc = type { ptr, i64, ptr, i16, i64, i64 }`
+/// across all pointer widths.
 #[derive(Debug, Clone, Copy)]
 #[repr(C)]
 pub struct NativeKernelDescriptor {
     /// Pointer to UTF-8 symbol name bytes (without `@rook_fn_` prefix).
     pub symbol_name_ptr: *const u8,
-    /// Byte length of `symbol_name_ptr`.
-    pub symbol_name_len: usize,
+    /// Fixed 64-bit byte length of `symbol_name_ptr`.
+    pub symbol_name_len: u64,
     /// Function pointer to the compiled `extern "C"` `@rook_fn_*` machine-code entrypoint.
     pub fn_ptr: *const (),
     /// Parameter count (`0..=u16::MAX`), padded naturally to 8-byte alignment before `sig_hash`.
@@ -237,6 +240,21 @@ pub struct NativeKernelDescriptor {
     pub sig_hash: u64,
     /// Required `base_guard_epoch` (`0` for unshadowed `BaseGuardEpoch::INITIAL`).
     pub required_base_epoch: u64,
+}
+
+/// Returns the expected `size_of::<NativeKernelDescriptor>()` in bytes for `ptr_width`.
+///
+/// # Arguments
+/// * `ptr_width` - Target [`PointerWidth`] (`Bits32` -> `40` bytes, `Bits64` -> `48` bytes).
+///
+/// # Returns
+/// Exact `#[repr(C)]` byte size of [`NativeKernelDescriptor`].
+#[must_use]
+pub const fn native_kernel_descriptor_size(ptr_width: PointerWidth) -> usize {
+    match ptr_width {
+        PointerWidth::Bits32 => 40,
+        PointerWidth::Bits64 => 48,
+    }
 }
 
 impl NativeKernelDescriptor {
@@ -253,9 +271,11 @@ impl NativeKernelDescriptor {
         if self.fn_ptr.is_null() || self.symbol_name_ptr.is_null() || self.symbol_name_len == 0 {
             return None;
         }
-        // SAFETY: Caller guarantees `symbol_name_ptr` points to `symbol_name_len` readable bytes.
-        let raw_bytes =
-            unsafe { core::slice::from_raw_parts(self.symbol_name_ptr, self.symbol_name_len) };
+        let sym_len = PointerWidth::host()
+            .try_len_to_usize(self.symbol_name_len, 1)
+            .ok()?;
+        // SAFETY: Caller guarantees `symbol_name_ptr` points to `sym_len` readable bytes.
+        let raw_bytes = unsafe { core::slice::from_raw_parts(self.symbol_name_ptr, sym_len) };
         let sym = core::str::from_utf8(raw_bytes).ok()?;
         Some(NativeKernelEntry {
             symbol_name: sym.to_owned(),
@@ -371,22 +391,33 @@ fn lock_kernel_bufs() -> MutexGuard<'static, BTreeMap<usize, KernelBufRecord>> {
     KERNEL_BUFS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Computes the number of 64-bit words needed to store `len` elements of `elem_code`.
+/// Computes the validated number of 64-bit words needed to store `len` elements of `elem_code`
+/// under `width` without overflowing 32-bit WebAssembly or 64-bit native linear memory.
 ///
 /// # Arguments
 /// * `len` - Logical element count.
 /// * `elem_code` - Element kind code (`3` = 4-byte `i32`, `1|2` = 1-byte, else 8-byte).
+/// * `width` - Target [`PointerWidth`] governing maximum slab bytes.
 ///
 /// # Returns
 /// Non-zero `usize` count of `u64` words.
-fn words_for_kernel_buf(len: i64, elem_code: i32) -> usize {
-    let n = usize::try_from(len.max(0)).unwrap_or(0);
+///
+/// # Errors
+/// Returns [`rook_error::RookError::WasmMemoryLimitExceeded`] (`E0906`) when `words * 8` exceeds
+/// `width.max_alloc_bytes()`.
+pub fn try_words_for_kernel_buf(
+    len: i64,
+    elem_code: i32,
+    width: PointerWidth,
+) -> RookResult<usize> {
+    let n = u64::try_from(len.max(0)).unwrap_or(0);
     let words = match elem_code {
         1 | 2 => n.div_ceil(8),
         3 => n.div_ceil(2),
         _ => n,
-    };
-    words.max(1)
+    }
+    .max(1);
+    width.try_len_to_usize(words, 8)
 }
 
 /// Allocates a contiguous 8-byte-aligned runtime vector buffer for compiled `@rook_fn_*` kernels.
@@ -397,10 +428,13 @@ fn words_for_kernel_buf(len: i64, elem_code: i32) -> usize {
 /// * `no_na` - Whether the buffer is proven free of `NA` values.
 ///
 /// # Returns
-/// Non-null 8-byte-aligned data pointer tracked in the thread-local kernel buffer table.
+/// Non-null 8-byte-aligned data pointer tracked in the kernel buffer table, or `null` when `len`
+/// exceeds the target address-space allocation budget.
 #[must_use]
 pub extern "C" fn rook_rt_alloc_vec(len: i64, elem_code: i32, no_na: bool) -> *mut u8 {
-    let word_cnt = words_for_kernel_buf(len, elem_code);
+    let Ok(word_cnt) = try_words_for_kernel_buf(len, elem_code, PointerWidth::host()) else {
+        return core::ptr::null_mut();
+    };
     let mut boxed = vec![0_u64; word_cnt].into_boxed_slice();
     let ptr = boxed.as_mut_ptr().cast::<u8>();
     let addr = ptr.addr();
@@ -660,9 +694,12 @@ pub fn take_f64_kernel_buf_to_rdouble(ptr: *mut u8) -> Option<(Vec<RDouble>, boo
     Some((out, rec.no_na))
 }
 
-/// Compile-time layout assertions for [`NativeKernelDescriptor`].
+/// Compile-time layout assertions for [`NativeKernelDescriptor`] across 32-bit and 64-bit targets.
 const _: () = {
     assert!(core::mem::size_of::<KernelId>() == 4);
-    assert!(core::mem::size_of::<NativeKernelDescriptor>() == 48);
+    assert!(
+        core::mem::size_of::<NativeKernelDescriptor>()
+            == native_kernel_descriptor_size(PointerWidth::host())
+    );
     assert!(core::mem::align_of::<NativeKernelDescriptor>() == 8);
 };

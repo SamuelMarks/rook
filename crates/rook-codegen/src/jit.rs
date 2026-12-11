@@ -9,7 +9,7 @@
 use crate::context::{CodegenContext, OptLevel, codegen_err};
 use crate::llvm_ir::translate_mlir_nonempty;
 use crate::mlir::{ElementalKernelOp, MlirModule, lower_rir_to_mlir, print_mlir, run_mlir_passes};
-use rook_core::{FuncId, RDouble, RInteger, Verified};
+use rook_core::{FuncId, RDouble, RInteger, Verified, fast_contract_fma_f64};
 use rook_error::RookResult;
 use rook_rir::RirModule;
 use rook_rt::abi::{
@@ -462,11 +462,11 @@ fn eval_fast_f64_simd(
             ElementalKernelOp::Sub => x0 - x1,
             ElementalKernelOp::Mul => x0 * x1,
             ElementalKernelOp::Div => x0 / x1,
-            ElementalKernelOp::Fma => x0.mul_add(x1, x2),
-            ElementalKernelOp::Fms => x0.mul_add(x1, -x2),
+            ElementalKernelOp::Fma => fast_contract_fma_f64(x0, x1, x2),
+            ElementalKernelOp::Fms => fast_contract_fma_f64(x0, x1, -x2),
             ElementalKernelOp::SubAdd => (x0 - x1) + x2,
-            ElementalKernelOp::ScaledMulAdd => (x0 * x1).mul_add(x2, x3),
-            ElementalKernelOp::SumSq2 => x0.mul_add(x0, x1 * x1),
+            ElementalKernelOp::ScaledMulAdd => fast_contract_fma_f64(x0 * x1, x2, x3),
+            ElementalKernelOp::SumSq2 => fast_contract_fma_f64(x0, x0, x1 * x1),
             ElementalKernelOp::Sqrt => x0.sqrt(),
         };
         let rd = RDouble::from_f64(val);

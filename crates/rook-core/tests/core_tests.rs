@@ -3,11 +3,11 @@
 
 use core::num::NonZeroU32;
 use rook_core::{
-    ArgId, BindingId, BlockId, CANONICAL_NAN_BITS, DimExtent, EnvId, ExprId, FuncId, InstId,
-    IntegerOverflow, InternedStr, MAX_ARRAY_RANK, NA_REAL_BITS, ParamId, PatId, PromiseId,
-    RComplex, RDouble, RInteger, RLogical, RRaw, Rank, RefState, RegionId, ReleaseOutcome,
-    Resolved, ResolvedAst, ScopeId, SsaValId, StmtId, SymbolId, Unresolved, Unverified, Verified,
-    VerifiedIr,
+    ArgId, BindingId, BlockId, CANONICAL_NAN_BITS, DimExtent, EnvId, ExprId, FmaLoweringPolicy,
+    FuncId, InstId, IntegerOverflow, InternedStr, MAX_ARRAY_RANK, NA_REAL_BITS, ParamId, PatId,
+    PointerWidth, PromiseId, RComplex, RDouble, RInteger, RLogical, RRaw, Rank, RefState, RegionId,
+    ReleaseOutcome, Resolved, ResolvedAst, ScopeId, SsaValId, StmtId, SymbolId, Unresolved,
+    Unverified, Verified, VerifiedIr, fast_contract_fma_f64,
 };
 use rook_error::{RookError, RookResult, ensure};
 
@@ -513,4 +513,77 @@ fn typestates_and_cow_ref_state_machine() -> RookResult<()> {
         "Immutable -> Immutable",
     )?;
     Ok(())
+}
+
+/// Verifies [`PointerWidth`] 32/64-bit classification, bounds checking, and [`FmaLoweringPolicy`] contraction.
+#[test]
+fn pointer_width_and_fma_lowering_policy_cover_all_branches() -> RookResult<()> {
+    let w32 = PointerWidth::from_pointer_bytes(4);
+    let w64 = PointerWidth::from_pointer_bytes(8);
+    let host_w = PointerWidth::host();
+    ensure(
+        w32 == PointerWidth::Bits32
+            && w64 == PointerWidth::Bits64
+            && matches!(host_w, PointerWidth::Bits32 | PointerWidth::Bits64),
+        "from_pointer_bytes and host()",
+    )?;
+    ensure(
+        w32.byte_size() == 4
+            && w64.byte_size() == 8
+            && w32.bit_width() == 32
+            && w64.bit_width() == 64
+            && w32.llvm_int_ty() == "i32"
+            && w64.llvm_int_ty() == "i64",
+        "PointerWidth metadata",
+    )?;
+    ensure(
+        w32.check_alloc_bytes(1024, 8)? == 8192
+            && w32.try_len_to_usize(1024, 8)? == 1024
+            && w64.check_alloc_bytes(1024, 8)? == 8192
+            && w64.try_len_to_usize(1024, 8)? == 1024,
+        "valid alloc bounds",
+    )?;
+    ensure(
+        matches!(
+            w32.check_alloc_bytes(PointerWidth::MAX_BITS32_ALLOC_BYTES.saturating_add(1), 1),
+            Err(RookError::WasmMemoryLimitExceeded { .. })
+        ),
+        "elem_count > 32-bit limit rejected",
+    )?;
+    ensure(
+        matches!(
+            w32.try_len_to_usize(400_000_000, 8),
+            Err(RookError::WasmMemoryLimitExceeded { .. })
+        ),
+        "total > 32-bit limit rejected",
+    )?;
+    ensure(
+        matches!(
+            w64.check_alloc_bytes(PointerWidth::MAX_BITS64_ALLOC_BYTES, 8),
+            Err(RookError::WasmMemoryLimitExceeded { .. })
+        ),
+        "u64 checked_mul overflow rejected",
+    )?;
+
+    let hw = FmaLoweringPolicy::for_target_capabilities(false, true);
+    let no_fma = FmaLoweringPolicy::for_target_capabilities(false, false);
+    let wasm_no_fma = FmaLoweringPolicy::for_target_capabilities(true, false);
+    let wasm_with_flag = FmaLoweringPolicy::for_target_capabilities(true, true);
+    ensure(
+        hw == FmaLoweringPolicy::HardwareSingleRounded
+            && no_fma == FmaLoweringPolicy::ContractedMulAdd
+            && wasm_no_fma == FmaLoweringPolicy::ContractedMulAdd
+            && wasm_with_flag == FmaLoweringPolicy::ContractedMulAdd,
+        "FmaLoweringPolicy matrix",
+    )?;
+    ensure(
+        (hw.eval_f64(2.5, 4.0, 1.5) - 11.5).abs() == 0.0
+            && (no_fma.eval_f64(2.5, 4.0, 1.5) - 11.5).abs() == 0.0
+            && (fast_contract_fma_f64(3.0, 5.0, -2.0) - 13.0).abs() == 0.0
+            && matches!(
+                FmaLoweringPolicy::host(),
+                FmaLoweringPolicy::HardwareSingleRounded | FmaLoweringPolicy::ContractedMulAdd
+            ),
+        "eval_f64 and fast_contract_fma_f64",
+    )
 }

@@ -28,8 +28,10 @@ use std::path::{Path, PathBuf};
 /// Schema version integer embedded in `rook-bench release-run` `JSON` reports.
 pub const RELEASE_BENCH_JSON_SCHEMA_VERSION: u64 = 1;
 
-/// Bundles hexagonal I/O, subprocess, and monotonic clock ports for per-workload benchmarking.
+/// Bundles hexagonal I/O, subprocess, tool-discovery, and monotonic clock ports for per-workload benchmarking.
 struct ReleasePorts<'a> {
+    /// PATH tool discovery environment.
+    disc_env: &'a ToolDiscoveryEnv,
     /// Filesystem abstraction.
     fs: &'a dyn BenchFsPort,
     /// Subprocess execution abstraction.
@@ -366,12 +368,153 @@ fn measure_command_series(
     Ok((last_stdout, compute_timing_stats(&samples)))
 }
 
-/// Benchmarks `rook build <opt_flag>` compilation, executable size, and `AOT` execution.
+/// Embedded Node/V8 ESM harness script staged by `measure_rook_mode` on `wasm32-unknown-unknown`.
+const V8_BENCH_HARNESS_MJS: &[u8] = br#"import fs from "node:fs";
+import { pathToFileURL } from "node:url";
+const [mode, sdkPath, wasmPath, a1, a2, a3] = process.argv.slice(2);
+const { RookWasm } = await import(pathToFileURL(sdkPath).href);
+const rw = await RookWasm.instantiate(new Uint8Array(fs.readFileSync(wasmPath)));
+if (mode === "compile") {
+  fs.writeFileSync(a3, rw.compileBundle(fs.readFileSync(a2, "utf8"), Number(a1)));
+} else {
+  const s = rw.createSession();
+  const r = s.evalBundle(new Uint8Array(fs.readFileSync(a1)));
+  process.stdout.write(r.stdout);
+  s.dispose();
+}
+"#;
+
+/// Builds `(compile_spec, run_spec)` for `args.platform` (native `AOT`, `Wasmtime`, or `Node`/`V8`).
 ///
 /// # Arguments
 /// * `opt_flag` - Optimization flag (`"-O2"` or `"-O3"`).
 /// * `staged_r_name` - Staged `.R` filename inside `sandbox`.
-/// * `exe_name` - Compiled `AOT` executable filename inside `sandbox`.
+/// * `exe_name` - Output executable or bundle filename inside `sandbox`.
+/// * `sandbox` - Per-workload scratch directory.
+/// * `args` - [`ReleaseRunArgs`].
+/// * `ports` - Borrowed [`ReleasePorts`].
+///
+/// # Returns
+/// Pair `(compile_command_spec, run_command_spec)`.
+///
+/// # Errors
+/// Returns [`RookError`] if `wasmtime` or `node` cannot be resolved or harness staging fails.
+fn build_platform_mode_specs(
+    opt_flag: &str,
+    staged_r_name: &str,
+    exe_name: &str,
+    sandbox: &Path,
+    args: &ReleaseRunArgs,
+    ports: &ReleasePorts<'_>,
+) -> RookResult<(BenchCommandSpec, BenchCommandSpec)> {
+    let env = benchmark_subprocess_env(sandbox);
+    match args.platform {
+        ReleasePlatform::Wasm32WasiP1 => {
+            let wasmtime = ports.disc_env.resolve_binary("wasmtime", None, ports.fs)?;
+            let wasm_flags = OsString::from("simd=y,relaxed-simd=y,tail-call=y");
+            let build_spec = BenchCommandSpec {
+                binary: wasmtime.clone(),
+                args: vec![
+                    OsString::from("run"),
+                    OsString::from("-W"),
+                    wasm_flags.clone(),
+                    OsString::from("--dir=."),
+                    args.rook_bin.as_os_str().to_owned(),
+                    OsString::from("build"),
+                    OsString::from("--portable"),
+                    OsString::from(opt_flag),
+                    OsString::from(staged_r_name),
+                    OsString::from("-o"),
+                    OsString::from(exe_name),
+                ],
+                working_dir: sandbox.to_path_buf(),
+                env: env.clone(),
+            };
+            let run_spec = BenchCommandSpec {
+                binary: wasmtime,
+                args: vec![
+                    OsString::from("run"),
+                    OsString::from("-W"),
+                    wasm_flags,
+                    OsString::from("--dir=."),
+                    args.rook_bin.as_os_str().to_owned(),
+                    OsString::from("exec-bundle"),
+                    OsString::from(exe_name),
+                ],
+                working_dir: sandbox.to_path_buf(),
+                env,
+            };
+            Ok((build_spec, run_spec))
+        }
+        ReleasePlatform::Wasm32UnknownV8 => {
+            let node = ports.disc_env.resolve_binary("node", None, ports.fs)?;
+            ports
+                .fs
+                .write_bytes(&sandbox.join("_rook_v8_bench.mjs"), V8_BENCH_HARNESS_MJS)?;
+            let sdk_mjs = args.rook_bin.with_file_name("rook.mjs");
+            let opt_digit = if opt_flag == "-O2" { "2" } else { "3" };
+            let build_spec = BenchCommandSpec {
+                binary: node.clone(),
+                args: vec![
+                    OsString::from("_rook_v8_bench.mjs"),
+                    OsString::from("compile"),
+                    sdk_mjs.as_os_str().to_owned(),
+                    args.rook_bin.as_os_str().to_owned(),
+                    OsString::from(opt_digit),
+                    OsString::from(staged_r_name),
+                    OsString::from(exe_name),
+                ],
+                working_dir: sandbox.to_path_buf(),
+                env: env.clone(),
+            };
+            let run_spec = BenchCommandSpec {
+                binary: node,
+                args: vec![
+                    OsString::from("_rook_v8_bench.mjs"),
+                    OsString::from("exec"),
+                    sdk_mjs.as_os_str().to_owned(),
+                    args.rook_bin.as_os_str().to_owned(),
+                    OsString::from(exe_name),
+                ],
+                working_dir: sandbox.to_path_buf(),
+                env,
+            };
+            Ok((build_spec, run_spec))
+        }
+        ReleasePlatform::WindowsX86_64
+        | ReleasePlatform::WindowsArm64
+        | ReleasePlatform::MacosAarch64
+        | ReleasePlatform::LinuxX86_64
+        | ReleasePlatform::LinuxAarch64 => {
+            let build_spec = BenchCommandSpec {
+                binary: args.rook_bin.clone(),
+                args: vec![
+                    OsString::from("build"),
+                    OsString::from(opt_flag),
+                    OsString::from(staged_r_name),
+                    OsString::from("-o"),
+                    OsString::from(exe_name),
+                ],
+                working_dir: sandbox.to_path_buf(),
+                env: env.clone(),
+            };
+            let run_spec = BenchCommandSpec {
+                binary: sandbox.join(exe_name),
+                args: Vec::new(),
+                working_dir: sandbox.to_path_buf(),
+                env,
+            };
+            Ok((build_spec, run_spec))
+        }
+    }
+}
+
+/// Benchmarks `rook build <opt_flag>` compilation, executable/bundle size, and execution.
+///
+/// # Arguments
+/// * `opt_flag` - Optimization flag (`"-O2"` or `"-O3"`).
+/// * `staged_r_name` - Staged `.R` filename inside `sandbox`.
+/// * `exe_name` - Compiled `AOT` executable or WASM bundle filename inside `sandbox`.
 /// * `sandbox` - Per-workload scratch directory.
 /// * `args` - [`ReleaseRunArgs`] supplying `rook_bin`, `warmup_runs`, and `measured_runs`.
 /// * `ports` - Borrowed [`ReleasePorts`].
@@ -389,19 +532,8 @@ fn measure_rook_mode(
     args: &ReleaseRunArgs,
     ports: &ReleasePorts<'_>,
 ) -> RookResult<(String, NativeModeMetrics)> {
-    let env = benchmark_subprocess_env(sandbox);
-    let build_spec = BenchCommandSpec {
-        binary: args.rook_bin.clone(),
-        args: vec![
-            OsString::from("build"),
-            OsString::from(opt_flag),
-            OsString::from(staged_r_name),
-            OsString::from("-o"),
-            OsString::from(exe_name),
-        ],
-        working_dir: sandbox.to_path_buf(),
-        env: env.clone(),
-    };
+    let (build_spec, run_spec) =
+        build_platform_mode_specs(opt_flag, staged_r_name, exe_name, sandbox, args, ports)?;
     let (_, compile_stats) = measure_command_series(
         &build_spec,
         args.warmup_runs,
@@ -414,12 +546,6 @@ fn measure_rook_mode(
     let exe_bytes = ports.fs.read_bytes(&exe_path)?;
     let artifact_size = ByteCount::from_bytes(u64::try_from(exe_bytes.len()).unwrap_or(u64::MAX));
 
-    let run_spec = BenchCommandSpec {
-        binary: exe_path,
-        args: Vec::new(),
-        working_dir: sandbox.to_path_buf(),
-        env,
-    };
     let (run_stdout, run_stats) = measure_command_series(
         &run_spec,
         args.warmup_runs,
@@ -1024,7 +1150,12 @@ pub fn run_release_benchmarks(
         resolved_args.suite_filter.as_deref(),
         fs,
     )?;
-    let ports = ReleasePorts { fs, runner, clock };
+    let ports = ReleasePorts {
+        disc_env: env,
+        fs,
+        runner,
+        clock,
+    };
 
     let mut workloads = Vec::with_capacity(discovered.len());
     for (r_path, stem) in &discovered {

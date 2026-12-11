@@ -31,20 +31,24 @@ pub enum LinkerStripPolicy {
     ElfGcSections,
     /// Windows `PE`/`COFF` `MSVC` targets (`*-windows-*`): `-Xlinker /OPT:REF,ICF,INCREMENTAL:NO,BREPRO` and no `-lm`.
     PeOrDefault,
+    /// WebAssembly `wasm-ld` targets (`wasm32-*`, `wasm64-*`): `-Wl,--gc-sections,-O3,--lto-O3,--strip-debug`.
+    WasmLdGcStrip,
 }
 
 impl LinkerStripPolicy {
     /// Selects the [`LinkerStripPolicy`] matching an LLVM target `triple` with zero `#[cfg]` branches.
     ///
     /// # Arguments
-    /// * `triple` - LLVM target triple string (e.g., `"arm64-apple-macosx14.0.0"`, `"x86_64-unknown-linux-gnu"`, `"x86_64-pc-windows-msvc"`).
+    /// * `triple` - LLVM target triple string (e.g., `"arm64-apple-macosx14.0.0"`, `"x86_64-unknown-linux-gnu"`, `"wasm32-wasip1"`).
     ///
     /// # Returns
     /// Matching [`LinkerStripPolicy`].
     #[must_use]
     pub fn for_target_triple(triple: &str) -> Self {
         let lower = triple.to_ascii_lowercase();
-        if lower.contains("apple") || lower.contains("darwin") {
+        if lower.starts_with("wasm32") || lower.starts_with("wasm64") {
+            Self::WasmLdGcStrip
+        } else if lower.contains("apple") || lower.contains("darwin") {
             Self::MachODeadStrip
         } else if lower.contains("linux") || lower.contains("bsd") {
             Self::ElfGcSections
@@ -59,7 +63,7 @@ impl LinkerStripPolicy {
     /// * `opt` - Optimization level (`-O0`..`-O3`).
     ///
     /// # Returns
-    /// Mach-O `-Wl,-dead_strip`, ELF `-Wl,--gc-sections`, or Windows `PE`/`COFF` `-Xlinker /OPT:REF /OPT:ICF /INCREMENTAL:NO /BREPRO` at `-O2`/`-O3`; `&[]` at `-O0`/`-O1`.
+    /// Platform dead-strip linker flags at `-O2`/`-O3`; `&[]` at `-O0`/`-O1`.
     #[must_use]
     pub const fn dead_strip_flags(self, opt: OptLevel) -> &'static [&'static str] {
         match (self, opt) {
@@ -75,6 +79,12 @@ impl LinkerStripPolicy {
                 "-Xlinker",
                 "/BREPRO",
             ],
+            (Self::WasmLdGcStrip, OptLevel::O2 | OptLevel::O3) => &[
+                "-Wl,--gc-sections",
+                "-Wl,-O3",
+                "-Wl,--lto-O3",
+                "-Wl,--strip-debug",
+            ],
             (_, OptLevel::O0 | OptLevel::O1) => &[],
         }
     }
@@ -85,18 +95,19 @@ impl LinkerStripPolicy {
     /// * `opt` - Optimization level (`-O0`..`-O3`).
     ///
     /// # Returns
-    /// `&["-ffunction-sections", "-fdata-sections"]` on `ELF` and `PE`/`COFF` at `-O2`/`-O3`, otherwise `&[]`.
+    /// `&["-ffunction-sections", "-fdata-sections"]` on `ELF`, `PE`/`COFF`, and `WASM` at `-O2`/`-O3`, otherwise `&[]`.
     #[must_use]
     pub const fn section_split_flags(self, opt: OptLevel) -> &'static [&'static str] {
         match (self, opt) {
-            (Self::ElfGcSections | Self::PeOrDefault, OptLevel::O2 | OptLevel::O3) => {
-                &["-ffunction-sections", "-fdata-sections"]
-            }
+            (
+                Self::ElfGcSections | Self::PeOrDefault | Self::WasmLdGcStrip,
+                OptLevel::O2 | OptLevel::O3,
+            ) => &["-ffunction-sections", "-fdata-sections"],
             (Self::MachODeadStrip, _) | (_, OptLevel::O0 | OptLevel::O1) => &[],
         }
     }
 
-    /// Returns platform math library linker flags (`&["-lm"]` on Unix Mach-O/ELF, `&[]` on Windows/PE).
+    /// Returns platform math library linker flags (`&["-lm"]` on Unix Mach-O/ELF, `&[]` on Windows/PE and freestanding WASM).
     ///
     /// # Returns
     /// Static slice of math library flags.
@@ -104,7 +115,7 @@ impl LinkerStripPolicy {
     pub const fn libm_flags(self) -> &'static [&'static str] {
         match self {
             Self::MachODeadStrip | Self::ElfGcSections => &["-lm"],
-            Self::PeOrDefault => &[],
+            Self::PeOrDefault | Self::WasmLdGcStrip => &[],
         }
     }
 }
@@ -190,6 +201,7 @@ pub fn locate_driver_shared_lib_dir(
         LinkerStripPolicy::MachODeadStrip => "librook_driver.dylib",
         LinkerStripPolicy::ElfGcSections => "librook_driver.so",
         LinkerStripPolicy::PeOrDefault => "rook_driver.dll",
+        LinkerStripPolicy::WasmLdGcStrip => "rook_wasm.wasm",
     };
     if parent.join(filename).is_file() {
         return Some(parent.to_path_buf());
@@ -329,6 +341,23 @@ impl Default for ClangToolDriver {
     }
 }
 
+/// Returns a WASI-safe scratch directory path for `arch` (`"."` on WebAssembly where
+/// `std::env::temp_dir()` panics in WASI `std`, or `std::env::temp_dir()` on native hosts).
+///
+/// # Arguments
+/// * `arch` - Target/host [`HostArch`].
+///
+/// # Returns
+/// Scratch directory [`PathBuf`].
+#[must_use]
+fn platform_temp_dir(arch: HostArch) -> PathBuf {
+    if matches!(arch, HostArch::Wasm32 | HostArch::Wasm64) {
+        PathBuf::from(".")
+    } else {
+        std::env::temp_dir()
+    }
+}
+
 impl ClangToolDriver {
     /// Constructs a [`ClangToolDriver`] with an explicit binary path and scratch directory.
     ///
@@ -369,7 +398,7 @@ impl ClangToolDriver {
         if os == HostOs::Windows {
             let msvc_arch = match arch {
                 HostArch::Aarch64 => MsvcArch::Arm64,
-                HostArch::X86_64 => MsvcArch::X64,
+                HostArch::X86_64 | HostArch::Wasm32 | HostArch::Wasm64 => MsvcArch::X64,
             };
             if let Ok(ResolvedWindowsToolchain {
                 kind,
@@ -393,18 +422,18 @@ impl ClangToolDriver {
                 });
                 return Self {
                     clang_bin: compiler_bin,
-                    temp_dir: std::env::temp_dir(),
+                    temp_dir: platform_temp_dir(arch),
                     extra_args,
                     env_overrides,
                     prefer_lld_link: linker_kind == PeLinkerKind::LldLink,
                 };
             }
-            return Self::with_binary_and_temp(PathBuf::from("clang"), std::env::temp_dir());
+            return Self::with_binary_and_temp(PathBuf::from("clang"), platform_temp_dir(arch));
         }
         let (clang_bin, extra_args) = resolve_clang_toolchain(Path::new("clang"), macos_candidates);
         Self {
             clang_bin,
-            temp_dir: std::env::temp_dir(),
+            temp_dir: platform_temp_dir(arch),
             extra_args,
             env_overrides: Vec::new(),
             prefer_lld_link: false,
@@ -691,10 +720,19 @@ impl<'a> AotCompiler<'a> {
         let ll = self.emit_llvm_ir(module)?;
         let policy = LinkerStripPolicy::for_target_triple(&self.ctx.target.triple);
         if let Some(link_dir) = locate_driver_shared_lib_dir(runtime_driver_bin, policy) {
-            let fused_ll = if policy == LinkerStripPolicy::PeOrDefault {
-                build_pe_inproc_driver_ll(&ll, bundle_bytes, &link_dir)
-            } else {
-                build_self_contained_driver_ll(&ll, bundle_bytes, &link_dir)
+            let fused_ll = match policy {
+                LinkerStripPolicy::PeOrDefault => {
+                    build_pe_inproc_driver_ll(&ll, bundle_bytes, &link_dir)
+                }
+                LinkerStripPolicy::WasmLdGcStrip => build_wasi_standalone_driver_ll(
+                    &ll,
+                    bundle_bytes,
+                    self.ctx.target.pointer_width,
+                    Some(&link_dir),
+                ),
+                LinkerStripPolicy::MachODeadStrip | LinkerStripPolicy::ElfGcSections => {
+                    build_self_contained_driver_ll(&ll, bundle_bytes, &link_dir)
+                }
             };
             return self.driver.compile_ir_and_link_executable(
                 &fused_ll,
@@ -982,6 +1020,49 @@ pub fn build_self_contained_driver_ll(
     let _ = writeln!(
         out,
         "  %rc = call i32 @rook_driver_exec_bundle_with_kernels_c(ptr @ROOK_BUNDLE, i64 {}, ptr @ROOK_NATIVE_KERNELS, i64 {kernel_cnt}, i32 %argc, ptr %argv)",
+        bundle_bytes.len()
+    );
+    let _ = writeln!(out, "  ret i32 %rc");
+    let _ = writeln!(out, "}}");
+    out
+}
+
+/// Builds a single-unit `WASI` LLVM IR module embedding `@ROOK_BUNDLE` and `@ROOK_NATIVE_KERNELS`.
+///
+/// Matches `usize` parameters (`bundle_len` and `kernels_len`) to `pointer_width.llvm_int_ty()`
+/// (`i32` on `wasm32`, `i64` on `wasm64`) while preserving the fixed-width `u64` (`i64`) fields
+/// in `%rook.kernel_desc = type { ptr, i64, ptr, i16, i64, i64 }`.
+///
+/// # Arguments
+/// * `llvm_ir` - Emitted `.ll` module text.
+/// * `bundle_bytes` - Serialized `ROOKAOT` bundle bytes.
+/// * `pointer_width` - Target [`rook_core::PointerWidth`] (`Bits32` on `wasm32`, `Bits64` on `wasm64`).
+/// * `link_dir` - Optional runtime archive directory.
+///
+/// # Returns
+/// Self-contained `WASI` `.ll` module text with `@main`.
+#[must_use]
+pub fn build_wasi_standalone_driver_ll(
+    llvm_ir: &str,
+    bundle_bytes: &[u8],
+    pointer_width: rook_core::PointerWidth,
+    link_dir: Option<&Path>,
+) -> String {
+    let mut out = String::new();
+    if let Some(dir) = link_dir {
+        let _ = writeln!(out, "; rook-link-dir: {}", dir.display());
+    }
+    let kernel_cnt = emit_internalized_bundle_ir(&mut out, llvm_ir, bundle_bytes, true);
+    let usize_ty = pointer_width.llvm_int_ty();
+    let _ = writeln!(
+        out,
+        "declare i32 @rook_driver_exec_bundle_with_kernels_c(ptr, {usize_ty}, ptr, {usize_ty}, i32, ptr)"
+    );
+    let _ = writeln!(out, "define i32 @main(i32 %argc, ptr %argv) {{");
+    let _ = writeln!(out, "entry:");
+    let _ = writeln!(
+        out,
+        "  %rc = call i32 @rook_driver_exec_bundle_with_kernels_c(ptr @ROOK_BUNDLE, {usize_ty} {}, ptr @ROOK_NATIVE_KERNELS, {usize_ty} {kernel_cnt}, i32 %argc, ptr %argv)",
         bundle_bytes.len()
     );
     let _ = writeln!(out, "  ret i32 %rc");

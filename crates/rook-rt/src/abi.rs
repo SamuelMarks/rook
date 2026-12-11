@@ -18,16 +18,17 @@
 
 pub use crate::native_kernel::{
     KernelId, NativeKernelDescriptor, NativeKernelEntry, NativeKernelFn, NativeKernelSig,
-    NativeParamAbi, NativeRetAbi, alloc_f64_kernel_buf_from_rdouble, rook_rt_alloc_vec,
-    rook_rt_buf_len, rook_rt_ensure_unique, rook_rt_fill_zero, rook_rt_matmul_blas,
-    rook_rt_release, rook_rt_retain, take_f64_kernel_buf_to_rdouble,
+    NativeParamAbi, NativeRetAbi, alloc_f64_kernel_buf_from_rdouble, native_kernel_descriptor_size,
+    rook_rt_alloc_vec, rook_rt_buf_len, rook_rt_ensure_unique, rook_rt_fill_zero,
+    rook_rt_matmul_blas, rook_rt_release, rook_rt_retain, take_f64_kernel_buf_to_rdouble,
+    try_words_for_kernel_buf,
 };
 
 use core::fmt;
 use core::num::NonZeroU32;
 use rook_core::{
-    EnvId, InternedStr, PromiseId, RDouble, RInteger, RLogical, RRaw, RefState, ReleaseOutcome,
-    SymbolId,
+    EnvId, InternedStr, PointerWidth, PromiseId, RDouble, RInteger, RLogical, RRaw, RefState,
+    ReleaseOutcome, SymbolId,
 };
 
 /// Generates a strongly-typed 1-based [`NonZeroU32`] runtime heap handle.
@@ -430,11 +431,12 @@ pub struct VecHeader {
     pub refcount: RefCountWord,
     /// Total element count (`64`-bit R long-vector capable).
     pub len: u64,
-    /// Contiguous element payload base address (`0` when empty or managed solely via arena).
-    pub data_addr: usize,
+    /// Pointer-width-invariant 64-bit contiguous element payload base address (`0` when empty;
+    /// zero-extended 32-bit linear-memory offset on `wasm32`, full 64-bit address on native/`wasm64`).
+    pub data_addr: u64,
     /// Optional 1-based attribute table handle (`0` when unattributed).
     pub attr_handle: u32,
-    /// Explicit trailing padding ensuring exact 32-byte layout on 64-bit targets.
+    /// Explicit trailing padding ensuring identical 32-byte layout and offsets across 32/64-bit targets.
     pub pad: u32,
 }
 
@@ -445,17 +447,12 @@ impl VecHeader {
     /// * `elem_kind` - Element storage domain.
     /// * `len` - Element count.
     /// * `no_na` - Initial `no_na` fast-path guarantee.
-    /// * `data_addr` - Contiguous slice address (`usize`).
+    /// * `data_addr` - Contiguous slice address (`u64` linear or virtual address).
     ///
     /// # Returns
     /// Newly initialized 1-D [`VecHeader`] with `refcount = 1`.
     #[must_use]
-    pub const fn new_unique(
-        elem_kind: VecElemKind,
-        len: u64,
-        no_na: bool,
-        data_addr: usize,
-    ) -> Self {
+    pub const fn new_unique(elem_kind: VecElemKind, len: u64, no_na: bool, data_addr: u64) -> Self {
         Self {
             elem_kind,
             flags: VecFlags::new(no_na, false),
@@ -466,6 +463,27 @@ impl VecHeader {
             data_addr,
             attr_handle: 0,
             pad: 0,
+        }
+    }
+
+    /// Validates that `self.data_addr` fits within the address space of `width`.
+    ///
+    /// # Arguments
+    /// * `width` - Target [`PointerWidth`] (`Bits32` vs `Bits64`).
+    ///
+    /// # Returns
+    /// `Some(addr)` when `self.data_addr` fits `width` (`<= u32::MAX` for `Bits32`), else `None`.
+    #[must_use]
+    pub const fn data_addr_for_width(self, width: PointerWidth) -> Option<u64> {
+        match width {
+            PointerWidth::Bits32 => {
+                if self.data_addr <= 0xffff_ffff {
+                    Some(self.data_addr)
+                } else {
+                    None
+                }
+            }
+            PointerWidth::Bits64 => Some(self.data_addr),
         }
     }
 }
@@ -977,7 +995,8 @@ pub const extern "C" fn rook_rt_sexp_write_double_bits_out(out_slot: &mut Sexp, 
     *out_slot = rook_rt_sexp_from_double_bits(bits);
 }
 
-/// Compile-time C-ABI size and alignment verification across all 64-bit targets (`LP64` & `LLP64`).
+/// Compile-time C-ABI size, alignment, and field-offset verification across 32-bit (`wasm32`) and
+/// 64-bit (`LP64`, `LLP64`, `wasm64`) targets.
 const _: () = {
     assert!(core::mem::size_of::<RefCountWord>() == 4);
     assert!(core::mem::align_of::<RefCountWord>() == 4);
@@ -987,4 +1006,13 @@ const _: () = {
     assert!(core::mem::align_of::<Sexp>() == 8);
     assert!(core::mem::size_of::<VecHeader>() == 32);
     assert!(core::mem::align_of::<VecHeader>() == 8);
+    assert!(core::mem::offset_of!(VecHeader, elem_kind) == 0);
+    assert!(core::mem::offset_of!(VecHeader, flags) == 1);
+    assert!(core::mem::offset_of!(VecHeader, rank) == 2);
+    assert!(core::mem::offset_of!(VecHeader, reserved) == 3);
+    assert!(core::mem::offset_of!(VecHeader, refcount) == 4);
+    assert!(core::mem::offset_of!(VecHeader, len) == 8);
+    assert!(core::mem::offset_of!(VecHeader, data_addr) == 16);
+    assert!(core::mem::offset_of!(VecHeader, attr_handle) == 24);
+    assert!(core::mem::offset_of!(VecHeader, pad) == 28);
 };

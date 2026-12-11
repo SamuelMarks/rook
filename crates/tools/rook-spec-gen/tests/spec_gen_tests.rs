@@ -72,7 +72,7 @@ fn malformed_spec_cards_are_rejected_with_diagnostics() -> RookResult<()> {
         "id = NO-SPDX".to_owned(),
         format!("{spdx}{lf}line_without_equals"),
         format!("{spdx}{lf}domain = 0"),
-        format!("{spdx}{lf}domain = 13"),
+        format!("{spdx}{lf}domain = 14"),
         format!("{spdx}{lf}domain = abc"),
         format!("{spdx}{lf}unknown_key = 1"),
         format!("{spdx}{lf}id = A"),
@@ -103,7 +103,7 @@ fn malformed_spec_cards_are_rejected_with_diagnostics() -> RookResult<()> {
     )
 }
 
-/// Validates every Room-1 `.spec` card under `specs/` across Domains 03 through 11.
+/// Validates every Room-1 `.spec` card under `specs/` across Domains 03 through 13.
 #[test]
 fn all_repository_spec_cards_parse_and_synthesize_cleanly() -> RookResult<()> {
     let specs_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../specs");

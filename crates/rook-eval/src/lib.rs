@@ -163,6 +163,38 @@ impl RSession {
         core::mem::take(&mut self.vm.stdout)
     }
 
+    /// Releases reusable VM scratch stacks, free-lists, and excess `stdout` buffer capacity.
+    pub fn trim_scratch_pools(&mut self) {
+        self.vm.fast_stack_pool.clear();
+        self.vm.fast_stack_pool.shrink_to_fit();
+        self.vm.free_env_ids.shrink_to_fit();
+        self.vm.free_promise_ids.shrink_to_fit();
+        self.vm.gc_pinned_rvals.shrink_to_fit();
+        self.vm.stdout.shrink_to_fit();
+    }
+
+    /// Estimates the live heap byte footprint of environments, promises, fast stacks, and `stdout`.
+    ///
+    /// # Returns
+    /// Approximate live byte count (`>= 1`).
+    #[must_use]
+    pub fn estimated_heap_bytes(&self) -> u64 {
+        let env_bytes = self
+            .vm
+            .envs
+            .iter()
+            .map(|e| e.bindings.len().saturating_mul(64).saturating_add(48))
+            .fold(0_usize, usize::saturating_add);
+        let prom_bytes = self.vm.promises.capacity().saturating_mul(64);
+        let stack_bytes = self.vm.fast_stack_pool.capacity().saturating_mul(256);
+        let out_bytes = self.vm.stdout.capacity();
+        let total = env_bytes
+            .saturating_add(prom_bytes)
+            .saturating_add(stack_bytes)
+            .saturating_add(out_bytes);
+        u64::try_from(total).unwrap_or(u64::MAX)
+    }
+
     /// Converts a top-level [`EvalFlow`] into a [`rook_error::RookError`].
     ///
     /// # Arguments

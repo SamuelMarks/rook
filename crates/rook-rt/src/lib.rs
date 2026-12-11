@@ -47,11 +47,14 @@ pub mod promise;
 pub mod radix;
 /// `O(1)` compact arithmetic sequence descriptors (`from:to`, `seq.int`).
 pub mod seq;
+/// WebAssembly `SIMD128` / `Relaxed-SIMD` numerical microkernels and shared-memory tile partitioning.
+pub mod simd_wasm;
 
 pub use abi::{
     AbiReleaseResult, ClosureId, DecodedSexp, KernelId, NativeKernelDescriptor, NativeKernelEntry,
     NativeKernelFn, NativeKernelSig, NativeParamAbi, NativeRetAbi, RefCountWord, S4ObjId, SeqId,
-    Sexp, SexpTag, VecElemKind, VecFlags, VecHeader, VecId,
+    Sexp, SexpTag, VecElemKind, VecFlags, VecHeader, VecId, native_kernel_descriptor_size,
+    try_words_for_kernel_buf,
 };
 pub use conditions::{
     ConditionFrame, ConditionStack, HandlerSpec, OnExitQueue, RCondition, RConditionKind,
@@ -60,8 +63,8 @@ pub use conditions::{
 pub use env::{EnvArena, EnvBindings, EnvFrame, INLINE_ENV_CAP};
 pub use ffi_bridge::{
     ForeignCFn, ForeignCallable, MAX_FFI_ALLOC_ELEMS, RookFfiContext, RookFfiTypeTag,
-    rook_ffi_alloc_dbl, rook_ffi_alloc_int, rook_ffi_dbl_ptr, rook_ffi_has_error, rook_ffi_int_ptr,
-    rook_ffi_len, rook_ffi_set_error, rook_ffi_type_tag,
+    check_ffi_alloc_len, rook_ffi_alloc_dbl, rook_ffi_alloc_int, rook_ffi_dbl_ptr,
+    rook_ffi_has_error, rook_ffi_int_ptr, rook_ffi_len, rook_ffi_set_error, rook_ffi_type_tag,
 };
 pub use heap::{AttrTable, ClosureSlot, HeapVecSlot, RtHeap, S4ObjSlot, VecData};
 pub use kernels::{CheckedI32Result, F64KernelResult, RtMathOp, VectorKernelWarnings};
@@ -79,3 +82,8 @@ pub use radix::{
     encode_i32_radix_key, radix_order_f64, radix_order_i32, radix_sort_f64, radix_sort_i32,
 };
 pub use seq::CompactSeqDesc;
+pub use simd_wasm::{
+    DEFAULT_PARALLEL_THRESHOLD, DEFAULT_TILE_ELEMS, PortableSimd128Kernels, SharedTileQueue,
+    Simd128Kernels, SimdBinOp, SimdF64Reduction, SimdTernaryOp, SimdUnaryOp,
+    default_simd128_kernels, partitioned_f64_sum_no_na,
+};

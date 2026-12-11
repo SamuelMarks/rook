@@ -11,6 +11,10 @@
 //! 5. Explicit `# Returns` and `# Errors` sections on every non-`#[test]` function or
 //!    method returning a `Result` / `RookResult`.
 
+/// Pure-Rust WIT, WAT, and ESM/TypeScript documentation verifiers.
+pub mod multi_lang;
+
+use multi_lang::{check_jsts_file, check_wat_file, check_wit_file};
 use rook_error::{RookError, RookResult};
 use std::ffi::OsStr;
 use std::fs;
@@ -35,6 +39,12 @@ pub enum FileCheckKind {
     Rust,
     /// Config, R, or IR file requiring `# SPDX-...` header on line 1.
     HashSpdx,
+    /// WASI Preview 2 `.wit` contract requiring `// SPDX-...` + 100% `///` WIT item/parameter docs.
+    SlashSpdxWit,
+    /// WebAssembly Text Format `.wat` requiring `;; SPDX-...` + module-level `;;!` summary.
+    SemicolonSpdxWat,
+    /// ESM `.mjs` or TypeScript `.d.ts`/`.ts` requiring `// SPDX-...` + `@file` + 100% JSDoc/TSDoc.
+    JsTsAstDoc,
     /// Markdown, license text, or asset file exempt from SPDX header checks.
     Ignored,
 }
@@ -51,6 +61,9 @@ pub fn classify_path(path: &Path) -> FileCheckKind {
     match path.extension().and_then(OsStr::to_str) {
         Some("rs") => FileCheckKind::Rust,
         Some("toml" | "R" | "hlrir" | "rir" | "spec") => FileCheckKind::HashSpdx,
+        Some("wit") => FileCheckKind::SlashSpdxWit,
+        Some("wat") => FileCheckKind::SemicolonSpdxWat,
+        Some("mjs" | "ts") => FileCheckKind::JsTsAstDoc,
         _ => FileCheckKind::Ignored,
     }
 }
@@ -262,6 +275,9 @@ pub fn check_file_content(
                 ));
             }
         }
+        FileCheckKind::SlashSpdxWit => check_wit_file(display_path, content, violations),
+        FileCheckKind::SemicolonSpdxWat => check_wat_file(display_path, content, violations),
+        FileCheckKind::JsTsAstDoc => check_jsts_file(display_path, content, violations),
         FileCheckKind::Ignored => {}
     }
 }

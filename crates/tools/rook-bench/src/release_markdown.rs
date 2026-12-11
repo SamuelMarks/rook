@@ -2,7 +2,8 @@
 //! Cross-platform release Markdown matrix and `GitHub` Release body renderer (`rook-bench::release_markdown`).
 //!
 //! Aggregates `JSON` reports from `Windows x86_64`, `Windows ARM64`, `macOS aarch64`,
-//! `Linux x86_64`, and `Linux aarch64` into unified `GitHub`-Flavored Markdown tables.
+//! `Linux x86_64`, `Linux aarch64`, `WASM32 WASI SIMD128 (Wasmtime)`, and
+//! `WASM32 Browser/ESM SIMD128 (V8)` into unified `GitHub`-Flavored Markdown tables.
 
 use crate::markdown::{format_duration_ms, format_kib, format_speedup_verdict};
 use crate::ports::BenchFsPort;
@@ -399,8 +400,9 @@ pub fn render_cross_platform_matrix_table(
         .iter()
         .map(|plat| plat.display_name())
         .collect();
+    let aligns: Vec<&str> = ReleasePlatform::ALL.iter().map(|_| "---:").collect();
     let _ = writeln!(out, "| Workload | {} |", headers.join(" | "));
-    let _ = writeln!(out, "| :--- | ---: | ---: | ---: | ---: | ---: |");
+    let _ = writeln!(out, "| :--- | {} |", aligns.join(" | "));
 
     for stem_key in &stems {
         let label = display_labels
@@ -413,7 +415,7 @@ pub fn render_cross_platform_matrix_table(
         let _ = writeln!(out, "| `{label}` | {} |", cells.join(" | "));
     }
 
-    let per_plat_totals: [Option<(TargetTotals, OptimizationAuditReport)>; 5] =
+    let per_plat_totals: [Option<(TargetTotals, OptimizationAuditReport)>; 7] =
         ReleasePlatform::ALL.map(|plat| {
             reports
                 .get(&plat)
@@ -566,8 +568,46 @@ pub fn render_github_release_body(
     );
     let _ = writeln!(
         out,
-        "| **Benchmark Telemetry** | `rook-{release_tag}-benchmarks.md`, `rook-{release_tag}-*-benchmarks.json` | Consolidated 5-platform Markdown matrix + raw lossless microsecond/byte `JSON` & per-target `.md` reports |"
+        "| **WASM32 WASI CLI (`Wasmtime`)** | `rook-{release_tag}-wasm32-wasip1.tar.gz` | `rook.wasm`, `rook-fc1.wasm`, `rook-relaxed-simd.wasm` (`SIMD128` + `Relaxed-SIMD` + `Tail-Call`) |"
     );
+    let _ = writeln!(
+        out,
+        "| **WASM32 WASI Component (`WIT`)** | `rook-{release_tag}-wasm32-wasip2.tar.gz` | `rook_component.wasm` (`WASI Preview 2`) + `share/wit/rook.wit` |"
+    );
+    let _ = writeln!(
+        out,
+        "| **WASM32 Browser / ESM SDK (`V8`)** | `rook-{release_tag}-wasm32-unknown-unknown.tar.gz`, `.zip` | `rook_wasm_simd128.wasm`, `rook_wasm_relaxed_simd.wasm`, `rook_wasm_size.wasm`, `rook.mjs`, `rook_worker.mjs`, `rook.d.ts`, `package.json` |"
+    );
+    let _ = writeln!(
+        out,
+        "| **Benchmark Telemetry** | `rook-{release_tag}-benchmarks.md`, `rook-{release_tag}-*-benchmarks.json` | Consolidated 7-platform Markdown matrix + raw lossless microsecond/byte `JSON` & per-target `.md` reports |"
+    );
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "#### Browser & Node.js Zero-Copy WebAssembly Quick-Start"
+    );
+    let _ = writeln!(out);
+    let _ = writeln!(out, "```js");
+    let _ = writeln!(
+        out,
+        "import {{ RookWasm, detectWasmCapabilities, selectOptimalWasmVariant }} from \"./rook.mjs\";"
+    );
+    let _ = writeln!(
+        out,
+        "const rook = await RookWasm.instantiate(fetch(selectOptimalWasmVariant(detectWasmCapabilities())));"
+    );
+    let _ = writeln!(out, "using session = rook.createSession();");
+    let _ = writeln!(
+        out,
+        "session.bindFloat64Vector(\"x\", new Float64Array([1.0, 2.0, 3.0, 4.0]));"
+    );
+    let _ = writeln!(out, "const res = session.eval(\"x * 2.0 + 1.0\");");
+    let _ = writeln!(
+        out,
+        "console.log(session.getFloat64View(res.valueId)); // Float64Array(4) [3, 5, 7, 9] (zero-copy!)"
+    );
+    let _ = writeln!(out, "```");
     let _ = writeln!(out);
     let _ = writeln!(
         out,
@@ -636,7 +676,7 @@ fn collect_report_json_paths(
 ///
 /// # Errors
 /// Returns [`RookError`] on missing/duplicate target reports, malformed `JSON`, missing required
-/// targets under [`ReleaseTargetCompleteness::RequireAllFive`], or output write failure.
+/// targets under [`ReleaseTargetCompleteness::RequireAllTargets`], or output write failure.
 pub fn aggregate_release_benchmark_reports(
     args: &ReleaseReportArgs,
     fs: &dyn BenchFsPort,
@@ -659,7 +699,7 @@ pub fn aggregate_release_benchmark_reports(
         }
     }
 
-    if args.completeness == ReleaseTargetCompleteness::RequireAllFive {
+    if args.completeness == ReleaseTargetCompleteness::RequireAllTargets {
         let missing: Vec<String> = ReleasePlatform::ALL
             .iter()
             .filter(|plat| !reports.contains_key(plat))

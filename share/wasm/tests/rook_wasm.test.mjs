@@ -1,0 +1,273 @@
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+/**
+ * @file 100%-V8-branch-covered Node.js test suite for `share/wasm/rook.mjs` and `share/wasm/rook_worker.mjs`.
+ */
+
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  RookSession,
+  RookWasm,
+  RookWasmError,
+  WASM_STATUS,
+  WASM_VAL_TAG,
+  detectWasmCapabilities,
+  selectOptimalWasmVariant,
+} from "../rook.mjs";
+import { RookWorkerClient, attachRookWorkerServer } from "../rook_worker.mjs";
+
+/**
+ * Resolves the compiled `rook_wasm.wasm` binary path from `ROOK_WASM_BINARY` or Cargo target directories.
+ *
+ * @returns {string} Absolute filesystem path to `rook_wasm.wasm`.
+ */
+function resolveRookWasmPath() {
+  if (process.env.ROOK_WASM_BINARY && fs.existsSync(process.env.ROOK_WASM_BINARY)) {
+    return process.env.ROOK_WASM_BINARY;
+  }
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const repoRoot = path.resolve(here, "../../..");
+  const candidates = [
+    path.join(repoRoot, "target/wasm32-unknown-unknown/release/rook_wasm.wasm"),
+    path.join(repoRoot, "target/wasm32-unknown-unknown/wasm-dist/rook_wasm.wasm"),
+    path.join(repoRoot, "target/wasm32-unknown-unknown/wasm-size/rook_wasm.wasm"),
+    "/Users/samuel/repos/shared-cargo-target/global-target/wasm32-unknown-unknown/release/rook_wasm.wasm",
+    "/Users/samuel/repos/shared-cargo-target/global-target/wasm32-unknown-unknown/wasm-dist/rook_wasm.wasm",
+    "/Users/samuel/repos/shared-cargo-target/global-target/wasm32-unknown-unknown/wasm-size/rook_wasm.wasm",
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  throw new Error(`rook_wasm.wasm not found; build with: cargo build -p rook-wasm --target wasm32-unknown-unknown --release`);
+}
+
+/**
+ * Creates a deterministic in-memory duplex `MessagePort` pair for synchronous/Promise RPC testing.
+ *
+ * @returns {{ clientPort: { postMessage: (msg: unknown) => void, onmessage: ((ev: { data: unknown }) => void) | null }, serverPort: { postMessage: (msg: unknown) => void, onmessage: ((ev: { data: unknown }) => void) | null } }} Paired ports.
+ */
+function createInMemoryPortPair() {
+  const clientPort = {
+    onmessage: null,
+    /**
+     * Delivers `msg` to `serverPort.onmessage`.
+     *
+     * @param {unknown} msg - Structured message payload.
+     */
+    postMessage(msg) {
+      if (serverPort.onmessage !== null) {
+        serverPort.onmessage({ data: msg });
+      }
+    },
+  };
+  const serverPort = {
+    onmessage: null,
+    /**
+     * Delivers `msg` to `clientPort.onmessage`.
+     *
+     * @param {unknown} msg - Structured message payload.
+     */
+    postMessage(msg) {
+      if (clientPort.onmessage !== null) {
+        clientPort.onmessage({ data: msg });
+      }
+    },
+  };
+  return { clientPort, serverPort };
+}
+
+test("WebAssembly capability probing and variant selection cover all branches", () => {
+  const realCaps = detectWasmCapabilities();
+  assert.equal(typeof realCaps.simd128, "boolean");
+  assert.equal(realCaps.simd128, true);
+
+  const allTrue = detectWasmCapabilities(() => true, true);
+  assert.equal(selectOptimalWasmVariant(allTrue), "rook_wasm_relaxed_simd.wasm");
+
+  const noRelaxed = detectWasmCapabilities(() => false, false);
+  assert.equal(selectOptimalWasmVariant(noRelaxed), "rook_wasm_simd128.wasm");
+
+  const relaxedNoTail = { simd128: true, relaxedSimd: true, tailCall: false, threads: false };
+  assert.equal(selectOptimalWasmVariant(relaxedNoTail), "rook_wasm_simd128.wasm");
+});
+
+test("RookWasm instantiation modes, bundles, kernel compilation, VFS, clock, and zero-copy sessions", async () => {
+  const wasmBytes = new Uint8Array(fs.readFileSync(resolveRookWasmPath()));
+
+  // 1. Instantiate via Uint8Array, ArrayBuffer, WebAssembly.Module, and streaming Response
+  const rwFromBytes = await RookWasm.instantiate(wasmBytes);
+  assert.equal(rwFromBytes.abiVersion(), 1);
+
+  const rwFromBuf = await RookWasm.instantiate(wasmBytes.buffer.slice(0));
+  assert.equal(rwFromBuf.abiVersion(), 1);
+
+  const compiledMod = await WebAssembly.compile(wasmBytes);
+  const rwFromMod = await RookWasm.instantiate(compiledMod, {});
+  assert.equal(rwFromMod.abiVersion(), 1);
+
+  const fakeResp = new Response(wasmBytes, {
+    headers: { "Content-Type": "application/wasm" },
+  });
+  const rw = await RookWasm.instantiate(fakeResp);
+  assert.equal(rw.abiVersion(), 1);
+
+  // 2. Buffer limit error branch (E0906) and zero-length buffer branch
+  const emptyId = rw.allocBytes(new Uint8Array(0));
+  assert.equal(rw.takeBufferBytes(emptyId).byteLength, 0);
+  assert.throws(
+    () => rw.allocBytes({ byteLength: 500_000_000 }),
+    (err) => err instanceof RookWasmError && err.statusCode === WASM_STATUS.MEMORY_LIMIT_EXCEEDED,
+  );
+
+  // 3. Static check, canonical & lossless format, `.rookb` bundle, and `.wasm` kernel compiler
+  assert.equal(rw.check("f <- function(x) x + 1.0"), true);
+  assert.throws(() => rw.check("x <- (1 +"), RookWasmError);
+
+  assert.match(rw.format("x<-1+2"), /x <- 1 \+ 2/);
+  assert.match(rw.format("# keep\nx <- 1\n", true), /# keep/);
+  assert.throws(() => rw.format("x <- (1 +"), RookWasmError);
+
+  const bundle = rw.compileBundle("ans <- 6L * 7L\nprint(ans)\nans");
+  const bundleO2 = rw.compileBundle("1L + 2L", 2);
+  assert.ok(bundle.byteLength > 8 && bundleO2.byteLength > 8);
+  assert.throws(() => rw.compileBundle("x <- (1 +"), RookWasmError);
+
+  const kernDefault = rw.compileKernelWasm("k <- function(x) x * 2.0");
+  const kernSimd = rw.compileKernelWasm("k <- function(x) x * 2.0", 3, false);
+  const kernRelaxed = rw.compileKernelWasm("k <- function(x) x * 2.0", 3, true);
+  assert.equal(kernDefault[0], 0x00);
+  assert.equal(kernSimd[0], 0x00);
+  assert.equal(kernRelaxed[0], 0x00);
+  assert.throws(() => rw.compileKernelWasm("x <- (1 +"), RookWasmError);
+  const jitVal = await rw.jitRunKernel("k <- function(x) x + 1.0", "rook_fn_lambda_3", [0]);
+  const jitMain = await rw.jitRunKernel("z <- function() 42L", "rook_fn_main");
+  assert.equal(typeof jitVal, "number");
+  assert.equal(typeof jitMain, "number");
+  await assert.rejects(() => rw.jitRunKernel("z <- function() 42L", "missing_fn"), RookWasmError);
+
+  // 4. VFS (`vfsList` empty & populated, `vfsWrite` string & Uint8Array, `vfsRead`, `vfsRemove`, errors)
+  assert.deepEqual(rw.vfsList(), []);
+  rw.vfsWrite("utils.R", "triple <- function(v) v * 3.0");
+  rw.vfsWrite("raw.bin", new Uint8Array([10, 20, 30]));
+  assert.deepEqual(rw.vfsList(), ["raw.bin", "utils.R"]);
+  assert.deepEqual(Array.from(rw.vfsRead("raw.bin")), [10, 20, 30]);
+  assert.throws(() => rw.vfsWrite("   ", "bad"), RookWasmError);
+  assert.throws(() => rw.vfsRead("missing.R"), RookWasmError);
+  rw.vfsRemove("raw.bin");
+  assert.throws(() => rw.vfsRemove("raw.bin"), RookWasmError);
+
+  // 5. Monotonic host clock
+  rw.setClockMicros(9000n);
+  assert.equal(rw.clockMicros(), 9000n);
+  assert.equal(rw.clockMicros(), 9001n);
+
+  // 6. RookSession evaluation, VFS `source("utils.R")`, NA_real_ vs NaN, and zero-copy views
+  const sess = rw.createSession();
+  assert.ok(sess instanceof RookSession);
+  assert.ok(sess.heapBytes() > 0n);
+
+  const r1 = sess.eval('source("utils.R")\ntriple(c(2.0, 4.0, NA_real_, NaN))');
+  assert.equal(r1.typeTag, WASM_VAL_TAG.DOUBLE);
+  assert.equal(r1.length, 4);
+  assert.match(r1.stdout, /6\s+12\s+NA\s+NaN/);
+  const viewF64 = sess.getFloat64View(r1.valueId);
+  assert.equal(viewF64[0], 6.0);
+  assert.equal(viewF64[1], 12.0);
+  const rawU64 = new BigUint64Array(viewF64.buffer, viewF64.byteOffset, 4);
+  assert.equal(rawU64[2], 0x7ff80000000007a2n);
+  assert.equal(rawU64[3], 0x7ff8000000000000n);
+  assert.throws(() => sess.getInt32View(r1.valueId), RookWasmError);
+  sess.freeValue(r1.valueId);
+  assert.throws(() => sess.freeValue(r1.valueId), RookWasmError);
+
+  // Zero-copy input binding (`Float64Array` & `Int32Array`, empty & non-empty + error branches)
+  sess.bindFloat64Vector("empty_d", new Float64Array(0));
+  sess.bindInt32Vector("empty_i", new Int32Array(0));
+  sess.bindFloat64Vector("in_d", new Float64Array([1.5, 2.5, 3.5]));
+  sess.bindInt32Vector("in_i", new Int32Array([10, 20, 30]));
+  assert.throws(() => sess.bindFloat64Vector("  ", new Float64Array([1])), RookWasmError);
+  assert.throws(() => sess.bindInt32Vector("  ", new Int32Array([1])), RookWasmError);
+
+  const rInt = sess.eval("in_i + 5L");
+  assert.equal(rInt.typeTag, WASM_VAL_TAG.INTEGER);
+  assert.deepEqual(Array.from(sess.getInt32View(rInt.valueId)), [15, 25, 35]);
+  assert.throws(() => sess.getFloat64View(rInt.valueId), RookWasmError);
+  sess.freeValue(rInt.valueId);
+
+  // Evaluate `.rookb` bundle & error branches
+  const rBun = sess.evalBundle(bundle);
+  assert.equal(rBun.stdout.trim(), "[1] 42\n[1] 42");
+  sess.freeValue(rBun.valueId);
+  assert.throws(() => sess.evalBundle(new Uint8Array([1, 2, 3])), RookWasmError);
+  assert.throws(
+    () => sess.eval("stop('wasm_err')"),
+    (err) => err instanceof RookWasmError && err.diagnosticCode === "E0600",
+  );
+
+  sess.trimMemory();
+  sess.reset();
+  rw.vfsRemove("utils.R");
+  sess[Symbol.dispose]();
+  sess.dispose();
+});
+
+test("RookWorkerClient and attachRookWorkerServer cover all RPC commands and error arms", async () => {
+  const wasmBytes = new Uint8Array(fs.readFileSync(resolveRookWasmPath()));
+  const rw = await RookWasm.instantiate(wasmBytes);
+  const { clientPort, serverPort } = createInMemoryPortPair();
+  attachRookWorkerServer(rw, serverPort);
+  const client = new RookWorkerClient(clientPort);
+
+  // Unmatched response ID is safely ignored
+  clientPort.onmessage({ data: { id: 999999, ok: true, result: null } });
+
+  await client.bindFloat64Vector("w_copy", new Float64Array([2.0, 4.0]));
+  await client.bindFloat64Vector("w_xfer", new Float64Array([10.0, 20.0]), true);
+  const res = await client.eval("w_copy + w_xfer");
+  assert.match(res.formatted, /12/);
+  assert.match(await client.format("a<-1"), /a <- 1/);
+  assert.match(await client.format("# c\na <- 1\n", true), /# c/);
+  assert.equal(await client.reset(), true);
+
+  await assert.rejects(() => client.request("unknown_op"), RookWasmError);
+  assert.equal(await client.dispose(), true);
+
+  // Exercise non-RookWasmError Error and non-Error primitive throws in attachRookWorkerServer
+  const { clientPort: cp2, serverPort: sp2 } = createInMemoryPortPair();
+  let throwPrimitive = false;
+  const mockBridge = {
+    /**
+     * Returns a stub worker session.
+     *
+     * @returns {{ dispose: () => void }} Stub session.
+     */
+    createSession() {
+      return {
+        /** No-op dispose. */
+        dispose() {},
+      };
+    },
+    /**
+     * Throws either an `Error` or a string primitive to cover both worker catch branches.
+     *
+     * @returns {string} Never returns.
+     */
+    format() {
+      if (throwPrimitive) {
+        throw "raw_string_failure";
+      }
+      throw new TypeError("plain_error");
+    },
+  };
+  attachRookWorkerServer(/** @type {never} */ (mockBridge), sp2);
+  const c2 = new RookWorkerClient(cp2);
+  await assert.rejects(() => c2.format("x"), RookWasmError);
+  throwPrimitive = true;
+  await assert.rejects(() => c2.format("x"), RookWasmError);
+});

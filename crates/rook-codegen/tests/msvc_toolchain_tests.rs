@@ -8,11 +8,11 @@ use rook_codegen::{
     BinaryObjectFormat, CallingConvAbi, ClangToolDriver, CodegenContext, CrtLinkage,
     ElementalKernelOp, HostArch, HostCpuCapabilities, HostOs, LinkerStripPolicy, LlvmToolDriver,
     MlirBlock, MlirElemTy, MlirFunc, MlirInst, MlirModule, MlirOp, MlirType, MlirVal, MsvcArch,
-    MsvcProbePort, OptLevel, OsMsvcProbe, PeLinkerKind, SdkVersion, SimdIsaTier, TargetConfig,
-    WindowsCompilerKind, build_pe_inproc_driver_ll, detect_companion_linker, discover_sdk_layout,
-    discover_vs_install_roots, escape_win32_cmdline_arg, format_extern_sexp_abi_call,
-    locate_driver_shared_lib_dir, parse_vswhere_json, pe_raw_link_flags, resolve_windows_toolchain,
-    translate_mlir_to_llvm_ir,
+    MsvcProbePort, OptLevel, OsMsvcProbe, PeLinkerKind, SdkVersion, SimdIsaTier, TargetArchFamily,
+    TargetConfig, WindowsCompilerKind, build_pe_inproc_driver_ll, detect_companion_linker,
+    discover_sdk_layout, discover_vs_install_roots, escape_win32_cmdline_arg,
+    format_extern_sexp_abi_call, locate_driver_shared_lib_dir, parse_vswhere_json,
+    pe_raw_link_flags, resolve_windows_toolchain, translate_mlir_to_llvm_ir,
 };
 use rook_error::{RookError, RookResult, ensure};
 use std::collections::{BTreeMap, BTreeSet};
@@ -870,6 +870,24 @@ fn pe_fused_launcher_win32_quoting_clang_host_driver_and_win64_simd_ir() -> Rook
     );
     ensure(drv_linux.clang_bin == Path::new("clang"), "Linux default")?;
 
+    let wasi_driver = ClangToolDriver::for_host_platform(
+        HostOs::Wasi,
+        HostArch::Wasm32,
+        &MockMsvcProbe::default(),
+        &[],
+    );
+    let freestanding_wasm64_driver = ClangToolDriver::for_host_platform(
+        HostOs::UnknownFreestanding,
+        HostArch::Wasm64,
+        &MockMsvcProbe::default(),
+        &[],
+    );
+    ensure(
+        wasi_driver.temp_dir == Path::new(".")
+            && freestanding_wasm64_driver.temp_dir == Path::new("."),
+        "WASI/WASM uses '.' scratch dir instead of panicking std::env::temp_dir()",
+    )?;
+
     // Exercise `env_overrides` and `prefer_lld_link` inside `ClangToolDriver::compile_ir_and_link_executable`
     let mut missing_lld_drv = ClangToolDriver::with_binary_and_temp(
         PathBuf::from("/nonexistent_clang_msvc_lld"),
@@ -1021,5 +1039,232 @@ fn pe_fused_launcher_win32_quoting_clang_host_driver_and_win64_simd_ir() -> Rook
             && ll_avx512.contains("simd_vec_body_")
             && ll_avx512.contains("simd_rem_body_"),
         "PE/COFF uwtable, v2f64/v8f64 intrinsics, and strip-mined SIMD + remainder loops",
+    )
+}
+
+/// Verifies WebAssembly `BinaryObjectFormat`, `CallingConvAbi`, `TargetArchFamily`, `SimdIsaTier`, and `TargetConfig`.
+#[test]
+fn wasm_target_specs_and_configs_cover_all_branches() -> RookResult<()> {
+    ensure(
+        BinaryObjectFormat::from_target_triple("wasm32-unknown-unknown")
+            == BinaryObjectFormat::Wasm
+            && BinaryObjectFormat::from_target_triple("wasm64-unknown-unknown")
+                == BinaryObjectFormat::Wasm
+            && BinaryObjectFormat::Wasm.object_ext() == "o"
+            && BinaryObjectFormat::Wasm.asm_ext() == "s"
+            && BinaryObjectFormat::Wasm.exe_suffix() == ".wasm"
+            && BinaryObjectFormat::Wasm.driver_shared_lib_filename() == "rook_wasm.wasm"
+            && CallingConvAbi::from_target_triple("wasm32-wasip1") == CallingConvAbi::WasmBasicCAbi
+            && CallingConvAbi::from_target_triple("wasm64-unknown-unknown")
+                == CallingConvAbi::WasmBasicCAbi
+            && CallingConvAbi::WasmBasicCAbi.passes_16byte_struct_indirectly()
+            && CallingConvAbi::WasmBasicCAbi.passes_multi_field_8byte_struct_indirectly()
+            && !CallingConvAbi::Win64Msvc.passes_multi_field_8byte_struct_indirectly(),
+        "WASM BinaryObjectFormat & CallingConvAbi",
+    )?;
+    ensure(
+        TargetArchFamily::from_target_triple("wasm32-wasip2") == TargetArchFamily::Wasm32
+            && TargetArchFamily::from_target_triple("wasm64-unknown-unknown")
+                == TargetArchFamily::Wasm64
+            && TargetArchFamily::from_target_triple("aarch64-apple-darwin")
+                == TargetArchFamily::Arm64
+            && TargetArchFamily::from_target_triple("arm64ec-pc-windows-msvc")
+                == TargetArchFamily::X86_64
+            && SimdIsaTier::WasmMvpScalar.default_llvm_cpu() == "mvp"
+            && SimdIsaTier::WasmMvpScalar.f64_simd_lanes() == 1
+            && SimdIsaTier::WasmMvpScalar.i32_simd_lanes() == 1
+            && SimdIsaTier::WasmRelaxedSimd128.default_llvm_cpu() == "bleeding-edge"
+            && SimdIsaTier::WasmThreadsSimd128
+                .llvm_features()
+                .contains("+atomics"),
+        "WASM TargetArchFamily & SimdIsaTier properties",
+    )?;
+    for cpu in ["mvp", "simd128", "relaxed-simd", "threads-simd128"] {
+        let cfg = TargetConfig::from_cli_overrides(
+            Some("wasm32-unknown-unknown"),
+            Some(cpu),
+            CrtLinkage::DynamicMd,
+        )?;
+        ensure(cfg.is_wasm(), cpu)?;
+    }
+    for triple in [
+        "wasm32-wasip1",
+        "wasm32-wasi",
+        "wasm32-wasip2",
+        "wasm64-unknown-unknown",
+    ] {
+        let cfg = TargetConfig::from_cli_overrides(Some(triple), None, CrtLinkage::DynamicMd)?;
+        ensure(cfg.is_wasm(), triple)?;
+    }
+    ensure(
+        SimdIsaTier::from_arch_and_cpu(TargetArchFamily::Wasm32, "unknown").is_err()
+            && HostArch::from_env_arch("wasm32") == HostArch::Wasm32
+            && HostArch::from_env_arch("wasm64") == HostArch::Wasm64
+            && HostOs::from_env_os("wasi") == HostOs::Wasi
+            && HostOs::from_env_os("wasip1") == HostOs::Wasi
+            && HostOs::from_env_os("wasip2") == HostOs::Wasi
+            && HostOs::from_env_os("unknown") == HostOs::UnknownFreestanding
+            && HostOs::from_env_os("none") == HostOs::UnknownFreestanding
+            && CodegenContext::host(OptLevel::O2).opt_level == OptLevel::O2
+            && TargetConfig::for_host_platform(HostArch::Wasm32, HostOs::Wasi).triple
+                == "wasm32-wasip1"
+            && TargetConfig::for_host_platform(HostArch::Wasm32, HostOs::UnknownFreestanding)
+                .triple
+                == "wasm32-unknown-unknown"
+            && TargetConfig::for_host_platform(HostArch::Wasm64, HostOs::UnknownFreestanding)
+                .triple
+                == "wasm64-unknown-unknown",
+        "HostArch/HostOs WASM selection",
+    )
+}
+
+/// Verifies WebAssembly 32-bit `ptrtoint`, contracted/relaxed FMA, `@cblas_dgemm` omission, export attributes, and `musttail`.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn wasm_llvm_ir_lowering_covers_32bit_ptr_fma_matmul_and_musttail() -> RookResult<()> {
+    let wasm_simd = CodegenContext::new(TargetConfig::wasm32_unknown_unknown(), OptLevel::O3)?;
+    let wasm_relaxed = CodegenContext::new(
+        TargetConfig::from_cli_overrides(
+            Some("wasm32-unknown-unknown"),
+            Some("relaxed-simd"),
+            CrtLinkage::DynamicMd,
+        )?,
+        OptLevel::O3,
+    )?;
+    let module = MlirModule {
+        target_triple: "wasm32-unknown-unknown".to_owned(),
+        funcs: vec![
+            MlirFunc {
+                sym_name: "kern".to_owned(),
+                params: vec![
+                    (MlirVal(1), MlirType::MemRef1D(MlirElemTy::F64)),
+                    (MlirVal(2), MlirType::LlvmPtr),
+                ],
+                ret_ty: MlirType::MemRef1D(MlirElemTy::F64),
+                body: MlirBlock {
+                    insts: vec![
+                        MlirInst {
+                            result: Some((MlirVal(3), MlirType::MemRef1D(MlirElemTy::F64))),
+                            op: MlirOp::SimdElementalLoop {
+                                kernel: ElementalKernelOp::Fma,
+                                vec_ty: MlirType::Vector {
+                                    lanes: 2,
+                                    elem: MlirElemTy::F64,
+                                },
+                                inputs: vec![MlirVal(1), MlirVal(1), MlirVal(1)],
+                                output: MlirVal(1),
+                                tile_size: None,
+                            },
+                        },
+                        MlirInst {
+                            result: Some((MlirVal(4), MlirType::MemRef2D(MlirElemTy::F64))),
+                            op: MlirOp::LinalgMatmul {
+                                lhs: MlirVal(1),
+                                rhs: MlirVal(1),
+                            },
+                        },
+                        MlirInst {
+                            result: None,
+                            op: MlirOp::ScfFor {
+                                iv: MlirVal(5),
+                                lower: MlirVal(2),
+                                upper: MlirVal(2),
+                                iter_args: Vec::new(),
+                                body: MlirBlock { insts: Vec::new() },
+                            },
+                        },
+                        MlirInst {
+                            result: Some((MlirVal(6), MlirType::MemRef1D(MlirElemTy::F64))),
+                            op: MlirOp::RuntimeCall {
+                                callee: "rook_fn_kern".to_owned(),
+                                args: vec![MlirVal(3), MlirVal(2)],
+                            },
+                        },
+                        MlirInst {
+                            result: None,
+                            op: MlirOp::FuncReturn { value: MlirVal(6) },
+                        },
+                    ],
+                },
+                next_val: 7,
+            },
+            MlirFunc {
+                sym_name: "tail_edges".to_owned(),
+                params: vec![(MlirVal(1), MlirType::F64), (MlirVal(2), MlirType::I1)],
+                ret_ty: MlirType::F64,
+                body: MlirBlock {
+                    insts: vec![
+                        // 1. Non-self callee (`*callee == self.current_fn_sym` false)
+                        MlirInst {
+                            result: Some((MlirVal(3), MlirType::F64)),
+                            op: MlirOp::RuntimeCall {
+                                callee: "other_fn".to_owned(),
+                                args: vec![MlirVal(1)],
+                            },
+                        },
+                        // 2. Self callee with `result: None` (`let Some((rv, rty)) = res_info` false)
+                        MlirInst {
+                            result: None,
+                            op: MlirOp::RuntimeCall {
+                                callee: "rook_fn_tail_edges".to_owned(),
+                                args: vec![MlirVal(1)],
+                            },
+                        },
+                        // 3. Self callee with mismatched return type (`rty == fn_ret_ty` false)
+                        MlirInst {
+                            result: Some((MlirVal(4), MlirType::I32)),
+                            op: MlirOp::RuntimeCall {
+                                callee: "rook_fn_tail_edges".to_owned(),
+                                args: vec![MlirVal(1)],
+                            },
+                        },
+                        // 4. Self callee at end of nested block (`block.insts.get(idx + 1)` false)
+                        MlirInst {
+                            result: None,
+                            op: MlirOp::ScfIf {
+                                cond: MlirVal(2),
+                                then_body: MlirBlock {
+                                    insts: vec![MlirInst {
+                                        result: Some((MlirVal(5), MlirType::F64)),
+                                        op: MlirOp::RuntimeCall {
+                                            callee: "rook_fn_tail_edges".to_owned(),
+                                            args: vec![MlirVal(1)],
+                                        },
+                                    }],
+                                },
+                                else_body: MlirBlock { insts: Vec::new() },
+                            },
+                        },
+                        // 5. Self callee followed by `FuncReturn` of a different value (`matches!` false)
+                        MlirInst {
+                            result: Some((MlirVal(6), MlirType::F64)),
+                            op: MlirOp::RuntimeCall {
+                                callee: "rook_fn_tail_edges".to_owned(),
+                                args: vec![MlirVal(1)],
+                            },
+                        },
+                        MlirInst {
+                            result: None,
+                            op: MlirOp::FuncReturn { value: MlirVal(1) },
+                        },
+                    ],
+                },
+                next_val: 7,
+            },
+        ],
+    };
+    let ll_simd = translate_mlir_to_llvm_ir(&wasm_simd, &module)?;
+    let ll_relaxed = translate_mlir_to_llvm_ir(&wasm_relaxed, &module)?;
+    ensure(
+        ll_simd.contains("abi=wasm-basic-c-sret")
+            && ll_simd.contains("\"wasm-export-name\"=\"rook_fn_kern\"")
+            && ll_simd.contains("ptrtoint ptr")
+            && ll_simd.contains("to i32")
+            && ll_simd.contains("fmul contract <2 x double>")
+            && !ll_simd.contains("@llvm.fma")
+            && !ll_simd.contains("@cblas_dgemm")
+            && ll_relaxed.contains("@llvm.fmuladd.v2f64")
+            && ll_relaxed.contains("musttail call ptr @rook_fn_kern("),
+        "WASM LLVM IR 32-bit ptrtoint, contracted FMA, relaxed fmuladd, no cblas_dgemm, and musttail",
     )
 }
