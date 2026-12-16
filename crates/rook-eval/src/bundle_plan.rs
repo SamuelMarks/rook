@@ -4,15 +4,16 @@
 use crate::fast_plan::{
     BaseGuardEpoch, BoolRegIdx, ClosurePurityTier, CompiledClosurePlan, ElementalKernelOp,
     F64RegIdx, FastArithKind, FastCmpKind, FastMath1Op, FastRegOp, FastUnaryKind, I32ArithKind,
-    I32RegIdx, I32SelfOp, LocalSlotIdx, MandelbrotLoopPayload, NativeCallPayload, RegIdx,
-    SelfCallPayload, SmallVecSlotIdx, UnboxedI32SelfProgram, UnboxedSlotSync,
-    is_guarded_base_primitive, try_upgrade_self_plan_with_kernels,
+    I32RegIdx, I32SelfOp, LocalSlotIdx, MandelbrotLoopPayload, NativeCallPayload, PicSlotIdx,
+    RegIdx, SelfCallPayload, SmallVecSlotIdx, UnboxedI32SelfProgram, UnboxedSlotSync, UpvalueIdx,
+    UpvalueSlot, is_guarded_base_primitive, try_upgrade_self_plan_with_kernels,
 };
+use crate::oop::PicTable;
 use crate::value::{
     AtomicStorage, ClosureVal, CompactSeqMode, FormalSpec, LangCall, ListBox, RAttrs, RVal, S4Box,
     VecBox,
 };
-use crate::vm::Vm;
+use crate::vm::{EnvGenId, Vm};
 use rook_core::{RComplex, RDouble, RInteger, RLogical};
 use rook_error::{RookError, RookResult};
 use rook_rt::{CompactSeqDesc, KernelId, RefCountWord};
@@ -493,7 +494,7 @@ impl V2Encoder {
     /// * `val` - Runtime value or homoiconic AST expression.
     fn write_rval(&mut self, val: &RVal) {
         match val {
-            RVal::Null => self.write_u8(0),
+            RVal::Null | RVal::ExternalPtr(_) | RVal::WeakRef(_) => self.write_u8(0),
             RVal::MissingArg => self.write_u8(1),
             RVal::Symbol(s) => {
                 self.write_u8(2);
@@ -581,6 +582,13 @@ impl V2Encoder {
                     self.write_rval(v);
                 }
             }
+            RVal::AltRep(ab) => {
+                if let Ok(mat) = crate::coerce::materialize_altrep_to_atomic(ab) {
+                    self.write_rval(&mat);
+                } else {
+                    self.write_u8(0);
+                }
+            }
         }
     }
 
@@ -615,11 +623,24 @@ impl V2Encoder {
     /// * `plan` - Pre-compiled closure register plan.
     fn write_compiled_plan(&mut self, plan: &CompiledClosurePlan) {
         self.write_u64_var(plan.compiled_epoch.raw());
+        self.write_u32_var(plan.enclosing_env.slot);
+        self.write_u32_var(plan.enclosing_env.generation);
         self.write_opt_str(plan.self_name.as_deref());
         self.write_usize(plan.slot_names.len());
         for s in &plan.slot_names {
             self.write_str(s);
         }
+        self.write_usize(plan.upvalues.len());
+        for u in &plan.upvalues {
+            self.write_u32_var(u.env_gen.slot);
+            self.write_u32_var(u.env_gen.generation);
+            self.write_u16_var(u.sym_idx);
+        }
+        self.write_usize(plan.guarded_syms.len());
+        for g in &plan.guarded_syms {
+            self.write_str(g);
+        }
+        self.write_usize(plan.pics.len());
         self.write_usize(plan.param_count);
         self.write_usize(plan.reg_count);
         self.write_usize(plan.f64_reg_count);
@@ -1266,6 +1287,29 @@ impl V2Encoder {
                 }
                 self.write_opt_reg(*dst);
             }
+            FastRegOp::LoadUpvalue { dst, upval } => {
+                self.write_u8(55);
+                self.write_u16_var(dst.raw());
+                self.write_u16_var(upval.raw());
+            }
+            FastRegOp::StoreUpvalue { upval, src, dst } => {
+                self.write_u8(56);
+                self.write_u16_var(upval.raw());
+                self.write_u16_var(src.raw());
+                self.write_opt_reg(*dst);
+            }
+            FastRegOp::CallGeneric {
+                dst,
+                pic,
+                sym_idx,
+                raw_args,
+            } => {
+                self.write_u8(57);
+                self.write_u16_var(dst.raw());
+                self.write_u16_var(pic.raw());
+                self.write_u16_var(*sym_idx);
+                self.write_raw_args(raw_args);
+            }
         }
     }
 }
@@ -1815,6 +1859,7 @@ impl<'a> V2Reader<'a> {
                     env_id,
                     purity_tier,
                     fast_plan,
+                    attrs: RAttrs::default(),
                 })))
             }
             8 => Ok(RVal::Builtin(self.read_str()?)),
@@ -1877,14 +1922,36 @@ impl<'a> V2Reader<'a> {
     ///
     /// # Errors
     /// Returns [`RookError::AotBundleCorrupt`] on bad opcode tags or truncation.
+    #[allow(clippy::too_many_lines)]
     fn read_compiled_plan(&mut self) -> RookResult<CompiledClosurePlan> {
         let compiled_epoch = BaseGuardEpoch::from_raw(self.read_uleb128()?);
+        let enc_slot = self.read_u32_var()?;
+        let enc_gen = self.read_u32_var()?;
+        let enclosing_env = EnvGenId::new(enc_slot, enc_gen);
         let self_name = self.read_opt_str()?;
         let n_slots = self.read_bounded_len()?;
         let mut slot_names = Vec::with_capacity(n_slots.min(256));
         for _ in 0..n_slots {
             slot_names.push(self.read_str()?);
         }
+        let n_upvals = self.read_bounded_len()?;
+        let mut upvalues = Vec::with_capacity(n_upvals.min(256));
+        for _ in 0..n_upvals {
+            let uslot = self.read_u32_var()?;
+            let ugen = self.read_u32_var()?;
+            let sym_idx = self.read_u16_var()?;
+            upvalues.push(UpvalueSlot {
+                env_gen: EnvGenId::new(uslot, ugen),
+                sym_idx,
+            });
+        }
+        let n_guarded = self.read_bounded_len()?;
+        let mut guarded_syms = Vec::with_capacity(n_guarded.min(256));
+        for _ in 0..n_guarded {
+            guarded_syms.push(self.read_str()?);
+        }
+        let n_pics = self.read_bounded_len()?;
+        let pics = PicTable::with_count(n_pics.min(4096));
         let param_count = self.read_usize_scalar()?;
         let reg_count = self.read_usize_scalar()?;
         let f64_reg_count = self.read_usize_scalar()?;
@@ -1950,8 +2017,12 @@ impl<'a> V2Reader<'a> {
 
         Ok(CompiledClosurePlan {
             compiled_epoch,
+            enclosing_env,
             self_name,
             slot_names,
+            upvalues,
+            guarded_syms,
+            pics,
             param_count,
             reg_count,
             f64_reg_count,
@@ -2413,6 +2484,21 @@ impl<'a> V2Reader<'a> {
                     dst,
                 })
             }
+            55 => Ok(FastRegOp::LoadUpvalue {
+                dst: self.read_reg()?,
+                upval: UpvalueIdx::from_raw(self.read_u16_var()?),
+            }),
+            56 => Ok(FastRegOp::StoreUpvalue {
+                upval: UpvalueIdx::from_raw(self.read_u16_var()?),
+                src: self.read_reg()?,
+                dst: self.read_opt_reg()?,
+            }),
+            57 => Ok(FastRegOp::CallGeneric {
+                dst: self.read_reg()?,
+                pic: PicSlotIdx::from_raw(self.read_u16_var()?),
+                sym_idx: self.read_u16_var()?,
+                raw_args: self.read_raw_args()?,
+            }),
             other => Err(corrupt(format!("invalid FastRegOp tag {other}"))),
         }
     }

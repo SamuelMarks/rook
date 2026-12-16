@@ -40,6 +40,7 @@ const BASE_BUILTIN_NAMES: &[&str] = &[
     "%o%",
     "%x%",
     "%in%",
+    "%|%",
     "!",
     "&",
     "|",
@@ -62,6 +63,7 @@ const BASE_BUILTIN_NAMES: &[&str] = &[
     "expression",
     "unlist",
     "length",
+    "length<-",
     "typeof",
     "mode",
     "storage.mode",
@@ -74,6 +76,7 @@ const BASE_BUILTIN_NAMES: &[&str] = &[
     "is.object",
     "is.null",
     "is.na",
+    "is.na<-",
     "is.nan",
     "is.infinite",
     "is.finite",
@@ -186,6 +189,8 @@ const BASE_BUILTIN_NAMES: &[&str] = &[
     "head",
     "tail",
     "sort",
+    "sort.int",
+    "sort_by",
     "order",
     "unique",
     "duplicated",
@@ -220,6 +225,9 @@ const BASE_BUILTIN_NAMES: &[&str] = &[
     "lapply",
     "vapply",
     "sapply",
+    "Map",
+    "Reduce",
+    "Filter",
     "solve",
     "det",
     "backsolve",
@@ -275,6 +283,7 @@ const BASE_BUILTIN_NAMES: &[&str] = &[
     "exists",
     "rm",
     "formals",
+    "body",
     "stop",
     "warning",
     "message",
@@ -288,30 +297,898 @@ const BASE_BUILTIN_NAMES: &[&str] = &[
     "NextMethod",
     "registerS3method",
     "setClass",
+    "setClassUnion",
+    "isVirtualClass",
+    "prototype",
+    "setValidity",
+    "validObject",
+    "initialize",
     "setGeneric",
     "standardGeneric",
     "signature",
     "setMethod",
+    "setReplaceMethod",
+    "callNextMethod",
+    "callGeneric",
     "new",
     "slot",
     "slot<-",
+    "slotNames",
+    ".hasSlot",
     "isS4",
     "is",
+    "setAs",
+    "as",
+    "as<-",
+    "canCoerce",
+    "extends",
+    "selectMethod",
+    "findMethod",
+    "getMethod",
+    "hasMethod",
+    "existsMethod",
+    "showMethods",
+    "isGeneric",
+    "getGenerics",
+    "getClass",
+    "getClassDef",
+    "getClasses",
+    "removeClass",
+    "removeGeneric",
+    "removeMethod",
+    "setOldClass",
+    "setRefClass",
+    "callSuper",
+    ".rook_refgen_op",
+    ".rook_refinst_op",
+    ".rook_ref_call_super",
+    "sort.default",
+    "xtfrm",
+    "xtfrm.default",
     "identical",
     "all.equal",
     "writeBin",
     "invisible",
+    "identity",
     "trace",
+    "Tailcall",
+    "declare",
     "commandArgs",
+    "data.frame",
+    "is.data.frame",
+    "as.data.frame",
+    "as.data.frame.default",
+    "as.data.frame.data.frame",
+    "as.data.frame.list",
+    "as.data.frame.matrix",
+    "as.data.frame.vector",
+    "as.data.frame.character",
+    "as.data.frame.numeric",
+    "as.data.frame.integer",
+    "as.data.frame.logical",
+    "as.data.frame.factor",
+    "row.names",
+    "row.names<-",
+    ".row_names_info",
+    "dim.data.frame",
+    "NROW",
+    "NCOL",
+    "make.names",
+    "make.unique",
+    "[.data.frame",
+    "[[.data.frame",
+    "$.data.frame",
+    "[<-.data.frame",
+    "[[<-.data.frame",
+    "$<-.data.frame",
+    "cbind.data.frame",
+    "rbind.data.frame",
+    "head.data.frame",
+    "tail.data.frame",
+    "print.data.frame",
+    "format.data.frame",
+    "str.data.frame",
+    "summary",
+    "summary.default",
+    "summary.data.frame",
+    "duplicated.data.frame",
+    "unique.data.frame",
+    "with",
+    "within",
+    "subset",
+    "transform",
+    "is.factor",
+    "is.ordered",
+    "ordered",
+    "as.factor",
+    "as.ordered",
+    "droplevels",
+    "interaction",
+    "split",
+    "split.default",
+    "split.data.frame",
+    "unsplit",
+    "tapply",
+    "by",
+    "by.default",
+    "by.data.frame",
+    "print.by",
+    "ave",
+    "aggregate",
+    "aggregate.default",
+    "aggregate.data.frame",
+    "aggregate.formula",
+    "table",
+    "is.table",
+    "as.table",
+    "as.table.default",
+    "print.table",
+    "as.data.frame.table",
+    "ftable",
+    "format.ftable",
+    "print.ftable",
+    "xtabs",
+    "margin.table",
+    "marginSums",
+    "prop.table",
+    "proportions",
+    "addmargins",
+    "merge",
+    "merge.default",
+    "merge.data.frame",
+    "cut",
+    "cut.default",
+    "findInterval",
+    "Sys.Date",
+    "Sys.time",
+    "Sys.timezone",
+    "proc.time",
+    "print.proc_time",
+    "system.time",
+    "as.Date",
+    "as.Date.default",
+    "as.Date.character",
+    "as.Date.numeric",
+    "as.Date.POSIXct",
+    "as.Date.POSIXlt",
+    "as.Date.Date",
+    "format.Date",
+    "as.character.Date",
+    "print.Date",
+    "as.data.frame.Date",
+    "seq.Date",
+    "cut.Date",
+    "weekdays",
+    "months",
+    "quarters",
+    "julian",
+    "[.Date",
+    "[[.Date",
+    "c.Date",
+    "mean.Date",
+    "Math.Date",
+    "Summary.Date",
+    "Ops.Date",
+    "as.POSIXct",
+    "as.POSIXct.default",
+    "as.POSIXct.POSIXlt",
+    "as.POSIXct.Date",
+    "as.POSIXct.numeric",
+    "as.POSIXct.character",
+    "as.POSIXlt",
+    "as.POSIXlt.default",
+    "as.POSIXlt.POSIXct",
+    "as.POSIXlt.Date",
+    "as.POSIXlt.numeric",
+    "as.POSIXlt.character",
+    "strptime",
+    "strftime",
+    "format.POSIXct",
+    "format.POSIXlt",
+    "as.character.POSIXt",
+    "print.POSIXct",
+    "print.POSIXlt",
+    "as.data.frame.POSIXct",
+    "as.data.frame.POSIXlt",
+    "as.double.POSIXlt",
+    "length.POSIXlt",
+    "is.na.POSIXlt",
+    "[.POSIXct",
+    "[[.POSIXct",
+    "[.POSIXlt",
+    "[[.POSIXlt",
+    "seq.POSIXt",
+    "cut.POSIXt",
+    "c.POSIXct",
+    "c.POSIXlt",
+    "mean.POSIXct",
+    "mean.POSIXlt",
+    "Summary.POSIXct",
+    "Summary.POSIXlt",
+    "Ops.POSIXt",
+    "difftime",
+    "as.difftime",
+    "units",
+    "units<-",
+    "format.difftime",
+    "print.difftime",
+    "as.double.difftime",
+    "as.data.frame.difftime",
+    "[.difftime",
+    "c.difftime",
+    "mean.difftime",
+    "Math.difftime",
+    "Summary.difftime",
+    "Ops.difftime",
+    "simplify2array",
+    "match.fun",
+    "mapply",
+    "eapply",
+    "rapply",
+    "Find",
+    "Position",
+    "Negate",
+    "Vectorize",
+    ".rook_vectorize_exec",
+    "union",
+    "intersect",
+    "setdiff",
+    "setequal",
+    "is.element",
+    "append",
+    "replace",
+    "rle",
+    "print.rle",
+    "inverse.rle",
+    "diff",
+    "diff.default",
+    "diff.Date",
+    "diff.POSIXt",
+    "scale",
+    "expand.grid",
+    "combn",
+    "max.col",
+    "row",
+    "col",
+    "slice.index",
+    "bitwNot",
+    "bitwAnd",
+    "bitwOr",
+    "bitwXor",
+    "bitwShiftL",
+    "bitwShiftR",
+    "options",
+    "getOption",
+    "R.Version",
+    "capabilities",
+    "extSoftVersion",
+    "print.simple.list",
+    "grepv",
+    "regexpr",
+    "gregexpr",
+    "regexec",
+    "gregexec",
+    "regmatches",
+    "regmatches<-",
+    "nzchar",
+    "startsWith",
+    "endsWith",
+    "chartr",
+    "strrep",
+    "strtrim",
+    "strwrap",
+    "abbreviate",
+    "adist",
+    "agrep",
+    "agrepl",
+    "strtoi",
+    "formatC",
+    "prettyNum",
+    "Encoding",
+    "Encoding<-",
+    "enc2utf8",
+    "enc2native",
+    "validUTF8",
+    "validEnc",
+    "utf8ToInt",
+    "intToUtf8",
+    "iconv",
+    "iconvlist",
+    "charToRaw",
+    "rawToChar",
+    "Sys.getlocale",
+    "Sys.setlocale",
+    "cosh",
+    "sinh",
+    "tanh",
+    "acosh",
+    "asinh",
+    "atanh",
+    "cospi",
+    "sinpi",
+    "tanpi",
+    "gamma",
+    "lgamma",
+    "digamma",
+    "trigamma",
+    "factorial",
+    "lfactorial",
+    "erf",
+    "erfc",
+    "psigamma",
+    "beta",
+    "lbeta",
+    "choose",
+    "lchoose",
+    "atan2",
+    "besselI",
+    "besselJ",
+    "besselK",
+    "besselY",
+    "set.seed",
+    "RNGkind",
+    "RNGversion",
+    "sample",
+    "sample.int",
+    "dnorm",
+    "pnorm",
+    "qnorm",
+    "rnorm",
+    "dunif",
+    "punif",
+    "qunif",
+    "runif",
+    "dexp",
+    "pexp",
+    "qexp",
+    "rexp",
+    "dgamma",
+    "pgamma",
+    "qgamma",
+    "rgamma",
+    "dchisq",
+    "pchisq",
+    "qchisq",
+    "rchisq",
+    "dt",
+    "pt",
+    "qt",
+    "rt",
+    "df",
+    "pf",
+    "qf",
+    "rf",
+    "dbeta",
+    "pbeta",
+    "qbeta",
+    "rbeta",
+    "dlnorm",
+    "plnorm",
+    "qlnorm",
+    "rlnorm",
+    "dweibull",
+    "pweibull",
+    "qweibull",
+    "rweibull",
+    "dcauchy",
+    "pcauchy",
+    "qcauchy",
+    "rcauchy",
+    "dlogis",
+    "plogis",
+    "qlogis",
+    "rlogis",
+    "dbinom",
+    "pbinom",
+    "qbinom",
+    "rbinom",
+    "dpois",
+    "ppois",
+    "qpois",
+    "rpois",
+    "dgeom",
+    "pgeom",
+    "qgeom",
+    "rgeom",
+    "dnbinom",
+    "pnbinom",
+    "qnbinom",
+    "rnbinom",
+    "dhyper",
+    "phyper",
+    "qhyper",
+    "rhyper",
+    "dmultinom",
+    "rmultinom",
+    "dwilcox",
+    "pwilcox",
+    "qwilcox",
+    "rwilcox",
+    "dsignrank",
+    "psignrank",
+    "qsignrank",
+    "rsignrank",
+    "ptukey",
+    "qtukey",
+    "p.adjust",
+    "median",
+    "median.default",
+    "quantile",
+    "quantile.default",
+    "IQR",
+    "mad",
+    "fivenum",
+    "weighted.mean",
+    "weighted.mean.default",
+    "var",
+    "sd",
+    "cov",
+    "cor",
+    "cov2cor",
+    "mahalanobis",
+    "dist",
+    "print.dist",
+    "as.matrix",
+    "as.matrix.default",
+    "as.matrix.data.frame",
+    "as.matrix.dist",
+    "fft",
+    "mvfft",
+    "convolve",
+    "filter",
+    "acf",
+    "pacf",
+    "ccf",
+    "print.acf",
+    "uniroot",
+    "polyroot",
+    "integrate",
+    "print.integrate",
+    "approx",
+    "approxfun",
+    ".rook_approxfun_eval",
+    "spline",
+    "splinefun",
+    ".rook_splinefun_eval",
+    "optimize",
+    "optimise",
+    "optim",
+    "nlminb",
+    "nlm",
+    "as.formula",
+    "formula",
+    "terms",
+    "terms.formula",
+    "delete.response",
+    "na.omit",
+    "na.fail",
+    "na.pass",
+    "model.frame",
+    "model.response",
+    "model.offset",
+    "model.weights",
+    "model.matrix",
+    "contr.treatment",
+    "contr.sum",
+    "contr.helmert",
+    "contr.poly",
+    "contrasts",
+    "contrasts<-",
+    "lm",
+    "lm.fit",
+    "lm.wfit",
+    "summary.lm",
+    "print.lm",
+    "print.summary.lm",
+    "predict.lm",
+    "gaussian",
+    "binomial",
+    "poisson",
+    "Gamma",
+    "quasi",
+    "quasibinomial",
+    "quasipoisson",
+    "glm.control",
+    "glm",
+    "glm.fit",
+    "summary.glm",
+    "print.glm",
+    "print.summary.glm",
+    "predict.glm",
+    "residuals.glm",
+    "vcov.glm",
+    "coef",
+    "coefficients",
+    "residuals",
+    "resid",
+    "fitted",
+    "fitted.values",
+    "vcov",
+    "confint",
+    "predict",
+    "anova",
+    "anova.lm",
+    "anova.glm",
+    "print.anova",
+    "deviance",
+    "df.residual",
+    "nobs",
+    "logLik",
+    "print.logLik",
+    "AIC",
+    "BIC",
+    "hatvalues",
+    "cooks.distance",
+    "rstandard",
+    "rstudent",
+    "print.htest",
+    "t.test",
+    "t.test.default",
+    "t.test.formula",
+    "wilcox.test",
+    "wilcox.test.default",
+    "wilcox.test.formula",
+    "chisq.test",
+    "fisher.test",
+    "prop.test",
+    "binom.test",
+    "ks.test",
+    "var.test",
+    "var.test.default",
+    "var.test.formula",
+    "cor.test",
+    "shapiro.test",
+    "kmeans",
+    "print.kmeans",
+    "stdin",
+    "stdout",
+    "stderr",
+    "file",
+    "gzfile",
+    "bzfile",
+    "xzfile",
+    "fifo",
+    "unz",
+    "url",
+    "pipe",
+    "textConnection",
+    "textConnectionValue",
+    "rawConnection",
+    "rawConnectionValue",
+    "gzcon",
+    "memCompress",
+    "memDecompress",
+    "socketConnection",
+    "serverSocket",
+    "socketAccept",
+    "socketSelect",
+    "open",
+    "open.connection",
+    "close",
+    "close.connection",
+    "isOpen",
+    "isIncomplete",
+    "isSeekable",
+    "flush",
+    "flush.connection",
+    "seek",
+    "seek.connection",
+    "truncate",
+    "truncate.connection",
+    "pushBack",
+    "pushBackLength",
+    "summary.connection",
+    "print.connection",
+    "showConnections",
+    "getConnection",
+    "closeAllConnections",
+    "sink",
+    "sink.number",
+    "capture.output",
+    "readLines",
+    "writeLines",
+    "readChar",
+    "writeChar",
+    "scan",
+    "count.fields",
+    "read.table",
+    "read.csv",
+    "read.csv2",
+    "read.delim",
+    "read.delim2",
+    "write.table",
+    "write.csv",
+    "write.csv2",
+    "readBin",
+    "source",
+    "sys.source",
+    "parse",
+    "str2lang",
+    "str2expression",
+    "dump",
+    "dget",
+    "getwd",
+    "setwd",
+    "file.path",
+    "path.expand",
+    "basename",
+    "dirname",
+    "normalizePath",
+    "file.exists",
+    "dir.exists",
+    "file.create",
+    "file.remove",
+    "unlink",
+    "file.rename",
+    "file.copy",
+    "file.append",
+    "file.info",
+    "file.size",
+    "file.mtime",
+    "file.mode",
+    "file.access",
+    "as.character.octmode",
+    "format.octmode",
+    "print.octmode",
+    "dir.create",
+    "list.files",
+    "dir",
+    "list.dirs",
+    "tempdir",
+    "tempfile",
+    "Sys.glob",
+    "Sys.getenv",
+    "Sys.setenv",
+    "Sys.unsetenv",
+    "Sys.getpid",
+    "Sys.info",
+    "Sys.which",
+    "Sys.sleep",
+    "Sys.chmod",
+    "Sys.umask",
+    "system2",
+    "system",
+    "serialize",
+    "unserialize",
+    "saveRDS",
+    "readRDS",
+    "save",
+    "load",
+    "loadNamespace",
+    "unloadNamespace",
+    "isNamespaceLoaded",
+    "loadedNamespaces",
+    "asNamespace",
+    "getNamespace",
+    "isNamespace",
+    "getNamespaceName",
+    "getNamespaceVersion",
+    "getNamespaceExports",
+    "getNamespaceImports",
+    "getExportedValue",
+    "attachNamespace",
+    "library",
+    "require",
+    "requireNamespace",
+    "use",
+    "attach",
+    "detach",
+    "search",
+    "searchpaths",
+    ".libPaths",
+    "find.package",
+    "path.package",
+    "system.file",
+    "packageVersion",
+    "packageDescription",
+    "package_version",
+    "numeric_version",
+    "as.character.numeric_version",
+    "print.numeric_version",
+    "Ops.numeric_version",
+    "[[.numeric_version",
+    "print.packageDescription",
+    "data",
+    "assign",
+    "environmentName",
+    "parent.env",
+    "parent.env<-",
+    "list2env",
+    "as.list.environment",
+    "stopifnot",
+    ".rook_load_dataset",
+    ".rook_cmrg_step",
     ".rook_cow_copies",
     ".rook_is_compact_seq",
     ".RookCall",
+    ".Call",
+    ".External",
+    ".C",
+    ".Fortran",
+    "dyn.load",
+    "dyn.unload",
+    "is.loaded",
+    "getLoadedDLLs",
+    "getDLLRegisteredRoutines",
+    "print.DLLInfo",
+    "print.externalptr",
+    "makeActiveBinding",
+    "bindingIsActive",
+    "lockEnvironment",
+    "environmentIsLocked",
+    "lockBinding",
+    "unlockBinding",
+    "bindingIsLocked",
+    "reg.finalizer",
+    "gc",
+    ".rook_make_weakref",
+    ".rook_weakref_key",
+    ".rook_weakref_value",
+    ".rook_is_altrep",
+    ".rook_altrep_class",
+    ".rook_constant_rep",
+    ".rook_deferred_coerce",
+    ".rook_slice_view",
+    "srcfile",
+    "srcfilecopy",
+    "srcref",
+    "getSrcLines",
+    "getSrcref",
+    "getSrcFilename",
+    "getSrcLocation",
+    "as.character.srcref",
+    "print.srcref",
+    "print.srcfile",
+    "lengths",
+    "chol2inv",
+    "forwardsolve",
+    "is.qr",
+    "qr.X",
+    "qr.qy",
+    "qr.qty",
+    "qr.coef",
+    "qr.fitted",
+    "qr.resid",
+    "qr.solve",
+    "norm",
+    "rcond",
+    "kappa",
+    "kappa.default",
+    "expm",
+    "Schur",
+    "determinant",
+    "sparseMatrix",
+    "Matrix",
+    "Diagonal",
+    "nnzero",
+    ".rook_validate_sparse_csc",
+    ".rook_cluster_evalq",
+    "print.SOCKcluster",
+    "print.cluster",
+    "colors",
+    "colours",
+    "rgb",
+    "gray",
+    "grey",
+    "hsv",
+    "hcl",
+    "hcl.colors",
+    "palette.colors",
+    "palette",
+    "col2rgb",
+    "adjustcolor",
+    "as.raster",
+    "is.raster",
+    "svg",
+    "pdf",
+    "png",
+    "wasmCanvasDevice",
+    "dev.cur",
+    "dev.list",
+    "dev.next",
+    "dev.prev",
+    "dev.set",
+    "dev.off",
+    "graphics.off",
+    "dev.size",
+    "dev.control",
+    "recordPlot",
+    "replayPlot",
+    "plot",
+    "plot.new",
+    "plot.window",
+    "par",
+    "plot.default",
+    "plot.formula",
+    "plot.lm",
+    "points",
+    "lines",
+    "segments",
+    "arrows",
+    "abline",
+    "rect",
+    "polygon",
+    "polypath",
+    "text",
+    "mtext",
+    "title",
+    "axis",
+    "Axis",
+    "box",
+    "grid",
+    "legend",
+    "rasterImage",
+    "strwidth",
+    "strheight",
+    "hist",
+    "boxplot",
+    "boxplot.default",
+    "boxplot.formula",
+    "barplot",
+    "pie",
+    "dotchart",
+    "stripchart",
+    "image",
+    "contour",
+    "filled.contour",
+    "pairs",
+    "matplot",
+    "matlines",
+    "matpoints",
+    "curve",
+    "qqnorm",
+    "qqline",
+    "qqplot",
+    "layout",
+    "layout.show",
+    "split.screen",
+    "screen",
+    "erase.screen",
+    "close.screen",
+    "history",
+    "savehistory",
+    "loadhistory",
+    "timestamp",
+    "browser",
+    "browserText",
+    "browserCondition",
+    "debug",
+    "debugonce",
+    "undebug",
+    "isdebugged",
+    "untrace",
+    "traceback",
+    "recover",
+    "Rprof",
+    "summaryRprof",
+    "Rprofmem",
+    "tracemem",
+    "untracemem",
+    "retracemem",
+    "?",
+    "help",
+    "help.search",
+    "apropos",
+    "find",
+    "args",
+    "example",
+    "Rd2txt",
+    "Rd2HTML",
 ];
+
+/// Returns the static table of all builtin symbol names registered in `baseenv()`.
+///
+/// # Returns
+/// Static slice of `base` builtin names.
+#[must_use]
+pub const fn all_base_builtin_names() -> &'static [&'static str] {
+    BASE_BUILTIN_NAMES
+}
 
 impl Vm {
     /// Populates `baseenv()` with all built-in functions and standard R constants (`pi`, `T`, `F`, `letters`, `LETTERS`).
     pub fn populate_base_env(&mut self) {
-        for &name in BASE_BUILTIN_NAMES {
+        for &name in all_base_builtin_names() {
             self.set_var(
                 Self::BASE_ENV,
                 name.to_owned(),
@@ -329,6 +1206,16 @@ impl Vm {
         let upper: Vec<Option<String>> = ('A'..='Z').map(|c| Some(c.to_string())).collect();
         self.set_var(Self::BASE_ENV, "letters".to_owned(), RVal::chr_vec(lower));
         self.set_var(Self::BASE_ENV, "LETTERS".to_owned(), RVal::chr_vec(upper));
+        let p_adj_methods: Vec<Option<String>> = rook_rt::PAdjustMethod::ALL_R_NAMES
+            .into_iter()
+            .map(|s| Some(s.to_owned()))
+            .collect();
+        self.set_var(
+            Self::BASE_ENV,
+            "p.adjust.methods".to_owned(),
+            RVal::chr_vec(p_adj_methods),
+        );
+        self.populate_phase34_base_metadata();
     }
 
     /// Finds an argument by `tag` or falls back to `pos` among unnamed arguments.
@@ -392,7 +1279,56 @@ impl Vm {
             .ok_or_else(|| rt_err("negative or oversized length/extent is not allowed").into())
     }
 
-    /// Dispatches a built-in R primitive or base function.
+    /// Dispatches a built-in R primitive or base function, running active `trace()` and `Rprofmem` hooks.
+    ///
+    /// # Arguments
+    /// * `name` - Builtin name.
+    /// * `args` - Evaluated `(optional_tag, RVal)` pairs.
+    /// * `env_id` - Caller environment id.
+    ///
+    /// # Returns
+    /// [`EvalOutput`].
+    ///
+    /// # Errors
+    /// Propagates runtime or control-flow errors.
+    pub fn call_builtin(
+        &mut self,
+        name: &str,
+        args: Vec<(Option<String>, RVal)>,
+        env_id: u32,
+    ) -> FlowResult {
+        let trace_spec = if !self.debugger.suspended_hooks && !self.debugger.traced_names.is_empty()
+        {
+            self.debugger.traced_names.get(name).cloned()
+        } else {
+            None
+        };
+        if let Some(ref spec) = trace_spec {
+            if spec.print {
+                self.emit_stdout_str(&format!("Tracing {name}(...) on entry\n"));
+            }
+            if let Some(ref hook) = spec.tracer {
+                self.exec_trace_hook_expr(hook, env_id)?;
+            }
+        }
+        let res = self.call_builtin_inner(name, args, env_id);
+        if let Some(ref spec) = trace_spec
+            && let Some(ref exit_hook) = spec.exit
+        {
+            if spec.print {
+                self.emit_stdout_str(&format!("Tracing {name}(...) on exit\n"));
+            }
+            self.exec_trace_hook_expr(exit_hook, env_id)?;
+        }
+        if self.profiler.is_mem_active()
+            && let Ok(ref out) = res
+        {
+            self.record_rprofmem_event(&out.value, None);
+        }
+        res
+    }
+
+    /// Inner dispatch implementation for [`Self::call_builtin`].
     ///
     /// # Arguments
     /// * `name` - Builtin name.
@@ -405,7 +1341,7 @@ impl Vm {
     /// # Errors
     /// Propagates runtime or control-flow errors.
     #[allow(clippy::too_many_lines)]
-    pub fn call_builtin(
+    fn call_builtin_inner(
         &mut self,
         name: &str,
         args: Vec<(Option<String>, RVal)>,
@@ -418,37 +1354,12 @@ impl Vm {
             return self.invoke_restart_by_name("muffleMessage", Vec::new());
         }
 
-        // 1. S3 Internal Generics (`[`, `[[`, `[<-`, `[[<-`, `$<-`, `length`, `c`, `rep`, `as.character`, `is.na`, `names`, `names<-`)
-        if matches!(
-            name,
-            "[" | "[["
-                | "[<-"
-                | "[[<-"
-                | "$<-"
-                | "length"
-                | "c"
-                | "rep"
-                | "as.character"
-                | "is.na"
-                | "is.nan"
-                | "names"
-                | "names<-"
-        ) && let Some((_, first_v)) = args.first()
-            && first_v.is_object()
-            && !matches!(first_v, RVal::S4(_))
-            && let Some((mname, mfn, rem)) = self.find_s3_op_or_group(name, None, first_v, env_id)
-        {
-            let ctx = S3ActiveContext {
-                generic: name.to_owned(),
-                method_name: mname,
-                remaining_classes: rem,
-                forwarded_args: args,
-                search_env: env_id,
-            };
-            return self.invoke_s3_method_with_ctx(mfn, ctx);
+        // 1. S3 & S4 Internal Generics (`O(1)` `val_is_object` guard; zero overhead on unclassed vectors)
+        if let Some(out) = self.try_dispatch_internal_generic(name, &args, env_id)? {
+            return Ok(out);
         }
 
-        // 2. S3 `Ops` binary/unary group generics
+        // 2. S3 & S4 `Ops` (`Arith`, `Compare`, `Logic`) binary/unary group generics
         if matches!(
             name,
             "+" | "-"
@@ -466,19 +1377,12 @@ impl Vm {
                 | ">="
                 | "=="
                 | "!="
-        ) {
+        ) && self.builtin_s3_generic_stack.last().map(String::as_str) != Some(name)
+        {
             if let [(_, a0)] = args.as_slice()
-                && let Some((mname, mfn, rem)) =
-                    self.find_s3_op_or_group(name, Some("Ops"), a0, env_id)
+                && let Some(out) = self.try_oop_unary_op(name, a0, env_id)?
             {
-                let ctx = S3ActiveContext {
-                    generic: name.to_owned(),
-                    method_name: mname,
-                    remaining_classes: rem,
-                    forwarded_args: args,
-                    search_env: env_id,
-                };
-                return self.invoke_s3_method_with_ctx(mfn, ctx);
+                return Ok(out);
             }
             if let [(_, a0), (_, a1)] = args.as_slice()
                 && let Some(out) = self.try_s3_binary_ops(name, a0, a1, env_id)?
@@ -487,78 +1391,19 @@ impl Vm {
             }
         }
 
-        // 3. S3 `Math` & `Complex` unary group generics
-        if matches!(
-            name,
-            "sqrt"
-                | "abs"
-                | "sign"
-                | "sin"
-                | "cos"
-                | "tan"
-                | "asin"
-                | "acos"
-                | "atan"
-                | "exp"
-                | "expm1"
-                | "log"
-                | "log1p"
-                | "log2"
-                | "log10"
-                | "floor"
-                | "ceiling"
-                | "trunc"
-                | "round"
-                | "signif"
-                | "cumsum"
-                | "cumprod"
-                | "cummax"
-                | "cummin"
-        ) && let Some((_, a0)) = args.first()
-            && let Some((mname, mfn, rem)) =
-                self.find_s3_op_or_group(name, Some("Math"), a0, env_id)
+        // 3. S3 & S4 `Math`, `Math2`, `Complex`, and `Summary` group generics
+        if let Some(s3_grp) = match name {
+            "sqrt" | "abs" | "sign" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "cosh"
+            | "sinh" | "tanh" | "acosh" | "asinh" | "atanh" | "cospi" | "sinpi" | "tanpi"
+            | "gamma" | "lgamma" | "digamma" | "trigamma" | "exp" | "expm1" | "log" | "log1p"
+            | "log2" | "log10" | "floor" | "ceiling" | "trunc" | "round" | "signif" | "cumsum"
+            | "cumprod" | "cummax" | "cummin" => Some("Math"),
+            "Re" | "Im" | "Mod" | "Arg" | "Conj" => Some("Complex"),
+            "sum" | "prod" | "min" | "max" | "range" | "any" | "all" => Some("Summary"),
+            _ => None,
+        } && let Some(out) = self.try_oop_group_dispatch(name, s3_grp, &args, env_id)?
         {
-            let ctx = S3ActiveContext {
-                generic: name.to_owned(),
-                method_name: mname,
-                remaining_classes: rem,
-                forwarded_args: args,
-                search_env: env_id,
-            };
-            return self.invoke_s3_method_with_ctx(mfn, ctx);
-        }
-
-        if matches!(name, "Re" | "Im" | "Mod" | "Arg" | "Conj")
-            && let Some((_, a0)) = args.first()
-            && let Some((mname, mfn, rem)) =
-                self.find_s3_op_or_group(name, Some("Complex"), a0, env_id)
-        {
-            let ctx = S3ActiveContext {
-                generic: name.to_owned(),
-                method_name: mname,
-                remaining_classes: rem,
-                forwarded_args: args,
-                search_env: env_id,
-            };
-            return self.invoke_s3_method_with_ctx(mfn, ctx);
-        }
-
-        // 4. S3 `Summary` group generics
-        if matches!(
-            name,
-            "sum" | "prod" | "min" | "max" | "range" | "any" | "all"
-        ) && let Some((_, a0)) = args.iter().find(|(t, _)| t.as_deref() != Some("na.rm"))
-            && let Some((mname, mfn, rem)) =
-                self.find_s3_op_or_group(name, Some("Summary"), a0, env_id)
-        {
-            let ctx = S3ActiveContext {
-                generic: name.to_owned(),
-                method_name: mname,
-                remaining_classes: rem,
-                forwarded_args: args,
-                search_env: env_id,
-            };
-            return self.invoke_s3_method_with_ctx(mfn, ctx);
+            return Ok(out);
         }
 
         match name {
@@ -633,6 +1478,28 @@ impl Vm {
             }
             "[[" => {
                 let base = args.first().map_or(&RVal::Null, |(_, v)| v);
+                if let RVal::Env(eid) = base {
+                    let key_arg = args.get(1).map_or(&RVal::Null, |(_, v)| v);
+                    if key_arg.typeof_str() != "character" || key_arg.r_len_u64() != 1 {
+                        return Err(rt_err("wrong args for environment subsetting").into());
+                    }
+                    let key = to_chr_vec(key_arg)
+                        .unwrap_or_default()
+                        .first()
+                        .cloned()
+                        .flatten()
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| rt_err("wrong args for environment subsetting"))?;
+                    let has_exact = usize::try_from(*eid)
+                        .ok()
+                        .and_then(|i| self.envs.get(i))
+                        .is_some_and(|e| e.bindings.contains_key(&key));
+                    return if has_exact {
+                        Ok(EvalOutput::vis(self.lookup_var(*eid, &key, false)?))
+                    } else {
+                        Ok(EvalOutput::vis(RVal::Null))
+                    };
+                }
                 let mut exact = true;
                 let mut subs = Vec::new();
                 for (t, v) in args.iter().skip(1) {
@@ -679,6 +1546,37 @@ impl Vm {
                     .and_then(|v| v.first().cloned().flatten())
                     .unwrap_or_default();
                 let rhs = args.last().map_or(RVal::Null, |(_, v)| v.clone());
+                if matches!(target, RVal::S4(_))
+                    && self.builtin_s3_generic_stack.last().map(String::as_str) != Some(name)
+                    && let Some(out) = self.try_dispatch_s4_direct(
+                        name,
+                        &[target.clone(), RVal::scalar_str(sname.clone()), rhs.clone()],
+                        args,
+                        Some(RVal::Builtin(name.to_owned())),
+                        env_id,
+                    )?
+                {
+                    return Ok(out);
+                }
+                if name == "@<-"
+                    && self.val_is_object(&target)
+                    && !matches!(target, RVal::S4(_))
+                    && let Some((mname, mfn, rem)) =
+                        self.find_s3_op_or_group("@<-", None, &target, env_id)
+                {
+                    let ctx = S3ActiveContext {
+                        generic: "@<-".to_owned(),
+                        method_name: mname,
+                        remaining_classes: rem,
+                        forwarded_args: vec![
+                            (None, target),
+                            (None, RVal::scalar_str(sname)),
+                            (Some("value".to_owned()), rhs),
+                        ],
+                        search_env: env_id,
+                    };
+                    return self.invoke_s3_method_with_ctx(mfn, ctx);
+                }
                 self.apply_s4_slot_assign(&mut target, &sname, rhs)?;
                 Ok(EvalOutput::invis(target))
             }
@@ -732,9 +1630,13 @@ impl Vm {
                         i32_len,
                     ))));
                 }
-                let f = len.to_string().parse::<f64>().unwrap_or(0.0);
-                Ok(EvalOutput::vis(RVal::scalar_dbl(RDouble::from_f64(f))))
+                Ok(EvalOutput::vis(RVal::scalar_dbl(RDouble::from_f64(
+                    rook_rt::u64_to_f64_lossless_hi_lo(len),
+                ))))
             }
+            "length<-" => self.eval_length_assign(args, env_id),
+            "is.na<-" => self.eval_is_na_assign(args, env_id),
+            "xtfrm" | "xtfrm.default" => self.eval_xtfrm_default(&args, env_id),
             "typeof" => {
                 let v = args.first().map_or(&RVal::Null, |(_, x)| x);
                 Ok(EvalOutput::vis(RVal::scalar_str(v.typeof_str())))
@@ -756,9 +1658,11 @@ impl Vm {
                 };
                 Ok(EvalOutput::vis(RVal::scalar_str(m)))
             }
-            "sqrt" | "abs" | "sign" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "exp"
-            | "expm1" | "log" | "log1p" | "log2" | "log10" | "floor" | "ceiling" | "trunc"
-            | "Re" | "Im" | "Mod" | "Arg" | "Conj" => {
+            "sqrt" | "abs" | "sign" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "cosh"
+            | "sinh" | "tanh" | "acosh" | "asinh" | "atanh" | "cospi" | "sinpi" | "tanpi"
+            | "gamma" | "lgamma" | "digamma" | "trigamma" | "factorial" | "lfactorial" | "erf"
+            | "erfc" | "exp" | "expm1" | "log" | "log1p" | "log2" | "log10" | "floor"
+            | "ceiling" | "trunc" | "Re" | "Im" | "Mod" | "Arg" | "Conj" => {
                 if name == "log"
                     && let Some(base_v) = Self::arg_by_tag_or_pos(&args, "base", 1)
                 {
@@ -875,15 +1779,25 @@ impl Vm {
             && let ([ai], [bi]) = (av.as_slice(), bv.as_slice())
             && let (Some(fa), Some(fb)) = (ai.to_finite_i32(), bi.to_finite_i32())
         {
-            return CompactSeqDesc::colon(i64::from(fa), i64::from(fb))
-                .map(|seq| {
-                    EvalOutput::vis(RVal::CompactSeq(
-                        seq,
-                        CompactSeqMode::Integer,
-                        Rc::new(RAttrs::default()),
-                    ))
-                })
-                .map_err(EvalFlow::from);
+            let empty_seq = CompactSeqDesc {
+                start: 0,
+                step: 1,
+                len: 0,
+                refcount: rook_rt::RefCountWord::UNIQUE,
+            };
+            let seq = CompactSeqDesc::colon(i64::from(fa), i64::from(fb)).unwrap_or(empty_seq);
+            let elem_bytes = if i32::try_from(seq.len).is_ok() { 4 } else { 8 };
+            self.check_long_vector_allowed(seq.len, elem_bytes)?;
+            let mode = if i32::try_from(seq.len).is_ok() {
+                CompactSeqMode::Integer
+            } else {
+                CompactSeqMode::Double
+            };
+            return Ok(EvalOutput::vis(RVal::CompactSeq(
+                seq,
+                mode,
+                Rc::new(RAttrs::default()),
+            )));
         }
         let mut warns = Vec::new();
         let da = to_dbl_vec(a, &mut warns)?;
@@ -900,26 +1814,47 @@ impl Vm {
         }
         let va = fa.to_f64();
         let vb = fb.to_f64();
-        // If `va` is an exact integer in `i32` range and `vb` fits `i64`, construct `O(1)` `CompactSeqDesc`!
+        // If `va` is an exact integer up to `2^53 - 1`, construct `O(1)` `CompactSeqDesc` (Integer or 64-bit Double)!
         if va.fract() == 0.0
-            && (-2_147_483_647.0..=2_147_483_647.0).contains(&va)
-            && (-9e15..=9e15).contains(&vb)
+            && (-9_007_199_254_740_991.0..=9_007_199_254_740_991.0).contains(&va)
+            && (-9_007_199_254_740_991.0..=9_007_199_254_740_991.0).contains(&vb)
         {
             let step_f = if va <= vb { 1.0 } else { -1.0 };
             let n_steps = ((vb - va) * step_f).floor().max(0.0);
             let end_f = n_steps.mul_add(step_f, va);
             let from64 = format!("{va:.0}").parse::<i64>().unwrap_or(0);
             let to64 = format!("{end_f:.0}").parse::<i64>().unwrap_or(0);
-            if (-2_147_483_647.0..=2_147_483_647.0).contains(&end_f) {
-                return CompactSeqDesc::colon(from64, to64)
-                    .map(|seq| {
-                        EvalOutput::vis(RVal::CompactSeq(
-                            seq,
-                            CompactSeqMode::Integer,
-                            Rc::new(RAttrs::default()),
-                        ))
-                    })
-                    .map_err(EvalFlow::from);
+            let empty_seq = CompactSeqDesc {
+                start: 0,
+                step: 1,
+                len: 0,
+                refcount: rook_rt::RefCountWord::UNIQUE,
+            };
+            if (-2_147_483_647.0..=2_147_483_647.0).contains(&va)
+                && (-2_147_483_647.0..=2_147_483_647.0).contains(&end_f)
+            {
+                let seq = CompactSeqDesc::colon(from64, to64).unwrap_or(empty_seq);
+                let elem_bytes = if i32::try_from(seq.len).is_ok() { 4 } else { 8 };
+                self.check_long_vector_allowed(seq.len, elem_bytes)?;
+                let mode = if i32::try_from(seq.len).is_ok() {
+                    CompactSeqMode::Integer
+                } else {
+                    CompactSeqMode::Double
+                };
+                return Ok(EvalOutput::vis(RVal::CompactSeq(
+                    seq,
+                    mode,
+                    Rc::new(RAttrs::default()),
+                )));
+            }
+            if n_steps + 1.0 > 4_194_304.0 {
+                let seq = CompactSeqDesc::colon(from64, to64).unwrap_or(empty_seq);
+                self.check_long_vector_allowed(seq.len, 8)?;
+                return Ok(EvalOutput::vis(RVal::CompactSeq(
+                    seq,
+                    CompactSeqMode::Double,
+                    Rc::new(RAttrs::default()),
+                )));
             }
         }
         let step = if va <= vb { 1.0 } else { -1.0 };
@@ -1084,7 +2019,7 @@ impl Vm {
         let x = args.first().map_or(&RVal::Null, |(_, v)| v);
         match name {
             "is.null" => Ok(EvalOutput::vis(RVal::scalar_bool(matches!(x, RVal::Null)))),
-            "is.object" => Ok(EvalOutput::vis(RVal::scalar_bool(x.is_object()))),
+            "is.object" => Ok(EvalOutput::vis(RVal::scalar_bool(self.val_is_object(x)))),
             "is.logical" => Ok(EvalOutput::vis(RVal::scalar_bool(
                 x.typeof_str() == "logical",
             ))),
@@ -1118,7 +2053,7 @@ impl Vm {
             )))),
             "is.atomic" => Ok(EvalOutput::vis(RVal::scalar_bool(matches!(
                 x,
-                RVal::Atomic(_) | RVal::CompactSeq(..)
+                RVal::Atomic(_) | RVal::CompactSeq(..) | RVal::AltRep(_)
             )))),
             "is.matrix" => Ok(EvalOutput::vis(RVal::scalar_bool(
                 x.attrs()
@@ -1218,13 +2153,24 @@ impl Vm {
                             }
                         })
                         .collect(),
+                    RVal::AltRep(ab) => {
+                        if ab.vec.backing.is_known_no_na() {
+                            let n = usize::try_from(ab.vec.len()).unwrap_or(0);
+                            vec![RLogical::False; n]
+                        } else {
+                            let mat = crate::coerce::materialize_altrep_to_atomic(ab)?;
+                            return self.eval_predicate_builtin("is.na", &[(None, mat)]);
+                        }
+                    }
                     RVal::MissingArg
                     | RVal::Symbol(_)
                     | RVal::Call(_)
                     | RVal::Closure(_)
                     | RVal::Builtin(_)
                     | RVal::Env(_)
-                    | RVal::S4(_) => vec![RLogical::False],
+                    | RVal::S4(_)
+                    | RVal::ExternalPtr(_)
+                    | RVal::WeakRef(_) => vec![RLogical::False],
                 };
                 Ok(EvalOutput::vis(RVal::Atomic(Rc::new(VecBox::with_no_na(
                     AtomicStorage::Logical(out),
@@ -1286,6 +2232,10 @@ impl Vm {
                             })
                             .collect(),
                     },
+                    RVal::AltRep(ab) => {
+                        let mat = crate::coerce::materialize_altrep_to_atomic(ab)?;
+                        return self.eval_predicate_builtin(name, &[(None, mat)]);
+                    }
                     RVal::MissingArg
                     | RVal::Symbol(_)
                     | RVal::List(_)
@@ -1293,7 +2243,9 @@ impl Vm {
                     | RVal::Closure(_)
                     | RVal::Builtin(_)
                     | RVal::Env(_)
-                    | RVal::S4(_) => {
+                    | RVal::S4(_)
+                    | RVal::ExternalPtr(_)
+                    | RVal::WeakRef(_) => {
                         return Err(rt_err(format!(
                             "default method not implemented for type '{}'",
                             x.typeof_str()
@@ -1348,6 +2300,19 @@ impl Vm {
                 let x = args.first().map_or(&RVal::Null, |(_, v)| v);
                 if let RVal::CompactSeq(seq, ..) = x {
                     RVal::CompactSeq(*seq, CompactSeqMode::Double, Rc::new(RAttrs::default()))
+                } else if let RVal::Atomic(vb) = x
+                    && let AtomicStorage::Integer(iv) = &vb.storage
+                    && vb.attrs.is_completely_empty()
+                    && u64::try_from(iv.len()).unwrap_or(0)
+                        >= crate::hooks_srcref::ALTREP_AUTO_THRESHOLD
+                {
+                    let vec = self.altrep_registry.make_deferred_coerce(
+                        rook_rt::DeferredCoerceAltRep::from_int_buffer(
+                            Rc::from(iv.as_slice()),
+                            rook_rt::DeferredCoerceTarget::ToDouble,
+                        ),
+                    );
+                    RVal::AltRep(Rc::new(crate::value::AltRepBox::new(vec)))
                 } else {
                     RVal::dbl_vec(to_dbl_vec(x, &mut warns)?)
                 }
@@ -1357,7 +2322,22 @@ impl Vm {
                 &mut warns,
             )?),
             "as.character" => {
-                RVal::chr_vec(to_chr_vec(args.first().map_or(&RVal::Null, |(_, v)| v))?)
+                let x = args.first().map_or(&RVal::Null, |(_, v)| v);
+                if let RVal::CompactSeq(seq, CompactSeqMode::Integer, attrs) = x
+                    && attrs.is_completely_empty()
+                    && seq.len >= crate::hooks_srcref::ALTREP_AUTO_THRESHOLD
+                {
+                    self.check_long_vector_allowed(seq.len, 8)?;
+                    let vec = self.altrep_registry.make_deferred_coerce(
+                        rook_rt::DeferredCoerceAltRep::from_seq(
+                            *seq,
+                            rook_rt::DeferredCoerceTarget::ToCharacter,
+                        ),
+                    );
+                    RVal::AltRep(Rc::new(crate::value::AltRepBox::new(vec)))
+                } else {
+                    RVal::chr_vec(to_chr_vec(x)?)
+                }
             }
             "as.raw" => RVal::raw_vec(to_raw_vec(
                 args.first().map_or(&RVal::Null, |(_, v)| v),
@@ -1431,15 +2411,25 @@ impl Vm {
                         }
                         RVal::Env(eid)
                     }
+                    RVal::Atomic(_)
+                        if matches!(x.typeof_str(), "character" | "integer" | "double") =>
+                    {
+                        let eid = self.resolve_env_or_search_arg(x)?;
+                        self.ensure_attached_std_hydrated(eid);
+                        RVal::Env(eid)
+                    }
                     RVal::Null
                     | RVal::MissingArg
                     | RVal::Symbol(_)
                     | RVal::Atomic(_)
                     | RVal::CompactSeq(..)
+                    | RVal::AltRep(_)
                     | RVal::Call(_)
                     | RVal::Closure(_)
                     | RVal::Builtin(_)
-                    | RVal::S4(_) => {
+                    | RVal::S4(_)
+                    | RVal::ExternalPtr(_)
+                    | RVal::WeakRef(_) => {
                         return Err(rt_err("invalid object for 'as.environment'").into());
                     }
                 }
@@ -1478,6 +2468,34 @@ impl Vm {
                 }
             }
             _ => {
+                let elem_bytes: u64 = match name {
+                    "logical" | "integer" => 4,
+                    "numeric" | "double" | "character" => 8,
+                    _ => 1,
+                };
+                if let Some((_, raw_len_arg)) = args.first()
+                    && raw_len_arg.typeof_str() == "double"
+                    && raw_len_arg.r_len_u64() == 1
+                    && let Ok(n_u64) = crate::hooks_srcref::parse_nonneg_u64_len(raw_len_arg)
+                    && n_u64 > CompactSeqDesc::MAX_MATERIALIZE_LEN
+                {
+                    self.check_long_vector_allowed(n_u64, elem_bytes)?;
+                    if name == "raw" {
+                        return Err(
+                            rt_err("negative or oversized length/extent is not allowed").into()
+                        );
+                    }
+                    let scalar = match name {
+                        "logical" => rook_rt::ConstantRepScalar::Logical(RLogical::False),
+                        "integer" => rook_rt::ConstantRepScalar::Int(RInteger::ZERO),
+                        "numeric" | "double" => rook_rt::ConstantRepScalar::Double(RDouble::ZERO),
+                        _ => rook_rt::ConstantRepScalar::Character(Some(String::new())),
+                    };
+                    let vec = self.altrep_registry.make_constant_rep(scalar, n_u64);
+                    return Ok(EvalOutput::vis(RVal::AltRep(Rc::new(
+                        crate::value::AltRepBox::new(vec),
+                    ))));
+                }
                 let n = self
                     .opt_usize_arg(args.first().map(|(_, v)| v), env_id)?
                     .unwrap_or(0);
@@ -1580,6 +2598,11 @@ impl Vm {
             }
             "dim" => {
                 let x = args.first().map_or(&RVal::Null, |(_, v)| v);
+                if crate::linalg_sparse_builtins::is_sparse_s4(x) {
+                    return Ok(EvalOutput::vis(
+                        crate::linalg_sparse_builtins::sparse_dim_rval(x),
+                    ));
+                }
                 if let Some(dims) = x.attrs().and_then(|a| a.dim.as_ref()) {
                     let ints = dims
                         .iter()
@@ -1595,6 +2618,19 @@ impl Vm {
             "nrow" | "ncol" => {
                 let x = args.first().map_or(&RVal::Null, |(_, v)| v);
                 let ax = usize::from(name == "ncol");
+                if x.is_object() {
+                    let dim_val = self
+                        .call_builtin("dim", vec![(None, x.clone())], env_id)?
+                        .value;
+                    let mut warns = Vec::new();
+                    if !matches!(dim_val, RVal::Null)
+                        && let Ok(ints) = to_int_vec(&dim_val, &mut warns)
+                        && let Some(&ri) = ints.get(ax)
+                    {
+                        return Ok(EvalOutput::vis(RVal::scalar_int(ri)));
+                    }
+                    return Ok(EvalOutput::vis(RVal::Null));
+                }
                 if let Some(d) = x.attrs().and_then(|a| a.dim.as_ref()?.get(ax).copied()) {
                     let ri = RInteger::from_finite_i32(i32::try_from(d).unwrap_or(0))
                         .unwrap_or(RInteger::NA);
@@ -1642,6 +2678,21 @@ impl Vm {
             }
             "dimnames" => {
                 let x = args.first().map_or(&RVal::Null, |(_, v)| v);
+                if crate::linalg_sparse_builtins::is_sparse_s4(x) {
+                    return Ok(EvalOutput::vis(
+                        crate::linalg_sparse_builtins::sparse_dimnames_rval(x),
+                    ));
+                }
+                if let Some(lb) = crate::dataframe::as_data_frame_list(x) {
+                    let rn =
+                        crate::dataframe::RowNamesStorage::from_list_box(lb).to_character_rval();
+                    let cn = lb
+                        .attrs
+                        .names
+                        .as_ref()
+                        .map_or(RVal::Null, |nms| RVal::chr_vec(nms.clone()));
+                    return Ok(EvalOutput::vis(RVal::list_with_names(vec![rn, cn], None)));
+                }
                 if let Some(dn) = x.attrs().and_then(|a| a.dimnames.as_ref()) {
                     let elems = dn
                         .iter()
@@ -1650,31 +2701,80 @@ impl Vm {
                                 .map_or(RVal::Null, |v| RVal::chr_vec(v.clone()))
                         })
                         .collect();
-                    return Ok(EvalOutput::vis(RVal::list_with_names(elems, None)));
+                    let dnn = x
+                        .attrs()
+                        .and_then(|a| a.custom.get(".dnn"))
+                        .and_then(|v| to_chr_vec(v).ok())
+                        .filter(|n| n.len() == dn.len());
+                    return Ok(EvalOutput::vis(RVal::list_with_names(elems, dnn)));
                 }
                 Ok(EvalOutput::vis(RVal::Null))
             }
             "dimnames<-" => {
                 let mut x = args.first().map_or(RVal::Null, |(_, v)| v.clone());
                 let val = args.last().map_or(&RVal::Null, |(_, v)| v);
+                if crate::linalg_sparse_builtins::is_sparse_s4(&x) {
+                    let updated = crate::linalg_sparse_builtins::set_sparse_dimnames(
+                        &x,
+                        val,
+                        &mut self.cow_copies,
+                    )?;
+                    return Ok(EvalOutput::invis(updated));
+                }
                 let Some(dims) = x.attrs().and_then(|a| a.dim.clone()) else {
                     return Err(rt_err("'dimnames' applied to non-array").into());
                 };
                 let parsed = parse_dimnames_arg(val, &dims)?;
+                let dnn_names = if let RVal::List(lb) = val {
+                    lb.attrs.names.clone()
+                } else {
+                    None
+                };
                 let _ = x.attrs_mut(&mut self.cow_copies).map(|at| {
+                    if parsed.is_some()
+                        && let Some(nms) = dnn_names
+                    {
+                        at.custom.insert(".dnn".to_owned(), RVal::chr_vec(nms));
+                    } else {
+                        at.custom.remove(".dnn");
+                    }
                     at.dimnames = parsed;
                 });
                 Ok(EvalOutput::invis(x))
             }
             "rownames" | "colnames" => {
                 let x = args.first().map_or(&RVal::Null, |(_, v)| v);
+                if crate::dataframe::is_data_frame(x) {
+                    if name == "rownames" {
+                        return self.eval_dataframe_builtin("row.names", args, env_id);
+                    }
+                    return self.eval_attr_class_builtin("names", args, env_id);
+                }
                 let ax = usize::from(name == "colnames");
+                if crate::linalg_sparse_builtins::is_sparse_s4(x) {
+                    if let Some(Some(nms)) =
+                        crate::linalg_sparse_builtins::extract_sparse_dimnames(x)
+                            .and_then(|dn| dn.get(ax).cloned())
+                    {
+                        return Ok(EvalOutput::vis(RVal::chr_vec(nms)));
+                    }
+                    return Ok(EvalOutput::vis(RVal::Null));
+                }
                 if let Some(Some(nms)) = x.attrs().and_then(|a| a.dimnames.as_ref()?.get(ax)) {
                     return Ok(EvalOutput::vis(RVal::chr_vec(nms.clone())));
                 }
                 Ok(EvalOutput::vis(RVal::Null))
             }
             "rownames<-" | "colnames<-" => {
+                if args
+                    .first()
+                    .is_some_and(|(_, v)| crate::dataframe::is_data_frame(v))
+                {
+                    if name == "rownames<-" {
+                        return self.eval_dataframe_builtin("row.names<-", args, env_id);
+                    }
+                    return self.eval_attr_class_builtin("names<-", args, env_id);
+                }
                 let mut x = args.first().map_or(RVal::Null, |(_, v)| v.clone());
                 let val = args.last().map_or(&RVal::Null, |(_, v)| v);
                 let ax = usize::from(name == "colnames<-");
@@ -1732,8 +2832,9 @@ impl Vm {
                     "class" => self
                         .eval_attr_class_builtin("oldClass", vec![(None, x.clone())], env_id)
                         .map_or(RVal::Null, |o| o.value),
-                    _ => x
-                        .attrs()
+                    k if k == crate::string_builtins::HIDDEN_ENC_ATTR_KEY => RVal::Null,
+                    _ => self
+                        .val_attrs(x)
                         .and_then(|a| a.custom.get(&key).cloned())
                         .unwrap_or(RVal::Null),
                 };
@@ -1753,7 +2854,7 @@ impl Vm {
             }
             "attributes" => {
                 let x = args.first().map_or(&RVal::Null, |(_, v)| v);
-                let Some(at) = x.attrs() else {
+                let Some(at) = self.val_attrs(x) else {
                     return Ok(EvalOutput::vis(RVal::Null));
                 };
                 if at.is_completely_empty() {
@@ -1781,8 +2882,14 @@ impl Vm {
                     elems.push(RVal::chr_vec(cls.iter().cloned().map(Some).collect()));
                 }
                 for (k, v) in &at.custom {
+                    if k == ".dnn" || k == crate::string_builtins::HIDDEN_ENC_ATTR_KEY {
+                        continue;
+                    }
                     keys.push(Some(k.clone()));
                     elems.push(v.clone());
+                }
+                if keys.is_empty() {
+                    return Ok(EvalOutput::vis(RVal::Null));
                 }
                 Ok(EvalOutput::vis(RVal::list_with_names(elems, Some(keys))))
             }
@@ -1804,7 +2911,7 @@ impl Vm {
             }
             "oldClass" => {
                 let x = args.first().map_or(&RVal::Null, |(_, v)| v);
-                if let Some(cls) = x.attrs().and_then(|a| a.class.as_ref())
+                if let Some(cls) = self.val_attrs(x).and_then(|a| a.class.as_ref())
                     && !cls.is_empty()
                 {
                     return Ok(EvalOutput::vis(RVal::chr_vec(
@@ -1823,19 +2930,27 @@ impl Vm {
             "class<-" | "oldClass<-" => {
                 let mut x = args.first().map_or(RVal::Null, |(_, v)| v.clone());
                 let val = args.last().map_or(&RVal::Null, |(_, v)| v);
-                let at = x.attrs_mut(&mut self.cow_copies)?;
-                if matches!(val, RVal::Null) {
-                    at.class = None;
+                let clean_opt = if matches!(val, RVal::Null) {
+                    None
                 } else {
                     let ch = to_chr_vec(val)?;
                     let clean: Vec<String> = ch.into_iter().flatten().collect();
-                    at.class = (!clean.is_empty()).then_some(clean);
+                    (!clean.is_empty()).then_some(clean)
+                };
+                if let RVal::Env(eid) = &x {
+                    self.env_attrs_mut(*eid)?.class = clean_opt;
+                } else {
+                    x.attrs_mut(&mut self.cow_copies)?.class = clean_opt;
                 }
                 Ok(EvalOutput::invis(x))
             }
             "unclass" => {
                 let mut x = args.first().map_or(RVal::Null, |(_, v)| v.clone());
-                if !matches!(x, RVal::Null)
+                if let RVal::Env(eid) = &x {
+                    if let Ok(at) = self.env_attrs_mut(*eid) {
+                        at.class = None;
+                    }
+                } else if !matches!(x, RVal::Null)
                     && let Ok(at) = x.attrs_mut(&mut self.cow_copies)
                 {
                     at.class = None;
@@ -1962,6 +3077,15 @@ impl Vm {
             }
             _ => {
                 if matches!(target, RVal::Null) && matches!(val, RVal::Null) {
+                    return Ok(());
+                }
+                if let RVal::Env(eid) = target {
+                    let at = self.env_attrs_mut(*eid)?;
+                    if matches!(val, RVal::Null) {
+                        at.custom.remove(key);
+                    } else {
+                        at.custom.insert(key.to_owned(), val);
+                    }
                     return Ok(());
                 }
                 let at = target.attrs_mut(&mut self.cow_copies)?;

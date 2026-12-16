@@ -1,6 +1,7 @@
+<!-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception -->
 # Rook Usage Guide
 
-This guide covers everything you can build, run, embed, test, and verify with **Rook** (`rook`)—from the user-facing `rook` & developer `rook-fc1` compiler CLIs (`rook-driver`), the 6-gate `rook-quality` verifier, and `rook-bench` to the Rust compiler/runtime library APIs (`rook-lexer` through `rook-codegen` and `rook-eval`) and clean-room test harnesses (`rook-lit`, `rook-spec-gen`, `rook-cran-harvest`, `rook-oracle`).
+This guide covers everything you can build, run, embed, test, package, and verify with **Rook** (`rook`)—from the user-facing `rook` & developer `rook-fc1` compiler CLIs (`rook-driver`), the 6-gate `rook-quality` verifier, and `rook-bench` to the Rust compiler/runtime/SDK library APIs (`rook-lexer` through `rook-codegen`, `rook-eval`, `rook-ext-sdk`, and `rook-wasm`) and clean-room test harnesses (`rook-lit`, `rook-spec-gen`, `rook-cran-harvest`, `rook-oracle`).
 
 ---
 
@@ -9,7 +10,7 @@ This guide covers everything you can build, run, embed, test, and verify with **
 1. [Prerequisites & Environment Setup](#1-prerequisites--environment-setup)
 2. [Building & Testing the Workspace](#2-building--testing-the-workspace)
 3. [Running the `rook-quality` CLI & Individual Quality Gates](#3-running-the-rook-quality-cli--individual-quality-gates)
-4. [Embedding Rook Compiler Libraries in Rust](#4-embedding-rook-compiler-libraries-in-rust)
+4. [Embedding Rook Compiler & Runtime Libraries in Rust](#4-embedding-rook-compiler--runtime-libraries-in-rust)
    - [4.1 Source Management & Multi-Span Diagnostics (`rook-source`, `rook-error`)](#41-source-management--multi-span-diagnostics-rook-source-rook-error)
    - [4.2 Lossless Tokenization (`rook-lexer`)](#42-lossless-tokenization-rook-lexer)
    - [4.3 Strict & Recovering Parsing + Structural Equivalence (`rook-parser`, `rook-ast`)](#43-strict--recovering-parsing--structural-equivalence-rook-parser-rook-ast)
@@ -17,6 +18,7 @@ This guide covers everything you can build, run, embed, test, and verify with **
    - [4.5 Semantic Analysis: Scopes, Purity, Guards, Strictness, & Lattice (`rook-sema`)](#45-semantic-analysis-scopes-purity-guards-strictness--lattice-rook-sema)
    - [4.6 HLRIR Lowering, Verification, Optimization, & `.hlrir` Assembly (`rook-hlrir`)](#46-hlrir-lowering-verification-optimization--hlrir-assembly-rook-hlrir)
    - [4.7 Clean-Room R Scalars, Typed IDs, Typestates, & COW (`rook-core`)](#47-clean-room-r-scalars-typed-ids-typestates--cow-rook-core)
+   - [4.8 Runtime Embedding, Virtual I/O, & Safe Native Extensions (`rook-eval`, `rook-ext-sdk`)](#48-runtime-embedding-virtual-io--safe-native-extensions-rook-eval-rook-ext-sdk)
 5. [Using the Clean-Room Verification & Tooling Libraries](#5-using-the-clean-room-verification--tooling-libraries)
    - [5.1 `rook-lit`: Directives, `FileCheck` Captures, & Parallel Runner](#51-rook-lit-directives-filecheck-captures--parallel-runner)
    - [5.2 `rook-doc-check`: SPDX & 100% AST Doc Enforcement](#52-rook-doc-check-spdx--100-ast-doc-enforcement)
@@ -49,7 +51,7 @@ This guide covers everything you can build, run, embed, test, and verify with **
 ### Optional Tools & Platform Notes
 
 - **GNU `Rscript` is NOT required** to build Rook or run `cargo test --workspace`—all conformance, lit, oracle, and unit tests execute 100% offline. External `Rscript --vanilla` is only needed if you explicitly instantiate `rook_oracle::RscriptOracle` offline to freeze new clean-room golden snapshots.
-- **Supported Test & Build Platforms**: Linux (`x86_64`, `aarch64`), macOS (`aarch64`, `x86_64`), and Windows `MSVC` (`x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`). All 22 workspace crates and all 215+ `rook-lit` conformance & IR suites execute natively on Windows, Linux, and macOS with zero excluded crates and zero `/bin/sh` requirements.
+- **Supported Test & Build Platforms**: Linux (`x86_64`, `aarch64`), macOS (`aarch64`, `x86_64`), Windows `MSVC` (`x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`), and WebAssembly (`wasm32-wasip1`, `wasm32-wasip2`, `wasm32-unknown-unknown`). All **24 workspace crates** and all **282 `rook-lit` conformance & IR suites** execute natively on Windows, Linux, and macOS with zero excluded crates and zero `/bin/sh` requirements.
 - **Git Safety Interlock**: The local `.git/hooks/pre-push` hook intentionally blocks `git push` with exit code `1`. Never push automatically from tooling scripts.
 
 ---
@@ -59,7 +61,7 @@ This guide covers everything you can build, run, embed, test, and verify with **
 ### Build Commands
 
 ```sh
-# Fast check across all 22 workspace crates (libs, bins, tests)
+# Fast check across all 24 workspace crates (libs, bins, tests)
 cargo check --workspace --all-targets
 
 # Build debug artifacts (including `rook`, `rook-fc1`, `rook-quality`, and `rook-bench`)
@@ -72,13 +74,13 @@ cargo build --workspace --bins --release --locked
 ### Running Tests
 
 ```sh
-# Run every integration and unit test across all 16 crates
+# Run every integration and unit test across all 24 crates (368 #[test] functions across 70 suites)
 cargo test --workspace
 
 # Run doctests across all workspace libraries
 cargo test --workspace --doc
 
-# Run a specific compiler layer or conformance suite
+# Run a specific compiler, runtime, SDK, WASM, or driver crate
 cargo test -p rook-error
 cargo test -p rook-source
 cargo test -p rook-core
@@ -86,24 +88,32 @@ cargo test -p rook-lexer       # Includes Domain 01 FileCheck + lossless round-t
 cargo test -p rook-ast
 cargo test -p rook-parser      # Includes Domain 02 FileCheck + 45 negative_syntax rejection suites
 cargo test -p rook-unparser    # Includes 103 valid corpus round-trips + 10,000-AST property fuzzer
-cargo test -p rook-sema        # Semilattice laws, dual lookup, purity, strictness, replacements
-cargo test -p rook-hlrir       # Includes Domain 12 .hlrir FileCheck optimization suites
+cargo test -p rook-sema        # Semilattice laws, dual lookup, 13 guards, declare(), --strict-r46
+cargo test -p rook-hlrir       # Includes .hlrir FileCheck optimization & SROA suites
+cargo test -p rook-rir         # Includes .rir bufferization, fast/slow loop versioning, & COW elision
+cargo test -p rook-rt          # COW, radix/hash, LAPACK/sparse, ALTREP, connections, graphics, FFI
+cargo test -p rook-ext-sdk     # Safe C23/Rust RookHandle, RAII pin scopes, Box<T> extptr/ALTREP SDK
+cargo test -p rook-codegen     # MLIR/LLVM IR, MSVC PE/COFF, @ROOK_NATIVE_KERNELS, & pure-Rust WASM
+cargo test -p rook-eval        # R 4.6 VM, 11 bundled std packages, S4 MOP, debugger, profiler, .Rd
+cargo test -p rook-wasm        # Generational handle arena, zero-copy TypedArray & MemoryVfs bridge
+cargo test -p rook-driver      # End-to-end rook CLI, rook-fc1, pkg, build-shlib, lsp, doc, & Domains 01-26
 
-# Run tooling crates individually
-cargo test -p rook-doc-check   # Includes live full-workspace SPDX + 100% doc verification
-cargo test -p rook-cov-check
+# Run verification & benchmarking tooling crates individually
+cargo test -p rook-doc-check   # Includes live full-workspace SPDX + 100% doc check (623 files)
+cargo test -p rook-cov-check   # LLVM JSON + Node/V8 coverage verifiers
 cargo test -p rook-quality
 cargo test -p rook-lit
 cargo test -p rook-cran-harvest
 cargo test -p rook-oracle
-cargo test -p rook-spec-gen
+cargo test -p rook-spec-gen    # Validates all 37 Room-1 .spec cards across Domains 03-26
+cargo test -p rook-bench       # Offline -O0 vs -O3 audit, PGO, & 22-workload benchmark harness
 ```
 
 ---
 
 ## 3. Running the `rook-quality` CLI & Individual Quality Gates
 
-Currently, [`rook-quality`](crates/tools/rook-quality) is the workspace's standalone CLI binary. It runs all six quality mandates in strict fail-fast order.
+The workspace builds four CLI binaries: `rook` and `rook-fc1` (in [`rook-driver`](crates/rook-driver)), [`rook-bench`](crates/tools/rook-bench), and [`rook-quality`](crates/tools/rook-quality). `rook-quality` executes all six workspace quality mandates in strict fail-fast order (plus Node/V8 coverage verification for WebAssembly host ESM modules).
 
 ### CLI Syntax
 
@@ -118,7 +128,10 @@ cargo run -p rook-quality -- check-all /path/to/rook
 cargo run -p rook-quality -- check-v8-cov /path/to/v8_cov_dir
 ```
 
-- **Subcommand**: `check-all` is the sole accepted subcommand. Any missing or unrecognized subcommand prints a `RookError::ToolQualityGate` usage diagnostic (`usage: rook-quality check-all [workspace_root]`) to `stderr` and exits with code `1`.
+- **Subcommands**:
+  - `check-all [workspace_root]`: Runs Gates 1–6 sequentially across the Rust workspace (`623` doc-checked files; `100.00%` function, line, region, and branch coverage).
+  - `check-v8-cov <v8_cov_dir>`: Verifies exact `100.00%` function and block/branch range coverage across `NODE_V8_COVERAGE` JSON profiles emitted for [`share/wasm/rook.mjs`](share/wasm/rook.mjs) and [`share/wasm/rook_worker.mjs`](share/wasm/rook_worker.mjs).
+  - Any missing or unrecognized subcommand prints a `RookError::ToolQualityGate` usage diagnostic (`usage: rook-quality <check-all [workspace_root] | check-v8-cov <v8_cov_dir>>`) to `stderr` and exits with code `1`.
 - **Success output (`stdout`, exit code `0`)**:
   ```text
   rook-quality ok: <N> files doc-checked; functions <C>/<T>, lines <C>/<T>, regions <C>/<T>, branches <C>/<T>
@@ -134,7 +147,7 @@ cargo run -p rook-quality -- check-v8-cov /path/to/v8_cov_dir
 | **3** | `cargo-deny` | `cargo deny check licenses bans sources` | `cargo deny check licenses bans sources` |
 | **4** | `clippy` | `cargo clippy --workspace --all-targets --all-features -- -D warnings` | Same command |
 | **5** | `rustdoc` | `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --quiet` | Same command |
-| **6** | `llvm-cov` + `rook-cov-check` | `cargo +nightly llvm-cov --workspace --doctests --branch --json` piped into `rook_cov_check::verify_json_str` | See [Section 5.3](#53-rook-cov-check-exact-10000-branch-coverage-enforcement) |
+| **6** | `llvm-cov` + `rook-cov-check` | `cargo +nightly llvm-cov --workspace --all-features --doctests --branch --json` piped into `rook_cov_check::verify_json_str` | See [Section 5.3](#53-rook-cov-check-exact-10000-branch-coverage-enforcement) |
 
 ### Programmatic Invocation of `rook-quality`
 
@@ -155,13 +168,13 @@ fn run_gates() -> RookResult<()> {
 
 ---
 
-## 4. Embedding Rook Compiler Libraries in Rust
+## 4. Embedding Rook Compiler & Runtime Libraries in Rust
 
-All nine compiler crates (`rook-error` through `rook-hlrir`) are pure-Rust libraries returning `RookResult<T>` with zero panicking APIs. Add path dependencies to your crate's `Cargo.toml` (for workspace members, inherit via `<crate>.workspace = true`; note `rook-hlrir` is currently referenced via path `../rook-hlrir` until added to `[workspace.dependencies]`).
+All 16 compiler, runtime, extension SDK, WebAssembly, and driver crates under `crates/` (`rook-error` through `rook-driver`) are registered in root `[workspace.dependencies]` (so workspace members inherit via `<crate>.workspace = true`) and expose panic-free Rust APIs returning `RookResult<T>`.
 
 ### 4.1 Source Management & Multi-Span Diagnostics (`rook-source`, `rook-error`)
 
-`SourceMap` implements `rook_error::SourceProvider`, allowing any `RookError` to render careted multi-span source snippets, error codes (`E0001`–`E0702`), and static hints.
+`SourceMap` implements `rook_error::SourceProvider`, allowing any `RookError` to render careted multi-span source snippets, stable error codes (`E0001`–`E1604`), and actionable remediation hints.
 
 ```rust
 use rook_error::RookResult;
@@ -429,11 +442,71 @@ fn core_primitives_demo() -> RookResult<()> {
 }
 ```
 
+### 4.8 Runtime Embedding, Virtual I/O, & Safe Native Extensions (`rook-eval`, `rook-ext-sdk`)
+
+Embedders can evaluate R 4.6 scripts inside a sandboxed in-memory `RSession` (`HostIoBundle::in_memory`—zero host filesystem, clock, or socket leakage) and author unwind-free C23/Rust `.Call` native extensions with `rook-ext-sdk`:
+
+```rust
+use rook_core::FileId;
+use rook_error::{RookError, RookResult};
+use rook_eval::RSession;
+use rook_ext_sdk::{DllRoutineBuilder, ExtContext, run_ext_kernel};
+use rook_rt::{RookContext, RookDllRegistrar, RookHandle};
+
+// 1. Evaluate R 4.6 code inside a deterministic in-memory virtualized session:
+fn eval_sandboxed_r46() -> RookResult<String> {
+    let mut session = RSession::with_in_memory_io(Vec::new());
+    let _ = session.eval_source(
+        FileId::MIN,
+        r#"
+        df <- data.frame(g = c("a", "a", "b"), v = c(10, 20, 30))
+        fit <- lm(y ~ x, data = data.frame(x = 1:5, y = c(3, 5, 7, 9, 11)))
+        print(df |> _$v |> sum())
+        print(round(coef(fit)[["x"]], 4L))
+        "#,
+    )?;
+    Ok(session.take_stdout())
+}
+
+// 2. Write a safe, unwind-free `.Call` kernel using `rook-ext-sdk` generational handles:
+unsafe extern "C" fn double_vec_call(
+    raw_ctx: *mut RookContext,
+    argc: usize,
+    argv: *const RookHandle,
+) -> RookHandle {
+    // SAFETY: Forwarded directly from the `RookHandleKernelFn` C-ABI caller.
+    unsafe {
+        run_ext_kernel(raw_ctx, argc, argv, &mut |ctx: &mut ExtContext<'_>, args| {
+            let x = args.first().copied().ok_or_else(|| RookError::Runtime {
+                message: "expected 1 numeric vector argument".to_owned(),
+                span: None,
+            })?;
+            let doubled: Vec<f64> = ctx.ro_dbl_slice(x)?.iter().map(|&v| v * 2.0).collect();
+            let (out_h, out_slice) = ctx.alloc_dbl_slice(doubled.len())?;
+            out_slice.copy_from_slice(&doubled);
+            Ok(out_h)
+        })
+    }
+}
+
+/// Exported `Rook_init_mypkg` entrypoint registered on `dyn.load("mypkg.{so,dylib,dll}")`.
+///
+/// # Safety
+/// `dll` must be a valid mutable [`RookDllRegistrar`] pointer supplied by `rook`.
+pub unsafe extern "C" fn register_mypkg(dll: *mut RookDllRegistrar) {
+    let builder = DllRoutineBuilder::new()
+        .add_call("c_double_vec", double_vec_call, 1)
+        .with_symbol_policy(false, true);
+    // SAFETY: `dll` validity is guaranteed by the `Rook_init_<pkg>` loader protocol.
+    let _ = unsafe { builder.apply(dll) };
+}
+```
+
 ---
 
 ## 5. Using the Clean-Room Verification & Tooling Libraries
 
-All tooling crates except `rook-quality` are pure libraries consumed by `rook-quality` and crate integration tests.
+Six crates under `crates/tools/` are pure libraries, while [`rook-quality`](crates/tools/rook-quality) and [`rook-bench`](crates/tools/rook-bench) expose both standalone CLI binaries and library APIs.
 
 ### 5.1 `rook-lit`: Directives, `FileCheck` Captures, & Parallel Runner
 
@@ -508,18 +581,20 @@ use rook_error::RookResult;
 use std::path::Path;
 
 fn verify_workspace_docs() -> RookResult<usize> {
-    // Walks directory skipping `.git` and `target`, enforcing SPDX on
-    // `.rs`, `.toml`, `.R`, `.hlrir`, `.rir`, `.spec`, plus full syn AST doc rules on `.rs`.
+    // Walks directory skipping `.git` and `target`, enforcing line-1 SPDX headers on
+    // `.rs`, `.toml`, `.R`, `.Rd`, `.h`, `.hlrir`, `.rir`, `.spec`, `.wit`, `.wat`, `.mjs`, `.d.ts`,
+    // plus full syn AST doc rules on `.rs`, Doxygen `@param`/`@return` on `.h`, `\arguments`/`\value`
+    // on `.Rd`, and `#'` docblocks on bundled `.R` sources (623 workspace files).
     check_directory(Path::new("."))
 }
 ```
 
 ### 5.3 `rook-cov-check`: Exact 100.00% Branch Coverage Enforcement
 
-Generate a nightly branch-coverage JSON export and validate exact `100.00%` (`covered == count`) across functions, lines, regions, and branches:
+Generate a nightly branch-coverage JSON export and validate exact `100.00%` (`covered == count`) across functions, lines, regions, and branches (or use `rook_cov_check::verify_v8_coverage_dir` for `NODE_V8_COVERAGE` profiles):
 
 ```sh
-cargo +nightly llvm-cov --workspace --doctests --branch --json > coverage.json
+cargo +nightly llvm-cov --workspace --all-features --doctests --branch --json > coverage.json
 ```
 
 ```rust
@@ -599,7 +674,7 @@ fn freeze_golden_suite() -> RookResult<Vec<PathBuf>> {
 
 ### 5.6 `rook-spec-gen`: Room-1 `.spec` Behavioral Specification Cards
 
-Room-1 specification cards under [`specs/`](specs/) use a strict line-based format validated by `parse_spec_card`:
+All **37** Room-1 specification cards under [`specs/`](specs/) (`domain` in `1..=26`, spanning [`specs/domain_03/`](specs/domain_03) through [`specs/domain_26/`](specs/domain_26)) use a strict line-based format validated by `parse_spec_card`:
 
 ```text
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
@@ -637,16 +712,22 @@ fn compile_spec() -> RookResult<()> {
 
 ## 6. Working with Conformance & Lit Test Suites
 
-Rook currently maintains **156 conformance and lit test files** under `tests/`:
+Rook maintains **282 conformance and `lit` test files** under [`tests/`](tests/) (`269` clean-room R 4.6 conformance `.R` files across Domains `01`–`26` + `13` multi-level IR `FileCheck` suites under [`tests/lit/`](tests/lit)):
 
 | Directory | Files | Executed By | Verification Performed |
 | :--- | :---: | :--- | :--- |
-| [`tests/conformance/01_lexer/`](tests/conformance/01_lexer) | 5 `.R` | `rook-lexer/tests/lexer_tests.rs` | Byte-exact lossless reconstruction + `rook-lit` `FileCheck` against `format_token_stream`. |
+| [`tests/conformance/01_lexer/`](tests/conformance/01_lexer) | 5 `.R` | `rook-lexer` & `rook-driver` | Byte-exact lossless reconstruction + `rook-lit` `FileCheck` against `format_token_stream`. |
 | [`tests/conformance/02_parser/`](tests/conformance/02_parser) (top-level) | 4 `.R` | `rook-parser` & `rook-unparser` | `FileCheck` against `format_ast_sexp` + lossless & canonical AST round-trip. |
 | [`tests/conformance/02_parser/tree_sitter_r/`](tests/conformance/02_parser/tree_sitter_r) | 55 `.R` | `rook-unparser/tests/unparser_tests.rs` | Lossless byte-exact & canonical `parse(unparse(ast)) == ast` round-trip. |
 | [`tests/conformance/02_parser/posit_air/`](tests/conformance/02_parser/posit_air) | 44 `.R` | `rook-unparser/tests/unparser_tests.rs` | Lossless byte-exact & canonical `parse(unparse(ast)) == ast` round-trip. |
 | [`tests/conformance/02_parser/negative_syntax/`](tests/conformance/02_parser/negative_syntax) | 45 `.R` | `rook-parser/tests/parser_tests.rs` | Asserts `parse_source(...).is_err()` for every invalid R fixture. |
-| [`tests/lit/hlrir/`](tests/lit/hlrir) | 3 `.hlrir` | `rook-hlrir/tests/hlrir_tests.rs` | `parse_hlrir` → `verify_hlrir` → `optimize_hlrir` → `print_hlrir` → `verify_filecheck`. |
+| [`tests/conformance/03_scalars/`](tests/conformance/03_scalars)–[`11_cow_memory/`](tests/conformance/11_cow_memory) | 99 `.R` | `rook-eval` & `rook-driver` | End-to-end R 4.6 execution + `rook-lit` `FileCheck` across scalars, vectors (`50`), subsetting, arrays/LAPACK, closures/promises, NSE, conditions, S3/S4 OOP, and COW/compact ranges. |
+| [`tests/conformance/13_wasm/`](tests/conformance/13_wasm) | 4 `.R` | `rook-wasm` & `rook-driver` | `NA_real_` (`1954`) NaN-canonicalization immunity, `SIMD128` elementals/reductions/`DGEMM`/`LAPACK`, and COW recursion parity. |
+| [`tests/conformance/14_r46_modern/`](tests/conformance/14_r46_modern)–[`26_graphics_repl_debug_rd/`](tests/conformance/26_graphics_repl_debug_rd) | 13 `.R` | `rook-eval` & `rook-driver` | R 4.6 pipes/`Tailcall`/`declare`/S7 (`14`), lexical JIT & 4-way S3 PIC (`15`), `data.frame` & `merge` (`16`), `Date`/`POSIXt` (`17`), regex/`iconv` (`18`), PRNG/distributions/`lm`/`glm` (`19`), connections/CSV/RDS v3 (`20`), `NAMESPACE`/`use()` (`21`), C23 `rook_ext.h` & `dyn.load` (`22`), `ALTREP`/weakrefs/longvec (`23`), S4 MOP & `ReferenceClasses` (`24`), `parallel`/CMRG/complex/sparse `dgCMatrix` (`25`), and graphics/`Rprof`/`.Rd` help (`26`). |
+| [`tests/lit/hlrir/`](tests/lit/hlrir) | 4 `.hlrir` | `rook-hlrir` & `rook-driver` | Elemental fusion, promise strictness unboxing, COW `iter_args` elision, and scalar loop accumulator promotion. |
+| [`tests/lit/rir/`](tests/lit/rir) | 3 `.rir` | `rook-rir` & `rook-driver` | Fast/slow multi-versioned loops, COW unique/borrow elision, and loop-invariant `vec_len` hoisting. |
+| [`tests/lit/mlir/`](tests/lit/mlir) | 3 `.mlir`/`.ll` | `rook-codegen` & `rook-driver` | `linalg.matmul`, `<4 x double>` SIMD vectorization, and `BLAS` + balanced reference-count drops. |
+| [`tests/lit/wasm/`](tests/lit/wasm) | 3 `.R`/`.mlir`/`.ll` | `rook-codegen` & `rook-driver` | Pure-Rust `.wat` `f64x2` `SIMD128` loop emission and `wasm32` `sret` + `<2 x double>` LLVM IR verification. |
 
 ### Template for Adding a New `.hlrir` Lit Test
 
@@ -726,9 +807,13 @@ pub fn checked_add_offset(lhs: u32, rhs: u32) -> RookResult<u32> {
 | `rook build --portable <file.R> -o <out.rookb> [-O0..-O3]` | Emit an OS/CPU-independent `ROOKAOT\x02` `.rookb` portable bytecode bundle (`1–4 KiB`, with interned string pool & pre-compiled `CompiledClosurePlan`s; also auto-selected when `-o` ends in `.rookb`). |
 | `rook run <file.R\|file.rookb> [-O0..-O3] [--target <triple>] [--target-cpu <cpu>] [-- args...]` | Execute R source or a pre-compiled `.rookb` portable bundle in-process (`FastExecStack`, unboxed `f64`/`i32` SROA, `EnvArena` GC, radix `sort`/`order`, open-addressed hash `match`, and `LapackBackend`). |
 | `rook exec-bundle <file.rookb> [-- args...]` | Execute a standalone `ROOKAOT\x01`/`\x02` `.rookb` bundle directly with `FNV-1a64` integrity verification. |
-| `rook check <file.R>` | Fast static syntax, lexical scope, purity, frame-escape, and type/shape lattice diagnostics. |
+| `rook check [--strict-r46] <file.R>` | Fast static syntax, lexical scope, purity, frame-escape, 5-axis type/shape lattice, and optional R 4.6 best-practice (`E1003`) diagnostics. |
 | `rook fmt [--write\|--check] <file.R>` | Canonical minimal-parenthesis R source formatting powered by `rook-unparser`. |
-| `rook repl [-O0..-O3]` | Interactive REPL maintaining a persistent `.GlobalEnv` across inputs. |
+| `rook repl [-O0..-O3] [--vanilla] [--no-init-file] [--no-environ]` | Multi-line parser-aware interactive shell supporting `+ ` continuation, `.Renviron`/`.Rprofile`/`.First`/`.Last`/`.Last.value`, `.rook_history`, `Ctrl-R` search, and context-sensitive `Tab` completion. |
+| `rook pkg <build\|install\|check\|lock> ...` | Clean-room R 4.6 package manager compiling `.rookpkg` (`ROOKPKG\x01`) archives, installing into `.libPaths()`, running static+runtime QA checks, and emitting `rook.lock` manifests. |
+| `rook build-shlib <src.c\|cpp\|f90> [...] [-o <out.{so,dylib,dll}>]` | Cross-platform shared-object compiler (`R CMD SHLIB` counterpart) linking foreign extensions against `share/include/rook_ext.h`. |
+| `rook lsp [--strict-r46]` | `Content-Length`-framed `JSON-RPC` 2.0 Language Server over `stdio` providing diagnostics, formatting, 5-axis lattice hover, go-to-definition, completion, and signature help. |
+| `rook doc <pkg_or_file.R> [-o <dir>]` | Generates SPDX-verified `.Rd` manual pages and `GitHub`-Flavored Markdown API docs from `#'` docblocks while enforcing 100% `@param` and `@returns` coverage. |
 | `rook --version` / `rook -V` | Print compiler version, host triple, and active SIMD vector lane configuration. |
 
 #### Clean-Room Foreign Kernel C-ABI (`.RookCall`)
@@ -770,17 +855,42 @@ fn register_demo(session: &mut RSession) {
 }
 ```
 
+#### Packaging, C23 Shared Libraries (`rook_ext.h`), Docs, LSP, & R 4.6 Introspection
+
+```sh
+# 1. Compile a C23/C++/Fortran extension against `share/include/rook_ext.h` and load via `dyn.load()`:
+rook build-shlib src/fast_kern.c -o src/fast_kern.dylib
+
+# 2. Build, QA-check, lock, and install a clean-room `.rookpkg` (`ROOKPKG\x01`) R 4.6 package:
+rook pkg check ./my_r46_pkg
+rook pkg build ./my_r46_pkg -o ./dist/my_r46_pkg_0.1.0.rookpkg
+rook pkg install ./dist/my_r46_pkg_0.1.0.rookpkg --lib ./.rook_lib
+rook pkg lock ./my_r46_pkg -o ./my_r46_pkg/rook.lock
+
+# 3. Generate verified `.Rd` manual pages & GitHub-Flavored Markdown API docs from `#'` docblocks:
+rook doc ./my_r46_pkg -o ./my_r46_pkg/man
+
+# 4. Launch the JSON-RPC 2.0 Language Server over stdio (with optional `--strict-r46` diagnostics):
+rook lsp --strict-r46
+```
+
+Inside `rook repl` or any R 4.6 script, interactive debugging, profiling, and `.Rd` help work out of the box without external tools:
+- **Step Debugger**: `browser()`, `debug(fn)`, `debugonce(fn)`, `undebug(fn)`, `trace(fn, tracer)`, `traceback()`, and `options(error = recover)` (`Browse[n]>` commands: `n`, `s`, `f`, `c`, `Q`, `where`, or arbitrary R expressions).
+- **CPU, Memory & COW Copy Profiler**: `Rprof("prof.out")`, `summaryRprof("prof.out")` (`$by.self`, `$by.total`), `Rprofmem("mem.out")`, and `tracemem(x)` / `untracemem(x)`.
+- **Offline `.Rd` Help & Examples**: `?lm`, `help("glm", package = "stats")`, `??regression`, `apropos("^qr")`, `args(optim)`, and `example("lm")`.
+
 ### Developer Frontend Driver (`rook-fc1`)
 
 | Flag | Pipeline Output |
 | :--- | :--- |
 | `--emit-tokens` | Lossless token stream (`rook-lexer::format_token_stream`) |
 | `--emit-ast` | Deterministic S-expression AST (`rook-ast::format_ast_sexp`) |
-| `--unparse` | Canonical minimal-parenthesis R output (`rook-unparser::unparse_canonical`) |
-| `--emit-sema` | Scope graph, purity, primitive guards, strictness, & lattice summary (`rook-sema::format_sema_summary`) |
+| `--unparse [--lossless]` | Canonical minimal-parenthesis R output (`unparse_canonical`), or trivia-preserving byte-exact output (`--lossless`) |
+| `--emit-sema` | Scope graph, purity, 13 primitive guards, strictness, `declare()`, & lattice summary (`rook-sema::format_sema_summary`) |
 | `--emit-hlrir` / `--opt-hlrir` | Textual `.hlrir` SSA assembly before/after `optimize_hlrir` (`rook-hlrir::print_hlrir`) |
-| `--emit-rir` | Bufferized and fast/slow loop-versioned low-level `.rir` IR (`rook-rir::print_rir`) |
-| `--emit-mlir` / `--emit-llvm` / `--emit-asm` | Lowered MLIR, LLVM IR, and target assembly (`rook-codegen`) |
+| `--emit-rir` / `--opt-rir` | Bufferized and fast/slow loop-versioned low-level `.rir` IR before/after COW retain/release elision (`rook-rir::print_rir`) |
+| `--emit-mlir` / `--emit-llvm` / `--emit-asm` | Lowered MLIR, target-configured LLVM IR (`.ll`), and native assembly (`.s`/`.asm`) (`rook-codegen`) |
+| `--emit-wat` / `--emit-wasm [-o <out.wasm>]` | Pure-Rust WebAssembly Text Format (`.wat`) or validated W3C binary module (`.wasm`) (`rook-codegen::wasm_emit`) |
 
 ### Clean-Room & Differential Benchmark Runner (`rook-bench`)
 
@@ -831,7 +941,7 @@ cargo run --release --locked -p rook-bench -- release-report \
   --release-body-out target/release-bench/release-body.md
 ```
 
-`run-all` executes all 7 `.R` suites in [`benches/`](benches) via `rook-lit` `FileCheck` and verifies `-O0` vs `-O3` elemental kernel fusion, zero-allocation `CompactSeqDesc` ranges, zero-copy single-owner COW updates, and `<4 x double>` SIMD LLVM vectorization. `compare` (wrapped by [`benches/run_benchmarks.sh`](benches/run_benchmarks.sh) and [`benches/run_benchmarks.ps1`](benches/run_benchmarks.ps1)) verifies byte-exact `stdout` parity across official GNU R `4.x` (`compiler::cmpfile(..., options = list(optimize = 3L))` + `compiler::loadcmp(...)`), `rook build -O2`, and `rook build -O3` before measuring warm compile/run latencies and Peak `RSS` via `hyperfine` into [`BENCHMARKS.md`](BENCHMARKS.md). On tagged GitHub Releases (`v*`), `release-run` measures all 15 clean-room workloads natively on each of the 5 PGO+Fat-LTO OS+arch targets (using `rook-bench`'s internal monotonic timer plus native GNU R `4.x` where silicon-matched builds exist), and `release-report` renders the unified 5-column Markdown comparison matrix and collapsible per-platform tables directly into the GitHub Release notes.
+`run-all` executes all 7 short-running `.R` suites in [`benches/`](benches) via `rook-lit` `FileCheck` and verifies `-O0` vs `-O3` elemental kernel fusion, zero-allocation `CompactSeqDesc` ranges, zero-copy single-owner COW updates, and `<4 x double>` SIMD LLVM vectorization. `compare` (wrapped by [`benches/run_benchmarks.sh`](benches/run_benchmarks.sh) and [`benches/run_benchmarks.ps1`](benches/run_benchmarks.ps1)) verifies byte-exact `stdout` parity across official GNU R `4.x` (`compiler::cmpfile(..., options = list(optimize = 3L))` + `compiler::loadcmp(...)`), `rook build -O2`, and `rook build -O3` across all **22 clean-room workloads** (`01`–`07` in [`benches/`](benches) + `08`–`22` sustained workloads in [`benches/sustained/`](benches/sustained)) before measuring warm compile/run latencies and Peak `RSS` via `hyperfine` into [`BENCHMARKS.md`](BENCHMARKS.md). On tagged GitHub Releases (`v*`), `release-run` measures all **22** clean-room workloads across all **7 release benchmark platforms** (`5` PGO+Fat-LTO native OS+arch targets plus `wasm32-wasip1` Wasmtime and `wasm32-unknown-unknown` V8, comparing against native GNU R `4.x` where silicon-matched builds exist), and `release-report` renders the unified multi-platform Markdown comparison matrix and collapsible per-platform tables directly into the GitHub Release notes.
 
 ---
 

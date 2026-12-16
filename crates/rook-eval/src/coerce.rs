@@ -5,11 +5,33 @@
 //! character < list < expression`), coercion warning messages, and binary attribute precedence.
 
 use crate::format::{deparse_val, double_to_char_opt, format_complex_slice};
-use crate::value::{AtomicStorage, CompactSeqMode, ListBox, RAttrs, RVal, VecBox, rt_err};
+use crate::value::{
+    AltRepBox, AtomicStorage, CompactSeqMode, ListBox, RAttrs, RVal, VecBox, rt_err,
+};
 use rook_core::{RComplex, RDouble, RInteger, RLogical};
 use rook_error::RookResult;
+use rook_rt::VecElemKind;
 use std::collections::BTreeMap;
 use std::rc::Rc;
+
+/// Materializes an [`AltRepBox`] into an [`RVal::Atomic`] preserving its [`RAttrs`] and `no_na` flag.
+///
+/// # Arguments
+/// * `ab` - Source [`AltRepBox`].
+///
+/// # Returns
+/// Materialized [`RVal::Atomic`].
+///
+/// # Errors
+/// Propagates materialization bounds or backing errors.
+pub fn materialize_altrep_to_atomic(ab: &AltRepBox) -> RookResult<RVal> {
+    let storage = ab.materialize_storage()?;
+    Ok(RVal::Atomic(Rc::new(VecBox::with_no_na(
+        storage,
+        ab.attrs.clone(),
+        ab.vec.backing.is_known_no_na(),
+    ))))
+}
 
 /// R's total ordering of vector types for implicit `c()` and binary promotion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -57,13 +79,27 @@ pub fn rank_of(val: &RVal) -> RookResult<CoerceRank> {
         }),
         RVal::CompactSeq(_, CompactSeqMode::Integer, _) => Ok(CoerceRank::Integer),
         RVal::CompactSeq(_, CompactSeqMode::Double, _) => Ok(CoerceRank::Double),
+        RVal::AltRep(ab) => Ok(match ab.vec.elem_kind() {
+            VecElemKind::Raw => CoerceRank::Raw,
+            VecElemKind::Logical => CoerceRank::Logical,
+            VecElemKind::Int => CoerceRank::Integer,
+            VecElemKind::Double => CoerceRank::Double,
+            VecElemKind::Complex => CoerceRank::Complex,
+            VecElemKind::Character => CoerceRank::Character,
+            VecElemKind::List => CoerceRank::List,
+        }),
         RVal::List(lb) => Ok(if lb.is_expr_vec {
             CoerceRank::Expression
         } else {
             CoerceRank::List
         }),
         RVal::Symbol(_) | RVal::Call(_) | RVal::MissingArg => Ok(CoerceRank::List),
-        RVal::Closure(_) | RVal::Builtin(_) | RVal::Env(_) | RVal::S4(_) => Err(rt_err(format!(
+        RVal::Closure(_)
+        | RVal::Builtin(_)
+        | RVal::Env(_)
+        | RVal::S4(_)
+        | RVal::ExternalPtr(_)
+        | RVal::WeakRef(_) => Err(rt_err(format!(
             "cannot coerce type '{}' to vector",
             val.typeof_str()
         ))),
@@ -155,6 +191,7 @@ pub fn to_raw_vec(val: &RVal, warns: &mut Vec<&'static str>) -> RookResult<Vec<u
                 })
                 .collect()
         }
+        RVal::AltRep(ab) => return to_raw_vec(&materialize_altrep_to_atomic(ab)?, warns),
         RVal::MissingArg
         | RVal::Symbol(_)
         | RVal::List(_)
@@ -162,7 +199,9 @@ pub fn to_raw_vec(val: &RVal, warns: &mut Vec<&'static str>) -> RookResult<Vec<u
         | RVal::Closure(_)
         | RVal::Builtin(_)
         | RVal::Env(_)
-        | RVal::S4(_) => {
+        | RVal::S4(_)
+        | RVal::ExternalPtr(_)
+        | RVal::WeakRef(_) => {
             return Err(rt_err(format!(
                 "cannot coerce type '{}' to vector of type 'raw'",
                 val.typeof_str()
@@ -227,6 +266,10 @@ pub fn to_lgl_vec(val: &RVal) -> RookResult<Vec<RLogical>> {
                 .ok_or_else(|| rt_err("sequence too long"))?;
             Ok(ints.iter().map(|i| i.to_r_logical()).collect())
         }
+        RVal::AltRep(ab) => to_lgl_vec(&materialize_altrep_to_atomic(ab)?),
+        RVal::S4(_) if crate::linalg_sparse_builtins::is_sparse_s4(val) => {
+            crate::linalg_sparse_builtins::sparse_as_matrix(val).and_then(|m| to_lgl_vec(&m))
+        }
         RVal::MissingArg
         | RVal::Symbol(_)
         | RVal::List(_)
@@ -234,7 +277,9 @@ pub fn to_lgl_vec(val: &RVal) -> RookResult<Vec<RLogical>> {
         | RVal::Closure(_)
         | RVal::Builtin(_)
         | RVal::Env(_)
-        | RVal::S4(_) => Err(rt_err(format!(
+        | RVal::S4(_)
+        | RVal::ExternalPtr(_)
+        | RVal::WeakRef(_) => Err(rt_err(format!(
             "cannot coerce type '{}' to vector of type 'logical'",
             val.typeof_str()
         ))),
@@ -377,6 +422,10 @@ pub fn to_int_vec(val: &RVal, warns: &mut Vec<&'static str>) -> RookResult<Vec<R
                 Ok(out)
             }
         },
+        RVal::AltRep(ab) => to_int_vec(&materialize_altrep_to_atomic(ab)?, warns),
+        RVal::S4(_) if crate::linalg_sparse_builtins::is_sparse_s4(val) => {
+            crate::linalg_sparse_builtins::sparse_as_matrix(val).and_then(|m| to_int_vec(&m, warns))
+        }
         RVal::MissingArg
         | RVal::Symbol(_)
         | RVal::List(_)
@@ -384,7 +433,9 @@ pub fn to_int_vec(val: &RVal, warns: &mut Vec<&'static str>) -> RookResult<Vec<R
         | RVal::Closure(_)
         | RVal::Builtin(_)
         | RVal::Env(_)
-        | RVal::S4(_) => Err(rt_err(format!(
+        | RVal::S4(_)
+        | RVal::ExternalPtr(_)
+        | RVal::WeakRef(_) => Err(rt_err(format!(
             "cannot coerce type '{}' to vector of type 'integer'",
             val.typeof_str()
         ))),
@@ -480,6 +531,10 @@ pub fn to_dbl_vec(val: &RVal, warns: &mut Vec<&'static str>) -> RookResult<Vec<R
                 Ok(out)
             }
         },
+        RVal::AltRep(ab) => to_dbl_vec(&materialize_altrep_to_atomic(ab)?, warns),
+        RVal::S4(_) if crate::linalg_sparse_builtins::is_sparse_s4(val) => {
+            crate::linalg_sparse_builtins::sparse_as_matrix(val).and_then(|m| to_dbl_vec(&m, warns))
+        }
         RVal::MissingArg
         | RVal::Symbol(_)
         | RVal::List(_)
@@ -487,7 +542,9 @@ pub fn to_dbl_vec(val: &RVal, warns: &mut Vec<&'static str>) -> RookResult<Vec<R
         | RVal::Closure(_)
         | RVal::Builtin(_)
         | RVal::Env(_)
-        | RVal::S4(_) => Err(rt_err(format!(
+        | RVal::S4(_)
+        | RVal::ExternalPtr(_)
+        | RVal::WeakRef(_) => Err(rt_err(format!(
             "cannot coerce type '{}' to vector of type 'double'",
             val.typeof_str()
         ))),
@@ -534,6 +591,7 @@ pub fn to_cplx_vec(val: &RVal, warns: &mut Vec<&'static str>) -> RookResult<Vec<
 ///
 /// # Errors
 /// Returns [`rook_error::RookError::Runtime`] if `val` cannot be coerced to `character`.
+#[allow(clippy::too_many_lines)]
 pub fn to_chr_vec(val: &RVal) -> RookResult<Vec<Option<String>>> {
     match val {
         RVal::Null => Ok(Vec::new()),
@@ -557,11 +615,45 @@ pub fn to_chr_vec(val: &RVal) -> RookResult<Vec<Option<String>>> {
                     RLogical::Na => None,
                 })
                 .collect(),
-            AtomicStorage::Integer(v) => v
-                .iter()
-                .map(|i| i.to_finite_i32().map(|n| n.to_string()))
-                .collect(),
-            AtomicStorage::Double(v) => v.iter().map(|&d| double_to_char_opt(d)).collect(),
+            AtomicStorage::Integer(v) => {
+                if vb
+                    .attrs
+                    .class
+                    .as_ref()
+                    .is_some_and(|cls| cls.iter().any(|c| c == "factor"))
+                    && let Some(RVal::Atomic(lvl_vb)) = vb.attrs.custom.get("levels")
+                    && let AtomicStorage::Character(lvls) = &lvl_vb.storage
+                {
+                    v.iter()
+                        .map(|i| {
+                            i.to_finite_i32()
+                                .filter(|&c| c >= 1)
+                                .and_then(|c| usize::try_from(c.saturating_sub(1)).ok())
+                                .and_then(|idx| lvls.get(idx).cloned().flatten())
+                        })
+                        .collect()
+                } else if vb
+                    .attrs
+                    .class
+                    .as_ref()
+                    .is_some_and(|cls| cls.iter().any(|c| c == "octmode"))
+                {
+                    v.iter()
+                        .map(|i| {
+                            i.to_finite_i32()
+                                .and_then(|n| u32::try_from(n).ok())
+                                .map(|u| format!("{u:03o}"))
+                        })
+                        .collect()
+                } else {
+                    v.iter()
+                        .map(|i| i.to_finite_i32().map(|n| n.to_string()))
+                        .collect()
+                }
+            }
+            AtomicStorage::Double(v) => crate::temporal::format_date_vec_default(val)
+                .or_else(|| crate::temporal::format_posixt_vec_default(val))
+                .unwrap_or_else(|| v.iter().map(|&d| double_to_char_opt(d)).collect()),
             AtomicStorage::Complex(v) => {
                 let strs = format_complex_slice(v);
                 v.iter()
@@ -578,6 +670,9 @@ pub fn to_chr_vec(val: &RVal) -> RookResult<Vec<Option<String>>> {
             AtomicStorage::Character(v) => v.clone(),
         }),
         RVal::List(lb) => {
+            if let Some(posix_strs) = crate::temporal::format_posixt_vec_default(val) {
+                return Ok(posix_strs);
+            }
             let mut out = Vec::with_capacity(lb.elems.len());
             for elem in &lb.elems {
                 if elem.r_len_u64() == 1
@@ -590,13 +685,18 @@ pub fn to_chr_vec(val: &RVal) -> RookResult<Vec<Option<String>>> {
             }
             Ok(out)
         }
+        RVal::AltRep(ab) => to_chr_vec(&materialize_altrep_to_atomic(ab)?),
         RVal::Call(_) => Ok(vec![Some(deparse_val(val))]),
-        RVal::MissingArg | RVal::Closure(_) | RVal::Builtin(_) | RVal::Env(_) | RVal::S4(_) => {
-            Err(rt_err(format!(
-                "cannot coerce type '{}' to vector of type 'character'",
-                val.typeof_str()
-            )))
-        }
+        RVal::MissingArg
+        | RVal::Closure(_)
+        | RVal::Builtin(_)
+        | RVal::Env(_)
+        | RVal::S4(_)
+        | RVal::ExternalPtr(_)
+        | RVal::WeakRef(_) => Err(rt_err(format!(
+            "cannot coerce type '{}' to vector of type 'character'",
+            val.typeof_str()
+        ))),
     }
 }
 
@@ -632,13 +732,16 @@ pub fn to_list_elems(val: &RVal) -> RookResult<Vec<RVal>> {
             AtomicStorage::Complex(v) => v.iter().copied().map(RVal::scalar_cplx).collect(),
             AtomicStorage::Character(v) => v.iter().cloned().map(RVal::scalar_chr).collect(),
         }),
+        RVal::AltRep(ab) => to_list_elems(&materialize_altrep_to_atomic(ab)?),
         RVal::MissingArg
         | RVal::Symbol(_)
         | RVal::Call(_)
         | RVal::Closure(_)
         | RVal::Builtin(_)
         | RVal::Env(_)
-        | RVal::S4(_) => Ok(vec![val.clone()]),
+        | RVal::S4(_)
+        | RVal::ExternalPtr(_)
+        | RVal::WeakRef(_) => Ok(vec![val.clone()]),
     }
 }
 

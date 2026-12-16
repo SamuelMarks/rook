@@ -139,6 +139,7 @@ fn resolve_arg_label(
 /// * `module` - Parsed [`AstModule`].
 /// * `interner` - [`SymbolInterner`].
 /// * `arg_ids` - Argument handles.
+/// * `ph_sub` - Optional `(placeholder_expr_id, replacement_rval)` substitution pair.
 ///
 /// # Returns
 /// Lowered argument pairs (`RVal::MissingArg` for empty slots).
@@ -149,13 +150,14 @@ fn lower_arg_list(
     module: &AstModule,
     interner: &SymbolInterner,
     arg_ids: &[ArgId],
+    ph_sub: Option<(ExprId, &RVal)>,
 ) -> RookResult<Vec<(Option<String>, RVal)>> {
     let mut out = Vec::with_capacity(arg_ids.len());
     for &aid in arg_ids {
         let ArgNode { label, value, .. } = *module.arena.arg(aid)?;
         let tag = resolve_arg_label(label, interner)?;
         let val = match value {
-            Some(eid) => lower_expr(module, interner, eid)?,
+            Some(eid) => lower_expr_with_sub(module, interner, eid, ph_sub)?,
             None => RVal::MissingArg,
         };
         out.push((tag, val));
@@ -163,13 +165,67 @@ fn lower_arg_list(
     Ok(out)
 }
 
-/// Desugars R 4.1+ native pipe `lhs |> rhs` by substituting `_` or prepending `lhs`.
+/// Finds the root `_` [`ExprId`] if `rhs_id` is an R 4.3-4.6 extraction chain (`_$col`, `_@prop`,
+/// `_[i]`, `_[[i]]`, `_$fn(...)`).
+///
+/// # Arguments
+/// * `module` - Parsed [`AstModule`].
+/// * `rhs_id` - Candidate pipe RHS [`ExprId`].
+///
+/// # Returns
+/// `Some(placeholder_id)` when `rhs_id` is an extraction chain rooted at `_`, else `None`.
+#[must_use]
+fn find_pipe_head_placeholder(module: &AstModule, rhs_id: ExprId) -> Option<ExprId> {
+    let mut cur = rhs_id;
+    let mut saw_extraction = false;
+    while let Some(node) = module.arena.expr_slice().get(cur.zero_index()) {
+        match &node.kind {
+            ExprKind::Member { base, .. } | ExprKind::Subset { base, .. } => {
+                saw_extraction = true;
+                cur = *base;
+            }
+            ExprKind::Call { callee, .. } => {
+                cur = *callee;
+            }
+            ExprKind::Placeholder if saw_extraction => return Some(cur),
+            ExprKind::Null
+            | ExprKind::Logical(_)
+            | ExprKind::Integer(_)
+            | ExprKind::Double(_)
+            | ExprKind::ComplexImag(_)
+            | ExprKind::NaComplex
+            | ExprKind::NaCharacter
+            | ExprKind::String(_)
+            | ExprKind::Ident { .. }
+            | ExprKind::Ellipsis
+            | ExprKind::DotDotN(_)
+            | ExprKind::Placeholder
+            | ExprKind::Unary { .. }
+            | ExprKind::Binary { .. }
+            | ExprKind::Pipe { .. }
+            | ExprKind::Assign { .. }
+            | ExprKind::Namespace { .. }
+            | ExprKind::Lambda { .. }
+            | ExprKind::Block { .. }
+            | ExprKind::If { .. }
+            | ExprKind::While { .. }
+            | ExprKind::Repeat { .. }
+            | ExprKind::For { .. }
+            | ExprKind::Break
+            | ExprKind::Next => return None,
+        }
+    }
+    None
+}
+
+/// Desugars R 4.1-4.6 native pipe `lhs |> rhs` by substituting `_` (in an extraction head or
+/// named call argument) or prepending `lhs` to `rhs`.
 ///
 /// # Arguments
 /// * `module` - Parsed [`AstModule`].
 /// * `interner` - [`SymbolInterner`].
 /// * `lhs` - Piped left-hand [`ExprId`].
-/// * `rhs` - Validated right-hand call [`ExprId`].
+/// * `rhs` - Validated right-hand call or extraction [`ExprId`].
 ///
 /// # Returns
 /// Desugared [`RVal::Call`].
@@ -183,6 +239,9 @@ fn lower_pipe_expr(
     rhs: ExprId,
 ) -> RookResult<RVal> {
     let lhs_val = lower_expr(module, interner, lhs)?;
+    if let Some(head_ph) = find_pipe_head_placeholder(module, rhs) {
+        return lower_expr_with_sub(module, interner, rhs, Some((head_ph, &lhs_val)));
+    }
     let rhs_node = module.arena.expr(rhs)?;
     if let ExprKind::Call { callee, args } = &rhs_node.kind {
         let head = lower_expr(module, interner, *callee)?;
@@ -223,12 +282,39 @@ fn lower_pipe_expr(
 ///
 /// # Errors
 /// Propagates arena or symbol lookup errors.
-#[allow(clippy::too_many_lines)]
 pub fn lower_expr(
     module: &AstModule,
     interner: &SymbolInterner,
     expr_id: ExprId,
 ) -> RookResult<RVal> {
+    lower_expr_with_sub(module, interner, expr_id, None)
+}
+
+/// Lowers `expr_id` into [`RVal`], optionally replacing a specific pipe-head `_` [`ExprId`].
+///
+/// # Arguments
+/// * `module` - Parsed [`AstModule`].
+/// * `interner` - [`SymbolInterner`].
+/// * `expr_id` - Expression handle.
+/// * `ph_sub` - Optional `(placeholder_expr_id, replacement_rval)` pair.
+///
+/// # Returns
+/// Homoiconic [`RVal`].
+///
+/// # Errors
+/// Propagates arena or symbol lookup errors.
+#[allow(clippy::too_many_lines)]
+fn lower_expr_with_sub(
+    module: &AstModule,
+    interner: &SymbolInterner,
+    expr_id: ExprId,
+    ph_sub: Option<(ExprId, &RVal)>,
+) -> RookResult<RVal> {
+    if let Some((target_ph, sub_val)) = ph_sub
+        && expr_id == target_ph
+    {
+        return Ok(sub_val.clone());
+    }
     let node = module.arena.expr(expr_id)?;
     match &node.kind {
         ExprKind::Null => Ok(RVal::Null),
@@ -300,14 +386,14 @@ pub fn lower_expr(
             Ok(RVal::make_call(
                 RVal::Symbol(kind.as_str().to_owned()),
                 vec![
-                    (None, lower_expr(module, interner, *base)?),
+                    (None, lower_expr_with_sub(module, interner, *base, ph_sub)?),
                     (None, RVal::Symbol(mem_s)),
                 ],
             ))
         }
         ExprKind::Call { callee, args } => {
-            let head = lower_expr(module, interner, *callee)?;
-            let arg_list = lower_arg_list(module, interner, args)?;
+            let head = lower_expr_with_sub(module, interner, *callee, ph_sub)?;
+            let arg_list = lower_arg_list(module, interner, args, ph_sub)?;
             Ok(RVal::make_call(head, arg_list))
         }
         ExprKind::Subset { base, kind, args } => {
@@ -316,8 +402,8 @@ pub fn lower_expr(
                 SubsetKind::Double => "[[",
             };
             let mut full_args = Vec::with_capacity(args.len().saturating_add(1));
-            full_args.push((None, lower_expr(module, interner, *base)?));
-            full_args.extend(lower_arg_list(module, interner, args)?);
+            full_args.push((None, lower_expr_with_sub(module, interner, *base, ph_sub)?));
+            full_args.extend(lower_arg_list(module, interner, args, ph_sub)?);
             Ok(RVal::make_call(RVal::Symbol(op.to_owned()), full_args))
         }
         ExprKind::Lambda { params, body, .. } => {

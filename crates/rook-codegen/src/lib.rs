@@ -42,7 +42,10 @@ pub use aot::{
 pub use context::{
     CodegenContext, HostArch, HostOs, MlirDialect, OptLevel, TargetConfig, codegen_err,
 };
-pub use jit::{JitCompiledModule, JitEngine, JitExecOutcome, RuntimeSymbol};
+pub use jit::{
+    CompiledJitKernel, JitCompiledModule, JitEngine, JitExecOutcome, JitExecutionPort,
+    JitKernelBridge, JitKernelKind, JitReduceOp, PureRustWasmJitBackend, RuntimeSymbol,
+};
 pub use llvm_ir::{format_extern_sexp_abi_call, translate_mlir_to_llvm_ir};
 pub use mlir::{
     ElementalKernelOp, MlirBlock, MlirElemTy, MlirFunc, MlirInst, MlirModule, MlirOp, MlirType,

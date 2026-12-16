@@ -690,3 +690,301 @@ fn wasm_module_handle_and_wit_error_variants_cover_all_arms() -> RookResult<()> 
     }
     verify_error_batch(&unhinted_batch, &mock)
 }
+
+/// Verifies all R 4.6 language, tabular, statistical, connection, package, FFI, graphics, and tooling variants (`E1001`..`E1604`).
+#[test]
+#[allow(clippy::too_many_lines)]
+fn r46_toolchain_expansion_error_variants_cover_all_arms() -> RookResult<()> {
+    let f1 = FileId::MIN;
+    let span = Span::try_new(f1, BytePos::new(0), BytePos::new(4))?;
+    let mock = MockSource {
+        file: f1,
+        name: "r46.R",
+        text: "x |> _$col",
+    };
+
+    let spanned_hinted = vec![
+        (
+            RookError::PipeExtractionInvalid {
+                reason: "bare '_' on pipe RHS".into(),
+                span,
+            },
+            "E1001",
+            false,
+        ),
+        (
+            RookError::StrictR46AntiPattern {
+                rule: "ColonLengthHazard",
+                message: "prefer seq_along(x) over 1:length(x)".into(),
+                span,
+            },
+            "E1003",
+            false,
+        ),
+    ];
+    for (err, _, _) in &spanned_hinted {
+        ensure(err.hint().is_some(), "E1001 and E1003 carry hints")?;
+        ensure(
+            err.labels().len() == 1,
+            "E1001 and E1003 carry primary span",
+        )?;
+    }
+    verify_error_batch(&spanned_hinted, &mock)?;
+
+    let opt_spanned = vec![
+        (
+            RookError::DeclareConstraintMismatch {
+                target: "x".into(),
+                detail: "expected double, got character".into(),
+                span: Some(span),
+            },
+            "E1002",
+            false,
+        ),
+        (
+            RookError::TailcallNonCallable {
+                actual_type: "integer".into(),
+                span: Some(span),
+            },
+            "E1004",
+            false,
+        ),
+    ];
+    for (err, _, _) in &opt_spanned {
+        ensure(err.hint().is_none(), "E1002/E1004 unhinted")?;
+        ensure(err.labels().len() == 1, "Some(span) produces 1 label")?;
+    }
+    verify_error_batch(&opt_spanned, &mock)?;
+
+    let unspanned_batch = vec![
+        (
+            RookError::DeclareConstraintMismatch {
+                target: "x".into(),
+                detail: "contains NA".into(),
+                span: None,
+            },
+            "E1002",
+            false,
+        ),
+        (
+            RookError::TailcallNonCallable {
+                actual_type: "NULL".into(),
+                span: None,
+            },
+            "E1004",
+            false,
+        ),
+        (
+            RookError::DataFrameRowLengthMismatch {
+                expected_rows: 3,
+                column: "y".into(),
+                actual_rows: 2,
+            },
+            "E1101",
+            false,
+        ),
+        (
+            RookError::TemporalParseInvalid {
+                domain: "Date",
+                input: "not-a-date".into(),
+            },
+            "E1102",
+            false,
+        ),
+        (
+            RookError::EncodingConversionFailed {
+                from_enc: "UTF-8".into(),
+                to_enc: "ASCII".into(),
+                detail: "non-ASCII byte at 0".into(),
+            },
+            "E1103",
+            false,
+        ),
+        (
+            RookError::RegexPatternInvalid {
+                engine: "PCRE",
+                pattern: "[unclosed".into(),
+                reason: "missing ']'".into(),
+            },
+            "E1104",
+            false,
+        ),
+        (
+            RookError::InvalidRngSeedState {
+                reason: "seed length must be >= 3".into(),
+            },
+            "E1201",
+            false,
+        ),
+        (
+            RookError::DistributionDomainError {
+                distribution: "norm",
+                detail: "sd < 0".into(),
+            },
+            "E1202",
+            false,
+        ),
+        (
+            RookError::OptimizerNonConvergence {
+                method: "uniroot",
+                iterations: 1000,
+                detail: "opposite signs required".into(),
+            },
+            "E1203",
+            false,
+        ),
+        (
+            RookError::SingularModelMatrix {
+                model: "lm.fit",
+                rank: 1,
+                columns: 2,
+            },
+            "E1204",
+            false,
+        ),
+        (
+            RookError::ConnectionClosedOrInvalid {
+                raw_handle: 7,
+                reason: "closed",
+            },
+            "E1301",
+            false,
+        ),
+        (
+            RookError::ConnectionModeViolation {
+                operation: "write",
+                mode: "r".into(),
+            },
+            "E1302",
+            false,
+        ),
+        (
+            RookError::CsvMalformedRecord {
+                line: 42,
+                detail: "unterminated quote".into(),
+            },
+            "E1303",
+            false,
+        ),
+        (
+            RookError::RdsFormatCorrupt {
+                offset: 16,
+                reason: "bad magic".into(),
+            },
+            "E1304",
+            false,
+        ),
+        (
+            RookError::RdsUnsupportedVersion { version: 99 },
+            "E1305",
+            false,
+        ),
+        (
+            RookError::PackageNotFound {
+                package: "nonexistent".into(),
+            },
+            "E1401",
+            false,
+        ),
+        (
+            RookError::NamespaceExportMissing {
+                package: "stats".into(),
+                symbol: "secret".into(),
+            },
+            "E1402",
+            false,
+        ),
+        (
+            RookError::NamespaceCycleDetected {
+                cycle_path: "a -> b -> a".into(),
+            },
+            "E1403",
+            false,
+        ),
+        (
+            RookError::NamespaceSealedMutation {
+                target: "base".into(),
+            },
+            "E1404",
+            false,
+        ),
+        (
+            RookError::FfiStaleOrInvalidHandle {
+                raw_handle: 0,
+                reason: "zero",
+            },
+            "E1405",
+            false,
+        ),
+        (
+            RookError::DynLibLoadFailed {
+                library: "ext.so".into(),
+                detail: "file not found".into(),
+            },
+            "E1406",
+            false,
+        ),
+        (
+            RookError::NoActiveGraphicsDevice { operation: "lines" },
+            "E1501",
+            false,
+        ),
+        (
+            RookError::GraphicsViewportInvalid {
+                detail: "width <= 0".into(),
+            },
+            "E1502",
+            false,
+        ),
+        (
+            RookError::SparseDimensionMismatch {
+                detail: "non-monotonic column pointers".into(),
+            },
+            "E1503",
+            false,
+        ),
+        (
+            RookError::ParallelWorkerFault {
+                worker_id: 2,
+                message: "task error".into(),
+            },
+            "E1504",
+            false,
+        ),
+        (
+            RookError::DebuggerCommandInvalid {
+                command: "xyz".into(),
+            },
+            "E1601",
+            false,
+        ),
+        (
+            RookError::ProfilerAlreadyActive {
+                detail: "already sampling".into(),
+            },
+            "E1602",
+            false,
+        ),
+        (
+            RookError::RdSyntaxInvalid {
+                source_name: "lm.Rd".into(),
+                line: 10,
+                reason: "unclosed \\arguments".into(),
+            },
+            "E1603",
+            false,
+        ),
+        (
+            RookError::LspProtocolError {
+                message: "missing Content-Length".into(),
+            },
+            "E1604",
+            false,
+        ),
+    ];
+    for (err, _, _) in &unspanned_batch {
+        ensure(err.hint().is_none(), "unhinted E1xxx returns None")?;
+        ensure(err.labels().is_empty(), "unspanned E1xxx has 0 labels")?;
+    }
+    verify_error_batch(&unspanned_batch, &mock)
+}

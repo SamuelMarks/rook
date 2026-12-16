@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+[package]
+name = "rook-ext-sdk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+readme = "../../README.md"
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Safe Rust extension SDK and embedded C23 rook_ext.h / rook_compat_api.h headers for building zero-copy native R 4.6 packages on Rook."
+
+[dependencies]
+rook-core.workspace = true
+rook-error.workspace = true
+rook-rt.workspace = true
+
+[dev-dependencies]
+rook-eval.workspace = true
+
+[lints]
+workspace = true

@@ -344,6 +344,13 @@ export declare class RookSession {
   freeValue(valueId: number): void;
 
   /**
+   * Drains the latest binary `RKCV\x01` Canvas2D scene command stream produced by `wasmCanvasDevice()`.
+   *
+   * @returns Raw `RKCV\x01` frame packet (`empty` when no canvas device frames exist).
+   */
+  takeCanvasStream(): Uint8Array;
+
+  /**
    * Returns the estimated live heap byte footprint of this session.
    *
    * @returns Estimated heap usage in bytes.
@@ -453,3 +460,28 @@ export declare class RookWorkerClient {
    */
   dispose(): Promise<boolean>;
 }
+
+/**
+ * Decoded frame summary returned by `replayCanvasStream`.
+ */
+export interface RookCanvasFrameSummary {
+  /** Frame width in `PostScript` points. */
+  readonly widthPt: number;
+  /** Frame height in `PostScript` points. */
+  readonly heightPt: number;
+  /** Number of replayed `RKCV\x01` drawing commands. */
+  readonly commandCount: number;
+}
+
+/**
+ * Replays a binary `RKCV\x01` scene stream emitted by `wasmCanvasDevice()` onto an HTML5
+ * `<canvas>` / `OffscreenCanvas` 2D rendering context.
+ *
+ * @param packetBytes - Binary `RKCV\x01` frame returned by `session.takeCanvasStream()`.
+ * @param ctx2d - Target 2D rendering context.
+ * @returns Decoded `RookCanvasFrameSummary`.
+ */
+export declare function replayCanvasStream(
+  packetBytes: Uint8Array,
+  ctx2d: unknown,
+): RookCanvasFrameSummary;

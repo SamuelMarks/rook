@@ -5,6 +5,7 @@
 //! `UnverifiedIr` -> `VerifiedIr`) and models R's saturating reference-count ownership
 //! transitions (`RefState::{Unique, Shared, Immutable}`).
 
+use crate::ids::{ConnectionId, ExportTableId, NamespaceId, PackageId};
 use core::fmt;
 use core::marker::PhantomData;
 use core::num::NonZeroU32;
@@ -206,5 +207,196 @@ impl fmt::Display for RefState {
             Self::Shared(n) => write!(f, "shared({})", n.get()),
             Self::Immutable => f.write_str("immutable"),
         }
+    }
+}
+
+/// Zero-sized typestate marker for a closed R connection handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ClosedConn;
+
+/// Zero-sized typestate marker for a read-capable R connection handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ReadableConn;
+
+/// Zero-sized typestate marker for a write-capable R connection handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WritableConn;
+
+/// Zero-sized typestate marker for a bidirectional read/write R connection handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ReadWriteConn;
+
+/// Compile-time typestate wrapper binding a generational [`ConnectionId`] to its open/closed `Mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TypedConn<Mode> {
+    /// Underlying generational connection identifier.
+    id: ConnectionId,
+    /// Zero-sized phantom mode invariant.
+    marker: PhantomData<fn() -> Mode>,
+}
+
+impl TypedConn<ClosedConn> {
+    /// Wraps `id` in the initial [`ClosedConn`] typestate.
+    ///
+    /// # Arguments
+    /// * `id` - Generational [`ConnectionId`].
+    ///
+    /// # Returns
+    /// Closed connection handle `TypedConn<ClosedConn>`.
+    #[must_use]
+    pub const fn new_closed(id: ConnectionId) -> Self {
+        Self {
+            id,
+            marker: PhantomData,
+        }
+    }
+
+    /// Transitions a closed connection handle into [`ReadableConn`].
+    ///
+    /// # Returns
+    /// `TypedConn<ReadableConn>` preserving the underlying [`ConnectionId`].
+    #[must_use]
+    pub const fn open_read(self) -> TypedConn<ReadableConn> {
+        TypedConn {
+            id: self.id,
+            marker: PhantomData,
+        }
+    }
+
+    /// Transitions a closed connection handle into [`WritableConn`].
+    ///
+    /// # Returns
+    /// `TypedConn<WritableConn>` preserving the underlying [`ConnectionId`].
+    #[must_use]
+    pub const fn open_write(self) -> TypedConn<WritableConn> {
+        TypedConn {
+            id: self.id,
+            marker: PhantomData,
+        }
+    }
+
+    /// Transitions a closed connection handle into [`ReadWriteConn`].
+    ///
+    /// # Returns
+    /// `TypedConn<ReadWriteConn>` preserving the underlying [`ConnectionId`].
+    #[must_use]
+    pub const fn open_read_write(self) -> TypedConn<ReadWriteConn> {
+        TypedConn {
+            id: self.id,
+            marker: PhantomData,
+        }
+    }
+}
+
+impl<Mode> TypedConn<Mode> {
+    /// Returns the underlying generational [`ConnectionId`].
+    ///
+    /// # Returns
+    /// Copy of [`ConnectionId`].
+    #[must_use]
+    pub const fn id(&self) -> ConnectionId {
+        self.id
+    }
+
+    /// Transitions this connection back into [`ClosedConn`].
+    ///
+    /// # Returns
+    /// `TypedConn<ClosedConn>` preserving the underlying [`ConnectionId`].
+    #[must_use]
+    pub const fn close(self) -> TypedConn<ClosedConn> {
+        TypedConn {
+            id: self.id,
+            marker: PhantomData,
+        }
+    }
+}
+
+/// Zero-sized typestate marker for a loading, mutable R package namespace prior to sealing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct UnsealedNamespace;
+
+/// Zero-sized typestate marker for a sealed, immutable R package namespace after `.onLoad`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SealedNamespace;
+
+/// Compile-time typestate wrapper binding a [`NamespaceId`], [`PackageId`], and [`ExportTableId`]
+/// to its lifecycle `State` ([`UnsealedNamespace`] -> [`SealedNamespace`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct NamespaceUnit<State> {
+    /// Arena identifier of this namespace record.
+    namespace_id: NamespaceId,
+    /// Arena identifier of the owning package manifest.
+    package_id: PackageId,
+    /// Arena identifier of the namespace's export symbol table.
+    exports_id: ExportTableId,
+    /// Zero-sized phantom lifecycle marker.
+    marker: PhantomData<fn() -> State>,
+}
+
+impl NamespaceUnit<UnsealedNamespace> {
+    /// Constructs a new [`NamespaceUnit`] in the mutable [`UnsealedNamespace`] loading state.
+    ///
+    /// # Arguments
+    /// * `namespace_id` - Assigned [`NamespaceId`].
+    /// * `package_id` - Owning [`PackageId`].
+    /// * `exports_id` - Associated [`ExportTableId`].
+    ///
+    /// # Returns
+    /// Mutable loading `NamespaceUnit<UnsealedNamespace>`.
+    #[must_use]
+    pub const fn new_unsealed(
+        namespace_id: NamespaceId,
+        package_id: PackageId,
+        exports_id: ExportTableId,
+    ) -> Self {
+        Self {
+            namespace_id,
+            package_id,
+            exports_id,
+            marker: PhantomData,
+        }
+    }
+
+    /// Seals this namespace after `.onLoad` completes, transitioning into [`SealedNamespace`].
+    ///
+    /// # Returns
+    /// Sealed `NamespaceUnit<SealedNamespace>` preserving all arena handles.
+    #[must_use]
+    pub const fn seal(self) -> NamespaceUnit<SealedNamespace> {
+        NamespaceUnit {
+            namespace_id: self.namespace_id,
+            package_id: self.package_id,
+            exports_id: self.exports_id,
+            marker: PhantomData,
+        }
+    }
+}
+
+impl<State> NamespaceUnit<State> {
+    /// Returns the arena [`NamespaceId`] of this namespace unit.
+    ///
+    /// # Returns
+    /// Copy of [`NamespaceId`].
+    #[must_use]
+    pub const fn namespace_id(&self) -> NamespaceId {
+        self.namespace_id
+    }
+
+    /// Returns the arena [`PackageId`] of this namespace unit.
+    ///
+    /// # Returns
+    /// Copy of [`PackageId`].
+    #[must_use]
+    pub const fn package_id(&self) -> PackageId {
+        self.package_id
+    }
+
+    /// Returns the arena [`ExportTableId`] of this namespace unit.
+    ///
+    /// # Returns
+    /// Copy of [`ExportTableId`].
+    #[must_use]
+    pub const fn exports_id(&self) -> ExportTableId {
+        self.exports_id
     }
 }

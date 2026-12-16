@@ -120,12 +120,65 @@ fn is_valid_replacement_callee(arena: &AstArena, callee_id: ExprId) -> RookResul
     ))
 }
 
-/// Validates R 4.1+ native pipe (`|>`) right-hand side call and `_` placeholder rules.
+/// Extracts the root `_` [`ExprId`] if `rhs_id` is an R 4.3-4.6 extraction chain (`_$a`, `_@s`,
+/// `_[i]`, `_[[i]]`, `_$f(...)`) containing at least one `$`/`@`/`[`/`[[` step rooted at `_`.
+///
+/// # Arguments
+/// * `arena` - [`AstArena`] owning `rhs_id`.
+/// * `rhs_id` - Candidate pipe right-hand side [`ExprId`].
+///
+/// # Returns
+/// `Some(placeholder_id)` when `rhs_id` is an extraction chain rooted at `_`, else `None`.
+#[must_use]
+fn extract_pipe_head_placeholder(arena: &AstArena, rhs_id: ExprId) -> Option<ExprId> {
+    let mut cur = rhs_id;
+    let mut saw_extraction = false;
+    while let Some(node) = arena.expr_slice().get(cur.zero_index()) {
+        match &node.kind {
+            ExprKind::Member { base, .. } | ExprKind::Subset { base, .. } => {
+                saw_extraction = true;
+                cur = *base;
+            }
+            ExprKind::Call { callee, .. } => {
+                cur = *callee;
+            }
+            ExprKind::Placeholder if saw_extraction => return Some(cur),
+            ExprKind::Null
+            | ExprKind::Logical(_)
+            | ExprKind::Integer(_)
+            | ExprKind::Double(_)
+            | ExprKind::ComplexImag(_)
+            | ExprKind::NaComplex
+            | ExprKind::NaCharacter
+            | ExprKind::String(_)
+            | ExprKind::Ident { .. }
+            | ExprKind::Ellipsis
+            | ExprKind::DotDotN(_)
+            | ExprKind::Placeholder
+            | ExprKind::Unary { .. }
+            | ExprKind::Binary { .. }
+            | ExprKind::Pipe { .. }
+            | ExprKind::Assign { .. }
+            | ExprKind::Namespace { .. }
+            | ExprKind::Lambda { .. }
+            | ExprKind::Block { .. }
+            | ExprKind::If { .. }
+            | ExprKind::While { .. }
+            | ExprKind::Repeat { .. }
+            | ExprKind::For { .. }
+            | ExprKind::Break
+            | ExprKind::Next => return None,
+        }
+    }
+    None
+}
+
+/// Validates R 4.1-4.6 native pipe (`|>`) right-hand side call, `_` placeholder, and extraction rules.
 ///
 /// Enforces:
-/// 1. `rhs` must be an unparenthesized [`ExprKind::Call`].
-/// 2. At most one top-level argument in `rhs` may be [`ExprKind::Placeholder`] (`_`).
-/// 3. Any top-level `_` argument must carry an explicit `Ident` or `String` tag (`a = _`).
+/// 1. `rhs` must not be parenthesized.
+/// 2. `rhs` must be either an extraction chain (`$`, `@`, `[`, `[[`) rooted at `_` (`x |> _$col`),
+///    or an [`ExprKind::Call`] with at most one top-level named `_` argument (`a = _`).
 ///
 /// # Arguments
 /// * `arena` - [`AstArena`] owning `rhs`.
@@ -133,10 +186,10 @@ fn is_valid_replacement_callee(arena: &AstArena, callee_id: ExprId) -> RookResul
 /// * `rhs` - Parsed right-hand side of `|>`.
 ///
 /// # Returns
-/// `Ok(())` when `rhs` satisfies all R 4.1+ native pipe invariants.
+/// `Ok(())` when `rhs` satisfies all R 4.1-4.6 native pipe invariants.
 ///
 /// # Errors
-/// Returns [`RookError::ParserUnexpectedToken`] on non-call RHS or invalid `_` usage,
+/// Returns [`RookError::ParserUnexpectedToken`] on invalid RHS or invalid `_` usage,
 /// or [`RookError::Ir`] on invalid handles.
 pub fn validate_pipe_rhs(
     arena: &AstArena,
@@ -147,14 +200,19 @@ pub fn validate_pipe_rhs(
     if rhs.parenthesized {
         return Err(RookError::ParserUnexpectedToken {
             found: "parenthesized expression".to_owned(),
-            expected: "unparenthesized function call on right-hand side of '|>'".to_owned(),
+            expected: "unparenthesized function call or '_' extraction on right-hand side of '|>'"
+                .to_owned(),
             span: rhs_node.span,
         });
+    }
+    if let Some(head_ph) = extract_pipe_head_placeholder(arena, rhs.id) {
+        let _ = valid_placeholders.insert(head_ph);
+        return Ok(());
     }
     let ExprKind::Call { args, .. } = &rhs_node.kind else {
         return Err(RookError::ParserUnexpectedToken {
             found: "non-call expression".to_owned(),
-            expected: "function call on right-hand side of '|>'".to_owned(),
+            expected: "function call or '_' extraction on right-hand side of '|>'".to_owned(),
             span: rhs_node.span,
         });
     };

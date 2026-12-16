@@ -103,6 +103,68 @@ pub enum DiagnosticCode {
     WasmRuntimeExecFailed,
     /// `E0910`: `WIT` interface or `TypeScript`/`JSDoc` host SDK contract verification failed.
     WitContractViolation,
+    /// `E1001`: R 4.3-4.6 native pipe (`|>`) RHS extraction chain was malformed.
+    PipeExtractionInvalid,
+    /// `E1002`: Runtime or static `declare(...)` type/shape/`no_na` contract was violated.
+    DeclareConstraintMismatch,
+    /// `E1003`: R 4.6 best-practice static lint (`--strict-r46`) flagged an anti-pattern.
+    StrictR46AntiPattern,
+    /// `E1004`: `Tailcall(FUN, ...)` received a non-callable first argument.
+    TailcallNonCallable,
+    /// `E1101`: `data.frame` column lengths were incompatible for recycling.
+    DataFrameRowLengthMismatch,
+    /// `E1102`: `Date`, `POSIXct`, or `POSIXlt` timestamp string failed parsing.
+    TemporalParseInvalid,
+    /// `E1103`: Character encoding validation or `iconv` transcoding failed.
+    EncodingConversionFailed,
+    /// `E1104`: Regular expression pattern failed compilation or execution.
+    RegexPatternInvalid,
+    /// `E1201`: `.Random.seed` vector or `RNGkind` state was malformed.
+    InvalidRngSeedState,
+    /// `E1202`: Probability distribution parameter or quantile fell outside valid domain.
+    DistributionDomainError,
+    /// `E1203`: Numerical root-finder, quadrature, or optimizer failed to converge.
+    OptimizerNonConvergence,
+    /// `E1204`: Design or model matrix was rank-deficient or singular without pivoting support.
+    SingularModelMatrix,
+    /// `E1301`: Referenced `ConnectionId` was closed, stale, or unregistered.
+    ConnectionClosedOrInvalid,
+    /// `E1302`: Read/write/seek operation violated the connection's open mode.
+    ConnectionModeViolation,
+    /// `E1303`: Delimited `CSV` / tabular stream contained a malformed quoted record or field count.
+    CsvMalformedRecord,
+    /// `E1304`: `RDS` / `RData` serialized stream header, tag, or payload was corrupt.
+    RdsFormatCorrupt,
+    /// `E1305`: `RDS` stream requested an unsupported serialization format version.
+    RdsUnsupportedVersion,
+    /// `E1401`: Requested R package could not be located in any configured library path.
+    PackageNotFound,
+    /// `E1402`: Symbol was not exported by the target package `NAMESPACE`.
+    NamespaceExportMissing,
+    /// `E1403`: Circular `NAMESPACE` import dependency cycle was detected.
+    NamespaceCycleDetected,
+    /// `E1404`: Attempted to mutate or add a binding inside a sealed namespace or locked environment.
+    NamespaceSealedMutation,
+    /// `E1405`: Foreign `C23` extension passed a zero, stale, or out-of-scope `FfiHandleId`.
+    FfiStaleOrInvalidHandle,
+    /// `E1406`: Shared library loading (`dyn.load`) or symbol lookup failed.
+    DynLibLoadFailed,
+    /// `E1501`: Plotting operation required an active graphics device when none was open.
+    NoActiveGraphicsDevice,
+    /// `E1502`: `grid` or base graphics viewport dimensions or coordinates were non-finite/invalid.
+    GraphicsViewportInvalid,
+    /// `E1503`: Compressed sparse column (`dgCMatrix`) dimensions or index pointers were invalid.
+    SparseDimensionMismatch,
+    /// `E1504`: Multi-core `parallel` worker task failed during execution or marshaling.
+    ParallelWorkerFault,
+    /// `E1601`: Interactive `browser()` step debugger received an unrecognized command.
+    DebuggerCommandInvalid,
+    /// `E1602`: `Rprof` profiler start/stop lifecycle state transition was invalid.
+    ProfilerAlreadyActive,
+    /// `E1603`: `.Rd` documentation source contained unbalanced braces or malformed macro tags.
+    RdSyntaxInvalid,
+    /// `E1604`: Language Server Protocol (`rook lsp`) framing or JSON-RPC request was malformed.
+    LspProtocolError,
 }
 
 impl DiagnosticCode {
@@ -160,6 +222,37 @@ impl DiagnosticCode {
             Self::WasmUnsupportedOperation => "E0908",
             Self::WasmRuntimeExecFailed => "E0909",
             Self::WitContractViolation => "E0910",
+            Self::PipeExtractionInvalid => "E1001",
+            Self::DeclareConstraintMismatch => "E1002",
+            Self::StrictR46AntiPattern => "E1003",
+            Self::TailcallNonCallable => "E1004",
+            Self::DataFrameRowLengthMismatch => "E1101",
+            Self::TemporalParseInvalid => "E1102",
+            Self::EncodingConversionFailed => "E1103",
+            Self::RegexPatternInvalid => "E1104",
+            Self::InvalidRngSeedState => "E1201",
+            Self::DistributionDomainError => "E1202",
+            Self::OptimizerNonConvergence => "E1203",
+            Self::SingularModelMatrix => "E1204",
+            Self::ConnectionClosedOrInvalid => "E1301",
+            Self::ConnectionModeViolation => "E1302",
+            Self::CsvMalformedRecord => "E1303",
+            Self::RdsFormatCorrupt => "E1304",
+            Self::RdsUnsupportedVersion => "E1305",
+            Self::PackageNotFound => "E1401",
+            Self::NamespaceExportMissing => "E1402",
+            Self::NamespaceCycleDetected => "E1403",
+            Self::NamespaceSealedMutation => "E1404",
+            Self::FfiStaleOrInvalidHandle => "E1405",
+            Self::DynLibLoadFailed => "E1406",
+            Self::NoActiveGraphicsDevice => "E1501",
+            Self::GraphicsViewportInvalid => "E1502",
+            Self::SparseDimensionMismatch => "E1503",
+            Self::ParallelWorkerFault => "E1504",
+            Self::DebuggerCommandInvalid => "E1601",
+            Self::ProfilerAlreadyActive => "E1602",
+            Self::RdSyntaxInvalid => "E1603",
+            Self::LspProtocolError => "E1604",
         }
     }
 }

@@ -385,7 +385,8 @@ fn coercions_predicates_and_attributes_cover_all_branches() -> RookResult<()> {
     assert_r_err("as.complex(list(1))")?;
     assert_r_err("as.symbol('')")?;
     assert_r_err("as.call(list())")?;
-    assert_r_err("as.environment(1L)")?;
+    assert_r_err("as.environment(TRUE)")?;
+    assert_r_err("as.environment(999L)")?;
     assert_r_err("integer(-1L)")?;
     assert_r_err("integer(NA_integer_)")?;
     assert_r_err("is.finite(list(1))")?;
@@ -801,9 +802,9 @@ fn builtins_ext_arrays_oop_and_vm_cover_all_branches() -> RookResult<()> {
         "Recall()",
         "sys.frame(99L)",
         "new.env(parent = 1L)",
-        "ls(envir = 1L)",
+        "ls(envir = TRUE)",
         "get('no_such_var_xyz')",
-        "get('x', envir = 1L)",
+        "get('x', envir = TRUE)",
         "new('NoSuchS4Class')",
         "setClass('C1', slots = c(a = 'numeric')); new('C1', bad = 1.0)",
         "setClass('C2', slots = c(a = 'numeric')); new('C2', a = 'wrong')",
@@ -1208,12 +1209,41 @@ fn lower_ast_dangling_handles_and_symbol_errors_cover_all_regions() -> RookResul
             last_token: 0,
         })?);
     }
+    let ph_only = arena.alloc_expr(ExprNode {
+        kind: ExprKind::Placeholder,
+        span: sp,
+        first_token: 0,
+        last_token: 0,
+    })?;
+    let ok_pipe_bare_ph = arena.alloc_expr(ExprNode {
+        kind: ExprKind::Pipe {
+            lhs: ok_expr,
+            rhs: ph_only,
+        },
+        span: sp,
+        first_token: 0,
+        last_token: 0,
+    })?;
+    let ok_pipe_non_call = arena.alloc_expr(ExprNode {
+        kind: ExprKind::Pipe {
+            lhs: ok_expr,
+            rhs: ok_expr,
+        },
+        span: sp,
+        first_token: 0,
+        last_token: 0,
+    })?;
     let module = AstModule {
         file: FileId::MIN,
         tokens: Vec::new(),
         arena,
         top_stmts: Vec::new(),
     };
+    ensure(
+        lower_expr(&module, &interner, ok_pipe_non_call).is_ok()
+            && lower_expr(&module, &interner, ok_pipe_bare_ph).is_ok(),
+        "non-call pipe rhs fallback lowers cleanly",
+    )?;
     for eid in case_ids {
         ensure(
             lower_expr(&module, &interner, eid).is_err(),
@@ -1300,7 +1330,7 @@ fn astro_compact_seq_and_warning_unwinds_cover_all_error_regions() -> RookResult
         "c(list(1L), astro)",
         "as.raw(astro)",
         "as.raw(sum)",
-        "as.character(astro)",
+        "as.character(structure(astro, tag = 1L))",
         "as.character(sum)",
         "as.list(astro)",
         "as.symbol(sum)",
@@ -2082,7 +2112,7 @@ fn exhaust_all_remaining_eval_branches() -> RookResult<()> {
         invisible(order(c(NA_real_, NA_real_, 1.0)))
         invisible(paste0("a", sep = "-", NULL))
         invisible(paste())
-        invisible(sprintf("trail%", 1L))
+        invisible(tryCatch(sprintf("trail%", 1L), error = function(e) NULL))
         invisible(substring(text = "abcdef", first = 2L, last = 4L))
         invisible(aperm(matrix(1:4, 2L, 2L), c(2L, 1L)))
         invisible(do.call(sum, list(1L, 2L), envir = globalenv()))
@@ -2286,7 +2316,7 @@ fn exhaust_all_remaining_eval_branches() -> RookResult<()> {
         "Inf:1L",
         "1L:Inf",
         "1:1e20",
-        "1:(3e9)",
+        "1.5:(1e7)",
         "max(sum)",
         "range(sum)",
         "range(1L, sum)",
@@ -2691,6 +2721,8 @@ fn exhaust_all_remaining_eval_branches() -> RookResult<()> {
         call_expr: RVal::Null,
         on_exit: Vec::new(),
         s3_ctx: None,
+        s4_ctx: None,
+        srcref: None,
     });
     ensure(
         s.vm.dispatch_use_method("g_gl", None, Vm::GLOBAL_ENV)
@@ -3245,4 +3277,204 @@ fn phase3_radix_sort_order_hash_match_and_tabulate_cover_all_branches() -> RookR
             && gvm.resolve_promise_gen(pg1).is_some(),
         "ABA PromiseGenId stale generation rejected",
     )
+}
+
+/// Covers all R 4.3-4.6 evaluator features: pipe `_` extraction chains, lazy `%|%`, bounce-free
+/// `Tailcall`, runtime `declare`, `sort_by` (S3, vector, list, matrix, formula), and S7 `@` / `@<-`.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn r46_pipe_coalesce_tailcall_declare_sort_by_and_s7_cover_all_branches() -> RookResult<()> {
+    // 1. Pipe `_` extraction chains + non-ident call targets (`env$fn()`, `lst[[1L]]()`) + lazy `%|%`
+    let (_, out) = run_r(
+        r#"
+        rec <- list(items = list(c(10L, 20L), c(30L, 40L)), add1 = function(v, k) v + k)
+        p1 <- rec |> _$items[[2L]][1L]
+        p2 <- 5L |> rec$add1(7L)
+        p3 <- rec |> _$add1(100L, 1L)
+        s7_like <- structure(list(), class = "S7_object", prop = 99L)
+        p4 <- s7_like |> _@prop
+        c1 <- NULL %|% 77L
+        c2 <- 11L %|% stop("must not evaluate")
+        c3 <- do.call("%|%", list(NULL, 5L))
+        c4 <- do.call("%|%", list(3L, 5L))
+        c5 <- (function() {
+            `%|%` <- `+`
+            4L %|% 6L
+        })()
+        (function() {
+            declare <- isTRUE
+            declare(TRUE)
+        })()
+        print(c(p1, p2, p3, p4, c1, c2, c3, c4, c5))
+        "#,
+    )?;
+    ensure(
+        out.contains("30")
+            && out.contains("12")
+            && out.contains("101")
+            && out.contains("99")
+            && out.contains("77")
+            && out.contains("10"),
+        "pipe extraction chains and %|% produced expected values",
+    )?;
+
+    // 2. Bounce-free `Tailcall`: 8,000-step mutual recursion (> 5,000 max_recursion_depth!),
+    // Builtin target, character-name target, GC during TailCall unwind, and error branches.
+    let mut tc_sess = RSession::default();
+    tc_sess.vm.next_gc_threshold = 1;
+    let tc_val = tc_sess.eval_source(
+        FileId::MIN,
+        r#"
+        is_even_tc <- function(n) {
+            if (n == 0L) Tailcall(isTRUE, TRUE) else Tailcall(is_odd_tc, n - 1L)
+        }
+        is_odd_tc <- function(n) {
+            if (n == 0L) FALSE else Tailcall("is_even_tc", n - 1L)
+        }
+        c(is_even_tc(6000L), is_odd_tc(14L))
+        "#,
+    )?;
+    ensure(
+        format_rval_for_print(&tc_val.value).contains("TRUE FALSE"),
+        "Tailcall mutual recursion exceeded 5,000 stack limit in O(1) frames",
+    )?;
+    assert_r_err("stop('lhs_boom') %|% 1L")?;
+    assert_r_err("Tailcall(isTRUE, TRUE)")?;
+    assert_r_err("(function() Tailcall())()")?;
+    assert_r_err("(function() Tailcall(42L))()")?;
+    assert_r_err("(function() Tailcall(NA_character_))()")?;
+    assert_r_err("(function() Tailcall('no_such_fn_tc'))()")?;
+
+    // 3. `declare(...)` runtime validation across all constructors, lengths, `no_na`, and `E1002` errors
+    let (_, _) = run_r(
+        r#"
+        check_decl <- function() {
+            a <- 1.5
+            b <- c(1.0, 2.0)
+            c_i <- 1:3
+            d_l <- c(TRUE, FALSE)
+            e_s <- c("x", "y")
+            f_z <- 1+2i
+            g_r <- as.raw(c(1L, 2L))
+            h_lst <- list(1L, 2L)
+            declare(
+                1L,
+                pkg::type(a = double(1L)),
+                unknown_clause(a),
+                type(
+                    double(1L),
+                    "" = double(1L),
+                    a = 1L,
+                    a = pkg::double(1L),
+                    a = unknown_ctor(1L),
+                    unbound_var = double(1L),
+                    a = double(1L),
+                    b = numeric(2L),
+                    c_i = integer(),
+                    c_i = integer(c(1L, 2L)),
+                    c_i = integer(-1L),
+                    c_i = integer(stop("ignored_len_err")),
+                    c_i = integer(sum),
+                    d_l = logical(2L),
+                    e_s = character(2L),
+                    f_z = complex(1L),
+                    g_r = raw(2L),
+                    h_lst = list(2L)
+                ),
+                no_na(1L, unbound_var, h_lst, a, b, c_i, d_l, e_s, f_z, g_r)
+            )
+            do.call("declare", list())
+        }
+        check_decl()
+        "#,
+    )?;
+    for bad_decl in [
+        "(function() { x <- 1L; declare(type(x = double(1L))) })()",
+        "(function() { x <- c(1.0, 2.0); declare(type(x = double(1L))) })()",
+        "(function() { x <- c(TRUE, NA); declare(no_na(x)) })()",
+        "(function() { x <- c(1L, NA_integer_); declare(no_na(x)) })()",
+        "(function() { x <- c(1.0, NA_real_); declare(no_na(x)) })()",
+        "(function() { x <- c(1+0i, NA_complex_); declare(no_na(x)) })()",
+        "(function() { x <- c('a', NA_character_); declare(no_na(x)) })()",
+    ] {
+        assert_r_err(bad_decl)?;
+    }
+
+    // 4. `sort_by(x, y, ...)`: S3 method, vector, list, 2D matrix, formula with & without `.Environment`
+    let (_, sort_by_stdout) = run_r(
+        r#"
+        sort_by.custom_sb <- function(x, y, ...) "s3_sorted"
+        r_s3 <- sort_by(structure(1:3, class = "custom_sb"), 3:1)
+        r_s3_fall <- sort_by(structure(c(20L, 10L), class = "plain_no_sb"), c(2L, 1L))
+        setClass("SbS4", slots = c(a = "integer"))
+        r_vec <- sort_by(c(30L, 10L, 20L), c(3L, 1L, 2L), decreasing = TRUE, na.last = TRUE)
+        m2 <- matrix(c(30L, 10L, 20L, 300L, 100L, 200L), nrow = 3L, ncol = 2L)
+        r_mat <- sort_by(m2, c(3L, 1L, 2L))
+        df_l <- list(g = c(2L, 1L, 1L), v = c(10.0, 5.0, 9.0), "" = c(1L, 2L, 3L))
+        r_lst <- sort_by(c("a", "b", "c"), list(df_l$g, -df_l$v))
+        r_form1 <- sort_by(df_l, ~ g - v)
+        df_na_nm <- structure(list(c(2L, 1L), c(10L, 20L)), names = c(NA_character_, "k"))
+        r_form_na <- sort_by(df_na_nm, ~ +k + (base::c)(k))
+        ext_k <- c(3L, 1L, 2L)
+        bare_tilde <- call("~", quote(-ext_k + ext_k))
+        r_form2 <- sort_by(c(10L, 20L, 30L), bare_tilde)
+        unnamed_l <- list(10L, 20L)
+        r_form3 <- sort_by(unnamed_l, ~ c(2L, 1L))
+        r_warn <- tryCatch(sort_by(1:2, c(2+1i, 1+1i)), warning = function(w) "caught")
+        print(list(r_s3, r_s3_fall, r_vec, r_mat[, 1L], r_lst, r_form_na, r_form2, length(r_form3), r_warn))
+        "#,
+    )?;
+    ensure(
+        sort_by_stdout.contains("s3_sorted")
+            && sort_by_stdout.contains("30 20 10")
+            && sort_by_stdout.contains("10 20 30"),
+        "sort_by handled S3, vector, matrix, list, and formula keys",
+    )?;
+    assert_r_err("sort_by(1:3)")?;
+    assert_r_err("sort_by(1:3, expression(1L))")?;
+    assert_r_err("sort_by(1:2, quote(f(1L)))")?;
+    assert_r_err("sort_by(1:2, ~ no_such_col_sb)")?;
+    assert_r_err("sort_by(list(s = c('a', 'b')), ~ -s)")?;
+    assert_r_err("sort_by(sum, 1L)")?;
+    assert_r_err(
+        "setClass('SbS4Err', slots = c(a = 'integer')); sort_by(new('SbS4Err', a = 1L), 1L)",
+    )?;
+
+    // 5. S7 `@` and `@<-` dispatch (`@.<cls>`, `@<-.<cls>`, and built-in `S7_object` properties)
+    let (_, prop_stdout) = run_r(
+        r#"
+        `@.my_s7` <- function(object, name) paste0("got:", name)
+        `@<-.my_s7` <- function(object, name, value) {
+            attr(object, name) <- value + 100L
+            object
+        }
+        o_m <- structure(list(), class = "my_s7")
+        g1 <- o_m@alpha
+        o_m@alpha <- 23L
+        g2 <- attr(o_m, "alpha")
+        o_m2 <- `@<-`(o_m, "beta", 5L)
+        g3 <- attr(o_m2, "beta")
+
+        s7 <- structure(list(), class = c("Point", "S7_object"), x = 10L, y = 20L)
+        p_before <- s7@x
+        s7@x <- 45L
+        p_after <- s7@x
+        wrap_s7 <- list(s7)
+        wrap_s7[[1L]]@y <- 88L
+        p_nested <- wrap_s7[[1L]]@y
+        print(list(g1, g2, g3, p_before, p_after, p_nested))
+        "#,
+    )?;
+    ensure(
+        prop_stdout.contains("got:alpha")
+            && prop_stdout.contains("123")
+            && prop_stdout.contains("105")
+            && prop_stdout.contains("45")
+            && prop_stdout.contains("88"),
+        "S7 @ and @<- dispatched S3 methods and S7_object properties",
+    )?;
+    assert_r_err("structure(list(), class = 'S7_object')@missing_prop")?;
+    assert_r_err("structure(list(), class = 'plain_s3_no_at')@prop")?;
+    assert_r_err("`@<-`(1L, 'a', 2L)")?;
+    Ok(())
 }

@@ -111,6 +111,15 @@ fn numeric_rank(val: &RVal) -> Option<CoerceRank> {
         RVal::Null => Some(CoerceRank::Null),
         RVal::CompactSeq(_, crate::value::CompactSeqMode::Integer, _) => Some(CoerceRank::Integer),
         RVal::CompactSeq(_, crate::value::CompactSeqMode::Double, _) => Some(CoerceRank::Double),
+        RVal::AltRep(ab) => match ab.vec.elem_kind() {
+            rook_rt::VecElemKind::Logical => Some(CoerceRank::Logical),
+            rook_rt::VecElemKind::Int => Some(CoerceRank::Integer),
+            rook_rt::VecElemKind::Double => Some(CoerceRank::Double),
+            rook_rt::VecElemKind::Complex => Some(CoerceRank::Complex),
+            rook_rt::VecElemKind::Raw
+            | rook_rt::VecElemKind::Character
+            | rook_rt::VecElemKind::List => None,
+        },
         RVal::Atomic(vb) => match &vb.storage {
             AtomicStorage::Logical(_) => Some(CoerceRank::Logical),
             AtomicStorage::Integer(_) => Some(CoerceRank::Integer),
@@ -125,7 +134,9 @@ fn numeric_rank(val: &RVal) -> Option<CoerceRank> {
         | RVal::Closure(_)
         | RVal::Builtin(_)
         | RVal::Env(_)
-        | RVal::S4(_) => None,
+        | RVal::S4(_)
+        | RVal::ExternalPtr(_)
+        | RVal::WeakRef(_) => None,
     }
 }
 
@@ -1670,7 +1681,7 @@ pub fn eval_math_unary_owned(
     eval_math_unary(func, &arg, warns)
 }
 
-/// Evaluates a single real `f64` math intrinsic (`sqrt`, `abs`, `sign`, `sin`..`trunc`).
+/// Evaluates a single real `f64` math intrinsic (`sqrt`, `abs`, `sign`, `sin`..`trunc`, special math).
 ///
 /// # Arguments
 /// * `func` - Builtin math function name.
@@ -1698,6 +1709,23 @@ fn eval_scalar_f64_math(func: &str, x: f64) -> f64 {
         "asin" => x.asin(),
         "acos" => x.acos(),
         "atan" => x.atan(),
+        "cosh" => rook_rt::cosh_fn(x),
+        "sinh" => rook_rt::sinh_fn(x),
+        "tanh" => rook_rt::tanh_fn(x),
+        "acosh" => rook_rt::acosh_fn(x),
+        "asinh" => rook_rt::asinh_fn(x),
+        "atanh" => rook_rt::atanh_fn(x),
+        "cospi" => rook_rt::cospi_fn(x),
+        "sinpi" => rook_rt::sinpi_fn(x),
+        "tanpi" => rook_rt::tanpi_fn(x),
+        "gamma" => rook_rt::gamma_fn(x),
+        "lgamma" => rook_rt::lgamma_fn(x),
+        "digamma" => rook_rt::digamma_fn(x),
+        "trigamma" => rook_rt::trigamma_fn(x),
+        "factorial" => rook_rt::factorial_fn(x),
+        "lfactorial" => rook_rt::lfactorial_fn(x),
+        "erf" => rook_rt::erf_fn(x),
+        "erfc" => rook_rt::erfc_fn(x),
         "exp" => x.exp(),
         "expm1" => x.exp_m1(),
         "log" => x.ln(),
@@ -1920,6 +1948,16 @@ pub fn eval_sum(args: &[RVal], na_rm: bool, warns: &mut Vec<&'static str>) -> Ro
                     .saturating_mul(i128::from(seq.len))
                     / 2;
                 total = total.saturating_add(s);
+            } else if let RVal::AltRep(ab) = a
+                && let Some(fast_s) = ab.vec.backing.fast_sum_f64(na_rm)
+            {
+                if fast_s.is_na_or_nan() {
+                    return Ok(RVal::scalar_int(RInteger::NA));
+                }
+                let parsed = format!("{:.0}", fast_s.to_f64())
+                    .parse::<i128>()
+                    .unwrap_or(0);
+                total = total.saturating_add(parsed);
             } else {
                 for i in to_int_vec(a, warns).unwrap_or_default() {
                     if let Some(n) = i.to_finite_i32() {
@@ -1944,6 +1982,36 @@ pub fn eval_sum(args: &[RVal], na_rm: bool, warns: &mut Vec<&'static str>) -> Ro
         if let RVal::CompactSeq(seq, ..) = a {
             let s = seq.sum_f64();
             acc = RDouble::from_raw_bits(rook_rt_f64_add(acc.to_bits(), s.to_bits()));
+        } else if let RVal::AltRep(ab) = a {
+            if let Some(fast_s) = ab.vec.backing.fast_sum_f64(na_rm) {
+                if fast_s.is_na_or_nan() && !na_rm {
+                    return Ok(RVal::scalar_dbl(fast_s));
+                }
+                if !fast_s.is_na_or_nan() {
+                    acc = RDouble::from_raw_bits(rook_rt_f64_add(acc.to_bits(), fast_s.to_bits()));
+                }
+            } else {
+                let mut chunk = [RDouble::ZERO; 512];
+                let mut pos: u64 = 0;
+                let total_len = ab.vec.len();
+                while pos < total_len {
+                    let got = ab.vec.backing.extract_region_f64(pos, &mut chunk)?;
+                    if got == 0 {
+                        break;
+                    }
+                    for &d in chunk.iter().take(got) {
+                        if d.is_na_or_nan() {
+                            if !na_rm {
+                                return Ok(RVal::scalar_dbl(d));
+                            }
+                        } else {
+                            acc =
+                                RDouble::from_raw_bits(rook_rt_f64_add(acc.to_bits(), d.to_bits()));
+                        }
+                    }
+                    pos = pos.saturating_add(u64::try_from(got).unwrap_or(0));
+                }
+            }
         } else {
             for d in to_dbl_vec(a, warns).unwrap_or_default() {
                 if d.is_na_or_nan() {
@@ -2040,6 +2108,16 @@ pub fn eval_min_max(
                     cand,
                     |cur| if is_max { cur.max(cand) } else { cur.min(cand) },
                 ));
+            } else if let RVal::AltRep(ab) = a
+                && let Some((lo, hi)) = ab.vec.backing.fast_min_max_f64()
+            {
+                let cand = format!("{:.0}", (if is_max { hi } else { lo }).to_f64())
+                    .parse::<i64>()
+                    .unwrap_or(0);
+                best = Some(best.map_or(
+                    cand,
+                    |cur| if is_max { cur.max(cand) } else { cur.min(cand) },
+                ));
             } else {
                 for i in to_int_vec(a, warns).unwrap_or_default() {
                     if let Some(n) = i.to_finite_i32() {
@@ -2069,6 +2147,19 @@ pub fn eval_min_max(
             if let RVal::CompactSeq(seq, ..) = a {
                 let bound = compact_seq_extremum_i64(seq, is_max);
                 let d = RDouble::from_f64(rook_rt::seq::i64_to_f64_approx(bound));
+                best = Some(best.map_or(d, |cur| {
+                    if (is_max && d.to_f64() > cur.to_f64())
+                        || (!is_max && d.to_f64() < cur.to_f64())
+                    {
+                        d
+                    } else {
+                        cur
+                    }
+                }));
+            } else if let RVal::AltRep(ab) = a
+                && let Some((lo, hi)) = ab.vec.backing.fast_min_max_f64()
+            {
+                let d = if is_max { hi } else { lo };
                 best = Some(best.map_or(d, |cur| {
                     if (is_max && d.to_f64() > cur.to_f64())
                         || (!is_max && d.to_f64() < cur.to_f64())

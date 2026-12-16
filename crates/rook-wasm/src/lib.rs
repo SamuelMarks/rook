@@ -26,10 +26,10 @@ pub use ffi::{
     rook_wasm_format_utf8, rook_wasm_last_error_code, rook_wasm_last_error_rendered,
     rook_wasm_session_free, rook_wasm_session_heap_bytes, rook_wasm_session_new,
     rook_wasm_session_reset, rook_wasm_session_trim_memory, rook_wasm_set_clock_micros,
-    rook_wasm_set_max_arena_slots, rook_wasm_take_stdout, rook_wasm_val_f64_ptr,
-    rook_wasm_val_format_utf8, rook_wasm_val_free, rook_wasm_val_i32_ptr, rook_wasm_val_len,
-    rook_wasm_val_type_tag, rook_wasm_vfs_list, rook_wasm_vfs_read, rook_wasm_vfs_remove,
-    rook_wasm_vfs_write,
+    rook_wasm_set_max_arena_slots, rook_wasm_take_canvas_stream, rook_wasm_take_stdout,
+    rook_wasm_val_f64_ptr, rook_wasm_val_format_utf8, rook_wasm_val_free, rook_wasm_val_i32_ptr,
+    rook_wasm_val_len, rook_wasm_val_type_tag, rook_wasm_vfs_list, rook_wasm_vfs_read,
+    rook_wasm_vfs_remove, rook_wasm_vfs_write,
 };
 pub use vfs::{HostClockState, MemoryVfs, normalize_vfs_path};
 

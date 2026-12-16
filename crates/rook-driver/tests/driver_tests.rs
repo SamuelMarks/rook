@@ -347,8 +347,18 @@ fn cli_parsers_cover_all_flags_opt_levels_and_error_branches() -> RookResult<()>
         c_cmd
             == RookCommand::Check {
                 input: PathBuf::from("in.R"),
+                strict_r46: false,
             },
         "check command",
+    )?;
+    let c_strict_cmd = parse_rook_args(&argv(&["rook", "check", "--strict-r46", "in.R"]))?;
+    ensure(
+        c_strict_cmd
+            == RookCommand::Check {
+                input: PathBuf::from("in.R"),
+                strict_r46: true,
+            },
+        "check --strict-r46 command",
     )?;
     for (f_args, expected_mode) in [
         (&["rook", "fmt", "in.R"][..], FmtMode::PrintStdout),
@@ -376,6 +386,7 @@ fn cli_parsers_cover_all_flags_opt_levels_and_error_branches() -> RookResult<()>
         repl_cmd
             == RookCommand::Repl {
                 opt_level: OptLevel::O0,
+                init_opts: rook_driver::ReplInitOptions::default(),
             },
         "repl command",
     )?;
@@ -641,6 +652,31 @@ fn fc1_and_rook_pipelines_aot_jit_fmt_repl_and_binaries_succeed() -> RookResult<
             &mut chk_err,
         ) == ExitCode::SUCCESS,
         "rook check ok",
+    )?;
+    ensure(
+        rook_exit_code(
+            &argv(&["rook", "check", "--strict-r46", &r_str]),
+            &clang,
+            Some(&rook_exe),
+            &mut empty_in,
+            &mut chk_out,
+            &mut chk_err,
+        ) == ExitCode::SUCCESS,
+        "rook check --strict-r46 passes compliant R 4.6 script",
+    )?;
+    let anti_r = tmp.join("anti_r46.R");
+    fs::write(&anti_r, "x <- T\n")?;
+    let anti_r_str = anti_r.to_string_lossy().into_owned();
+    ensure(
+        rook_exit_code(
+            &argv(&["rook", "check", "--strict-r46", &anti_r_str]),
+            &clang,
+            Some(&rook_exe),
+            &mut empty_in,
+            &mut chk_out,
+            &mut chk_err,
+        ) == ExitCode::FAILURE,
+        "rook check --strict-r46 rejects legacy anti-pattern with E1003",
     )?;
     ensure(
         rook_exit_code(
@@ -1568,5 +1604,56 @@ fn wasm_fc1_and_build_cli_modes_cover_all_branches() -> RookResult<()> {
     ensure(
         wasm_bytes.starts_with(b"\0asm\x01\0\0\0") && wasm_bytes.len() <= 16_384,
         "rook build --target wasm32-unknown-unknown emitted valid <= 16 KiB .wasm",
+    )
+}
+
+/// Verifies that `rook run` and `rook repl` wire `JitKernelBridge` live SIMD elemental, reduction,
+/// and `DGEMM` kernels directly into `RSession` (`Vm::native_kernels`) with on-stack deoptimization
+/// when `base` primitives are shadowed.
+#[test]
+fn rook_run_and_repl_execute_live_jit_bridged_simd_kernels() -> RookResult<()> {
+    let clang = ClangToolDriver::default();
+    let script = r"
+        fma_vec <- function(a, b, c) a * b + c
+        sum_vec <- function(x) sum(x)
+        mm_sq <- function(a, b) a %*% b
+        v1 <- c(1.0, 2.0, 3.0, 4.0)
+        v2 <- c(10.0, 20.0, 30.0, 40.0)
+        v3 <- c(0.5, 0.5, 0.5, 0.5)
+        print(sum_vec(fma_vec(v1, v2, v3)) == 302.0)
+        m <- matrix(c(1.0, 2.0, 3.0, 4.0), 2L, 2L)
+        print(sum(mm_sq(m, m)) == 54.0)
+        `+` <- function(x, y) x - y
+        print(sum(fma_vec(v1, v2, v3)) == 298.0)
+    ";
+    let tmp_r = std::env::temp_dir().join("rook_phase2_jit_run.R");
+    fs::write(&tmp_r, script)?;
+    let tmp_r_str = tmp_r.to_string_lossy().into_owned();
+    let mut run_in = Cursor::new(Vec::<u8>::new());
+    let mut run_out = Vec::new();
+    let run_res = run_rook_cli(
+        &argv(&["rook", "run", "-O3", &tmp_r_str]),
+        &clang,
+        None,
+        &mut run_in,
+        &mut run_out,
+    );
+    let _ = fs::remove_file(&tmp_r);
+    run_res?;
+    let run_str = String::from_utf8_lossy(&run_out);
+    ensure(
+        !run_str.contains("FALSE") && run_str.contains("TRUE"),
+        "rook run executed JIT-bridged kernels and deoptimized after shadowing `+`",
+    )?;
+
+    let repl_src =
+        "add_v <- function(a, b) a + b\nprint(sum(add_v(c(1.0, 2.0), c(3.0, 4.0))) == 10.0)\n:q\n";
+    let mut repl_in = Cursor::new(repl_src.as_bytes());
+    let mut repl_out = Vec::new();
+    run_repl(OptLevel::O3, &mut repl_in, &mut repl_out)?;
+    let repl_str = String::from_utf8_lossy(&repl_out);
+    ensure(
+        repl_str.contains("TRUE") && !repl_str.contains("FALSE"),
+        "rook repl registered and executed live JIT kernel",
     )
 }

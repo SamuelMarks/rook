@@ -14,7 +14,10 @@
 /// Pure-Rust WIT, WAT, and ESM/TypeScript documentation verifiers.
 pub mod multi_lang;
 
-use multi_lang::{check_jsts_file, check_wat_file, check_wit_file};
+use multi_lang::{
+    check_c_header_file, check_jsts_file, check_r_stdlib_file, check_rd_file, check_wat_file,
+    check_wit_file,
+};
 use rook_error::{RookError, RookResult};
 use std::ffi::OsStr;
 use std::fs;
@@ -45,6 +48,12 @@ pub enum FileCheckKind {
     SemicolonSpdxWat,
     /// ESM `.mjs` or TypeScript `.d.ts`/`.ts` requiring `// SPDX-...` + `@file` + 100% JSDoc/TSDoc.
     JsTsAstDoc,
+    /// Public `C23` extension header `.h` requiring `/* SPDX-... */` + `@file` + 100% Doxygen docs.
+    CHeaderAstDoc,
+    /// Bundled clean-room stdlib `.R` module under `library/` requiring `# SPDX-...` + `#' @module` + 100% `#' @param`/`@returns`.
+    RStdlibDoc,
+    /// R documentation `.Rd` manual page requiring `% SPDX-...` + `\name`, `\title`, `\description`, and balanced braces.
+    RdDoc,
     /// Markdown, license text, or asset file exempt from SPDX header checks.
     Ignored,
 }
@@ -60,10 +69,15 @@ pub enum FileCheckKind {
 pub fn classify_path(path: &Path) -> FileCheckKind {
     match path.extension().and_then(OsStr::to_str) {
         Some("rs") => FileCheckKind::Rust,
+        Some("h") => FileCheckKind::CHeaderAstDoc,
+        Some("R") if path.components().any(|c| c.as_os_str() == "library") => {
+            FileCheckKind::RStdlibDoc
+        }
         Some("toml" | "R" | "hlrir" | "rir" | "spec") => FileCheckKind::HashSpdx,
         Some("wit") => FileCheckKind::SlashSpdxWit,
         Some("wat") => FileCheckKind::SemicolonSpdxWat,
         Some("mjs" | "ts") => FileCheckKind::JsTsAstDoc,
+        Some("Rd") => FileCheckKind::RdDoc,
         _ => FileCheckKind::Ignored,
     }
 }
@@ -278,6 +292,9 @@ pub fn check_file_content(
         FileCheckKind::SlashSpdxWit => check_wit_file(display_path, content, violations),
         FileCheckKind::SemicolonSpdxWat => check_wat_file(display_path, content, violations),
         FileCheckKind::JsTsAstDoc => check_jsts_file(display_path, content, violations),
+        FileCheckKind::CHeaderAstDoc => check_c_header_file(display_path, content, violations),
+        FileCheckKind::RStdlibDoc => check_r_stdlib_file(display_path, content, violations),
+        FileCheckKind::RdDoc => check_rd_file(display_path, content, violations),
         FileCheckKind::Ignored => {}
     }
 }

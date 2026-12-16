@@ -3,11 +3,16 @@
 
 use core::num::NonZeroU32;
 use rook_core::{
-    ArgId, BindingId, BlockId, CANONICAL_NAN_BITS, DimExtent, EnvId, ExprId, FmaLoweringPolicy,
-    FuncId, InstId, IntegerOverflow, InternedStr, MAX_ARRAY_RANK, NA_REAL_BITS, ParamId, PatId,
-    PointerWidth, PromiseId, RComplex, RDouble, RInteger, RLogical, RRaw, Rank, RefState, RegionId,
-    ReleaseOutcome, Resolved, ResolvedAst, ScopeId, SsaValId, StmtId, SymbolId, Unresolved,
-    Unverified, Verified, VerifiedIr, fast_contract_fma_f64,
+    ActiveBindingId, AltRepClassId, AltRepInstanceId, ArgId, BindingId, BlockId, BreakpointId,
+    CANONICAL_NAN_BITS, ClosedConn, ConnectionId, DimExtent, DisplayListNodeId, EncodingTag, EnvId,
+    EpochDays, EpochSeconds, ExportTableId, ExprId, FfiHandleId, FfiPinScopeId, FinalizerId,
+    FmaLoweringPolicy, FuncId, GraphicsDeviceId, InstId, IntegerOverflow, InternedStr,
+    MAX_ARRAY_RANK, NA_REAL_BITS, NamespaceId, NamespaceUnit, PackageId, ParamId, PatId,
+    PointerWidth, ProbScale, Probability, ProfileSampleId, PromiseId, RComplex, RDouble, RInteger,
+    RLogical, RRaw, Rank, ReadWriteConn, ReadableConn, RefState, RegionId, ReleaseOutcome,
+    Resolved, ResolvedAst, ScopeId, SealedNamespace, SrcRefId, SsaValId, StmtId, SymbolId,
+    TailSide, TimeUnit, TimeZoneId, TypedConn, Unresolved, UnsealedNamespace, Unverified, Verified,
+    VerifiedIr, WeakRefId, WritableConn, fast_contract_fma_f64,
 };
 use rook_error::{RookError, RookResult, ensure};
 
@@ -585,5 +590,229 @@ fn pointer_width_and_fma_lowering_policy_cover_all_branches() -> RookResult<()> 
                 FmaLoweringPolicy::HardwareSingleRounded | FmaLoweringPolicy::ContractedMulAdd
             ),
         "eval_f64 and fast_contract_fma_f64",
+    )
+}
+
+/// Helper macro exercising every method and branch of a generational ID newtype.
+macro_rules! verify_generational_id {
+    ($ty:ident, $prefix:literal) => {{
+        ensure($ty::from_raw_parts(0, 1).is_none(), "zero slot rejected")?;
+        ensure($ty::from_raw_parts(1, 0).is_none(), "zero gen rejected")?;
+        let min_h = $ty::MIN;
+        let two = NonZeroU32::new(2).unwrap_or(NonZeroU32::MIN);
+        let three = NonZeroU32::new(3).unwrap_or(NonZeroU32::MIN);
+        let h23 = $ty::new(two, three);
+        ensure(
+            $ty::from_raw_parts(2, 3) == Some(h23),
+            "from_raw_parts(2, 3)",
+        )?;
+        ensure(
+            h23.slot() == two && h23.generation() == three && h23.zero_index() == 1,
+            "slot/generation/zero_index",
+        )?;
+        ensure(
+            min_h.to_string() == concat!($prefix, "#1@1")
+                && h23.to_string() == concat!($prefix, "#2@3"),
+            "Display",
+        )?;
+        let packed = h23.pack_u64();
+        ensure(
+            $ty::unpack_u64(packed) == Some(h23),
+            "pack/unpack roundtrip",
+        )?;
+        ensure($ty::unpack_u64(0).is_none(), "unpack_u64(0) None")?;
+    }};
+}
+
+/// Verifies all Phase 0.1/0.2 entity IDs, generational handles, `TypedConn<Mode>`, and R 4.6 domain wrappers.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn r46_entity_generational_ids_typestates_and_domains() -> RookResult<()> {
+    verify_entity_id!(NamespaceId, "ns");
+    verify_entity_id!(PackageId, "pkg");
+    verify_entity_id!(ExportTableId, "exp");
+    verify_entity_id!(AltRepClassId, "altcls");
+    verify_entity_id!(AltRepInstanceId, "altvec");
+    verify_entity_id!(GraphicsDeviceId, "dev");
+    verify_entity_id!(DisplayListNodeId, "grob");
+    verify_entity_id!(ActiveBindingId, "actbind");
+    verify_entity_id!(WeakRefId, "wref");
+    verify_entity_id!(FinalizerId, "fin");
+    verify_entity_id!(SrcRefId, "srcref");
+    verify_entity_id!(BreakpointId, "bp");
+    verify_entity_id!(ProfileSampleId, "prof");
+
+    verify_generational_id!(ConnectionId, "conn");
+    verify_generational_id!(FfiHandleId, "ffi");
+    verify_generational_id!(FfiPinScopeId, "ffiscope");
+
+    let closed: TypedConn<ClosedConn> = TypedConn::new_closed(ConnectionId::MIN);
+    ensure(closed.id() == ConnectionId::MIN, "closed id")?;
+    let read_only: TypedConn<ReadableConn> = closed.open_read();
+    let write_only: TypedConn<WritableConn> = read_only.close().open_write();
+    let duplex: TypedConn<ReadWriteConn> = write_only.close().open_read_write();
+    let reclosed = duplex.close();
+    ensure(reclosed == closed, "TypedConn lifecycle transitions")?;
+
+    let unsealed_ns: NamespaceUnit<UnsealedNamespace> =
+        NamespaceUnit::new_unsealed(NamespaceId::MIN, PackageId::MIN, ExportTableId::MIN);
+    ensure(
+        unsealed_ns.namespace_id() == NamespaceId::MIN
+            && unsealed_ns.package_id() == PackageId::MIN
+            && unsealed_ns.exports_id() == ExportTableId::MIN,
+        "NamespaceUnit<UnsealedNamespace> accessors",
+    )?;
+    let sealed_ns: NamespaceUnit<SealedNamespace> = unsealed_ns.seal();
+    ensure(
+        sealed_ns.namespace_id() == NamespaceId::MIN
+            && sealed_ns.package_id() == PackageId::MIN
+            && sealed_ns.exports_id() == ExportTableId::MIN,
+        "NamespaceUnit<SealedNamespace> seal transition",
+    )?;
+
+    ensure(
+        EncodingTag::default() == EncodingTag::NativeUtf8,
+        "default enc",
+    )?;
+    for (lbl, expected, utf8_ok) in [
+        ("unknown", EncodingTag::NativeUtf8, true),
+        ("UTF-8", EncodingTag::Utf8, true),
+        ("latin1", EncodingTag::Latin1, false),
+        ("bytes", EncodingTag::Bytes, false),
+    ] {
+        let parsed = EncodingTag::from_r_label(lbl)?;
+        ensure(
+            parsed == expected
+                && parsed.as_r_label() == lbl
+                && parsed.to_string() == lbl
+                && parsed.is_utf8_compatible() == utf8_ok,
+            "EncodingTag roundtrip",
+        )?;
+    }
+    ensure(
+        matches!(
+            EncodingTag::from_r_label("EBCDIC"),
+            Err(RookError::EncodingConversionFailed { .. })
+        ),
+        "invalid encoding rejected",
+    )?;
+    let all_encs = [
+        EncodingTag::NativeUtf8,
+        EncodingTag::Utf8,
+        EncodingTag::Latin1,
+        EncodingTag::Bytes,
+    ];
+    for lhs in all_encs {
+        for rhs in all_encs {
+            let res = lhs.unify(rhs);
+            let illegal_bytes_mix = (lhs == EncodingTag::Bytes
+                && matches!(rhs, EncodingTag::Utf8 | EncodingTag::Latin1))
+                || (rhs == EncodingTag::Bytes
+                    && matches!(lhs, EncodingTag::Utf8 | EncodingTag::Latin1));
+            ensure(
+                res.is_err() == illegal_bytes_mix,
+                "EncodingTag::unify matrix",
+            )?;
+        }
+    }
+
+    ensure(TimeUnit::default() == TimeUnit::Secs, "default TimeUnit")?;
+    for (u_str, expected_u, secs) in [
+        ("secs", TimeUnit::Secs, 1.0),
+        ("mins", TimeUnit::Mins, 60.0),
+        ("hours", TimeUnit::Hours, 3_600.0),
+        ("days", TimeUnit::Days, 86_400.0),
+        ("weeks", TimeUnit::Weeks, 604_800.0),
+    ] {
+        let tu = TimeUnit::from_r_str(u_str)?;
+        ensure(
+            tu == expected_u
+                && tu.as_r_str() == u_str
+                && tu.to_string() == u_str
+                && (tu.seconds_per_unit() - secs).abs() == 0.0,
+            "TimeUnit roundtrip",
+        )?;
+    }
+    ensure(
+        matches!(
+            TimeUnit::from_r_str("fortnights"),
+            Err(RookError::TemporalParseInvalid { .. })
+        ),
+        "invalid TimeUnit rejected",
+    )?;
+
+    let tz = TimeZoneId::new(SymbolId::MIN);
+    ensure(tz.symbol() == SymbolId::MIN, "TimeZoneId symbol")?;
+
+    let d0 = EpochDays::UNIX_EPOCH;
+    let d10 = EpochDays::new(RDouble::from_f64(10.0));
+    ensure(
+        d0.raw() == RDouble::ZERO
+            && d0.add_days(RDouble::from_f64(10.0)) == d10
+            && d10.diff_days(d0) == RDouble::from_f64(10.0)
+            && d10.to_epoch_seconds() == EpochSeconds::new(RDouble::from_f64(864_000.0))
+            && EpochDays::NA.raw().is_na_real(),
+        "EpochDays arithmetic",
+    )?;
+
+    let s0 = EpochSeconds::UNIX_EPOCH;
+    let s3600 = s0.add_seconds(RDouble::from_f64(3_600.0));
+    ensure(
+        s3600.raw() == RDouble::from_f64(3_600.0)
+            && s3600.diff_in_unit(s0, TimeUnit::Hours) == RDouble::ONE
+            && EpochSeconds::NA.raw().is_na_real(),
+        "EpochSeconds arithmetic",
+    )?;
+
+    ensure(
+        ProbScale::default() == ProbScale::Linear
+            && ProbScale::from_log_flag(false) == ProbScale::Linear
+            && ProbScale::from_log_flag(true) == ProbScale::Log
+            && (ProbScale::Linear.project_from_log_density(0.0) - 1.0).abs() == 0.0
+            && (ProbScale::Log.project_from_log_density(-2.5) + 2.5).abs() == 0.0,
+        "ProbScale methods",
+    )?;
+    ensure(
+        TailSide::default() == TailSide::Lower
+            && TailSide::from_lower_tail_flag(true) == TailSide::Lower
+            && TailSide::from_lower_tail_flag(false) == TailSide::Upper
+            && TailSide::Lower.opposite() == TailSide::Upper
+            && TailSide::Upper.opposite() == TailSide::Lower,
+        "TailSide methods",
+    )?;
+
+    let p_quarter = Probability::try_from_scaled(0.25, ProbScale::Linear, "norm")?;
+    ensure(
+        (p_quarter.get() - 0.25).abs() == 0.0
+            && (p_quarter.complement().get() - 0.75).abs() == 0.0
+            && Probability::ZERO.get() == 0.0
+            && (Probability::HALF.get() - 0.5).abs() == 0.0
+            && (Probability::ONE.get() - 1.0).abs() == 0.0,
+        "Probability linear",
+    )?;
+    let p_log_one = Probability::try_from_scaled(0.0, ProbScale::Log, "norm")?;
+    ensure((p_log_one.get() - 1.0).abs() == 0.0, "Probability log(1)=0")?;
+    ensure(
+        Probability::try_from_scaled(1.5, ProbScale::Linear, "norm").is_err()
+            && Probability::try_from_scaled(-0.1, ProbScale::Linear, "norm").is_err()
+            && Probability::try_from_scaled(0.1, ProbScale::Log, "norm").is_err(),
+        "out-of-domain Probability rejected",
+    )?;
+    ensure(
+        RLogical::False.to_ffi_u8() == 0
+            && RLogical::True.to_ffi_u8() == 1
+            && RLogical::Na.to_ffi_u8() == 2
+            && RLogical::from_ffi_u8(0) == RLogical::False
+            && RLogical::from_ffi_u8(1) == RLogical::True
+            && RLogical::from_ffi_u8(2) == RLogical::Na
+            && RLogical::from_ffi_u8(99) == RLogical::Na
+            && RLogical::False.to_compat_i32() == 0
+            && RLogical::True.to_compat_i32() == 1
+            && RLogical::Na.to_compat_i32() == i32::MIN
+            && RLogical::from_compat_i32(0) == RLogical::False
+            && RLogical::from_compat_i32(1) == RLogical::True
+            && RLogical::from_compat_i32(-7) == RLogical::True
+            && RLogical::from_compat_i32(i32::MIN) == RLogical::Na,
+        "RLogical C23 and compat i32 ABI round-trips",
     )
 }

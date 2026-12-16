@@ -5,10 +5,11 @@
 use rook_core::{RDouble, RInteger, RLogical};
 use rook_error::{RookResult, ensure};
 use rook_rt::hash_index::{
-    DenseIntMatchLut, DoubleFirstPosTable, IntFirstPosTable, StringFirstPosTable,
-    chr_any_duplicated, chr_duplicated, dbl_any_duplicated, dbl_duplicated, in_int_compact_seq,
-    in_int_slice, int_any_duplicated, int_duplicated, match_int_in_compact_seq, match_int_slice,
-    tabulate_int,
+    ByteKeyGroupTable, DenseIntMatchLut, DoubleFirstPosTable, IntFirstPosTable,
+    IntervalSearchFlags, StringFirstPosTable, chr_any_duplicated, chr_duplicated,
+    dbl_any_duplicated, dbl_duplicated, find_interval_f64, in_int_compact_seq, in_int_slice,
+    int_any_duplicated, int_duplicated, match_int_in_compact_seq, match_int_slice, tabulate_int,
+    validate_non_decreasing_no_na,
 };
 use rook_rt::{
     CompactSeqDesc, NaSortPolicy, RefCountWord, SortDirection, encode_f64_radix_key,
@@ -509,5 +510,128 @@ fn dense_luts_and_open_addressed_hash_tables_cover_all_branches() -> RookResult<
                 == vec![ri(0), ri(2), ri(0), ri(1)]
             && tabulate_int(&[ri(1), ri(5), ri(2)], Some(3)) == vec![ri(1), ri(1), ri(0)],
         "tabulate_int auto and explicit nbins",
+    )
+}
+
+/// Verifies `ByteKeyGroupTable`, `validate_non_decreasing_no_na`, and `find_interval_f64` across
+/// all boundary closure, clamping, `NA`, empty, and open-addressing collision branches.
+#[test]
+fn byte_key_group_table_and_find_interval_cover_all_branches() -> RookResult<()> {
+    let empty_keys: [Vec<u8>; 0] = [];
+    let g_empty = ByteKeyGroupTable::partition(&empty_keys);
+    ensure(
+        g_empty.group_count() == 0 && g_empty.lookup_group(b"any").is_none(),
+        "empty ByteKeyGroupTable",
+    )?;
+
+    let mut keys: Vec<Vec<u8>> = Vec::new();
+    for i in 0_u32..64_u32 {
+        keys.push(format!("grp_{i}").into_bytes());
+    }
+    for i in (0_u32..16_u32).rev() {
+        keys.push(format!("grp_{i}").into_bytes());
+    }
+    let gt = ByteKeyGroupTable::partition(&keys);
+    ensure(
+        gt.group_count() == 64
+            && gt.group_of_row.len() == 80
+            && (0_u32..64_u32).all(|i| {
+                gt.lookup_group(format!("grp_{i}").as_bytes())
+                    == Some(usize::try_from(i).unwrap_or(0))
+            })
+            && (0_u32..64_u32).all(|i| gt.lookup_group(format!("miss_{i}").as_bytes()).is_none())
+            && gt.buckets.first().is_some_and(|b| b.len() == 2),
+        "ByteKeyGroupTable partition and collision probing",
+    )?;
+
+    // Breakpoint validation
+    ensure(
+        validate_non_decreasing_no_na(&[])
+            && validate_non_decreasing_no_na(&[
+                RDouble::from_f64(1.0),
+                RDouble::from_f64(1.0),
+                RDouble::from_f64(3.0),
+            ])
+            && !validate_non_decreasing_no_na(&[RDouble::ONE, RDouble::NA])
+            && !validate_non_decreasing_no_na(&[RDouble::from_f64(3.0), RDouble::ONE]),
+        "validate_non_decreasing_no_na branches",
+    )?;
+
+    // Empty breakpoints
+    let q_empty_bp = [RDouble::NA, RDouble::ONE];
+    ensure(
+        find_interval_f64(&q_empty_bp, &[], IntervalSearchFlags::default())
+            == vec![RInteger::NA, ri(0)],
+        "find_interval_f64 empty breakpoints",
+    )?;
+
+    // Standard `[a, b)` vs `(a, b]`, `rightmost.closed`, and `all.inside` (with m = 1 and m = 3)
+    let bp1 = [RDouble::from_f64(5.0)];
+    ensure(
+        find_interval_f64(
+            &[RDouble::from_f64(1.0), RDouble::from_f64(9.0)],
+            &bp1,
+            IntervalSearchFlags {
+                rightmost_closed: false,
+                all_inside: true,
+                left_open: false,
+            },
+        ) == vec![ri(1), ri(1)],
+        "find_interval_f64 m=1 all_inside",
+    )?;
+
+    let bp3 = [
+        RDouble::from_f64(10.0),
+        RDouble::from_f64(20.0),
+        RDouble::from_f64(30.0),
+    ];
+    let q = [
+        RDouble::NA,
+        RDouble::from_f64(5.0),
+        RDouble::from_f64(10.0),
+        RDouble::from_f64(20.0),
+        RDouble::from_f64(30.0),
+        RDouble::from_f64(40.0),
+    ];
+    ensure(
+        find_interval_f64(&q, &bp3, IntervalSearchFlags::default())
+            == vec![RInteger::NA, ri(0), ri(1), ri(2), ri(3), ri(3)],
+        "find_interval_f64 default flags",
+    )?;
+    ensure(
+        find_interval_f64(
+            &q,
+            &bp3,
+            IntervalSearchFlags {
+                rightmost_closed: true,
+                all_inside: false,
+                left_open: false,
+            },
+        ) == vec![RInteger::NA, ri(0), ri(1), ri(2), ri(2), ri(3)],
+        "find_interval_f64 rightmost_closed !left_open",
+    )?;
+    ensure(
+        find_interval_f64(
+            &q,
+            &bp3,
+            IntervalSearchFlags {
+                rightmost_closed: true,
+                all_inside: false,
+                left_open: true,
+            },
+        ) == vec![RInteger::NA, ri(0), ri(1), ri(1), ri(2), ri(3)],
+        "find_interval_f64 rightmost_closed left_open",
+    )?;
+    ensure(
+        find_interval_f64(
+            &q,
+            &bp3,
+            IntervalSearchFlags {
+                rightmost_closed: false,
+                all_inside: true,
+                left_open: false,
+            },
+        ) == vec![RInteger::NA, ri(1), ri(1), ri(2), ri(2), ri(2)],
+        "find_interval_f64 all_inside m=3",
     )
 }

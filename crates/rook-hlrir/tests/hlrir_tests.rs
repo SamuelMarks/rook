@@ -1742,3 +1742,46 @@ fn scalarize_small_vectors_unrolls_nested_for_and_replaces_small_vecs() -> RookR
         "escaping vectors and ineligible loops remain valid and un-scalarized",
     )
 }
+
+/// Verifies HLRIR lowering of R 4.3-4.6 pipe extractions, `%|%` (`is.null` + `hlrir.scf.if`),
+/// `declare(...)`, and `Tailcall(...)` (`HlCallee::Direct` resolution and fallbacks).
+#[test]
+fn r46_pipe_null_coalesce_declare_and_tailcall_lower_cleanly() -> RookResult<()> {
+    let (raw_ir, opt_ir) = compile_r_to_hlrir(
+        r"
+        p_val <- list(a = 1L) |> _$a
+        nc1 <- NULL %|% 10L
+        nc2 <- p_val %|% 20L
+        shadow_nc <- function() {
+            `%|%` <- function(a, b) b
+            1L %|% 2L
+        }
+        helper <- function(v) v + 1L
+        tc_self <- function(n, acc) {
+            declare(type(n = integer(1L), acc = integer(1L)), no_na(n, acc))
+            if (n <= 0L) Tailcall(helper, acc) else Tailcall(tc_self, n - 1L, acc + n)
+        }
+        tc_bad <- function(f_dyn, x) {
+            a <- Tailcall()
+            a2 <- Tailcall(, x)
+            b <- Tailcall(tc_self, x)
+            c <- Tailcall(f_dyn, x)
+            d <- Tailcall(unbound_other_tc, x)
+            Tailcall(1L, x)
+        }
+        tc_skip <- function(x) {
+            helper <- 42L
+            Tailcall(helper, x)
+        }
+        tc_self(5L, 0L)
+    ",
+    )?;
+    ensure(
+        raw_ir.contains("builtin(\"is.null\")") && raw_ir.contains("hlrir.scf.if"),
+        "%|% lowers to is.null + hlrir.scf.if",
+    )?;
+    ensure(
+        raw_ir.contains("hlrir.call direct(#fn") && opt_ir.contains("hlrir.call direct(#fn"),
+        "Tailcall to static/self closure lowers to HlCallee::Direct",
+    )
+}

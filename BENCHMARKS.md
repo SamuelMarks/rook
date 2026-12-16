@@ -2,10 +2,10 @@
 
 # `rook` vs. Official GNU R 4.x — Comparative Benchmarks & Optimization Opportunities
 
-This document compares **`rook` `0.0.1`** (`rook build -O2` and `-O3`) head-to-head against the **official GNU R `4.x` bytecode compiler** (`compiler::cmpfile(..., options = list(optimize = 3L))` + `compiler::loadcmp(...)` with `R_ENABLE_JIT=3`) across **15 clean-room R workloads**:
+This document compares **`rook` `0.0.1`** (`rook build -O2` and `-O3`) head-to-head against the **official GNU R `4.x` bytecode compiler** (`compiler::cmpfile(..., options = list(optimize = 3L))` + `compiler::loadcmp(...)` with `R_ENABLE_JIT=3`) across **22 clean-room R workloads**:
 
-- **7 short-running CLI, batch, & embedded workloads** ([`benches/`](benches/)), where startup latency, compile time, and resident memory (`Peak RSS`) dominate.
-- **8 sustained compute-bound & algorithmic workloads** ([`benches/sustained/`](benches/sustained/)), scaled large enough to amortize `Rscript --vanilla`'s `~195 ms` session bootstrap floor and expose raw kernel, `LAPACK`, recursion, and table-lookup throughput.
+- **7 short-running CLI, batch, & embedded workloads** (`01`–`07` in [`benches/`](benches/)), where startup latency, compile time, and resident memory (`Peak RSS`) dominate.
+- **15 sustained compute-bound & full-stack R 4.6 workloads** (`08`–`22` in [`benches/sustained/`](benches/sustained/)): `8` core algorithmic/numerical kernels (`08`–`15`) scaled large enough to amortize `Rscript --vanilla`'s `~195 ms` session bootstrap floor, plus `7` full-stack R 4.6 ecosystem workloads (`16`–`22`) exercising `1M`-row `data.frame` grouped hash joins, `500k`-row CSV + `RDS v3` round-trips, `1M` `rnorm` + binomial `glm` IRLS, `250k` fixed/PCRE regex extraction, `50k × 50k` sparse `dgCMatrix` SpMV & Cholesky solve, 4-worker `mclapply` `L'Ecuyer-CMRG` bootstrap, and `100k`-point headless `pdf()`/`svg()` vector rendering.
 
 Every row reports **which toolchain is faster and by how many times (`Nx faster`)**.
 
@@ -64,7 +64,19 @@ Scaling problem sizes into the `200–700 ms` GNU R range separates fixed proces
 | [`13_lapack_qr_svd_240`](benches/sustained/13_lapack_qr_svd_240.R) | `240 × 240` `solve` + Householder `qr` + `svd` | 216.57 ms ± 14.63 ms | 21.12 ms ± 1.42 ms | 19.15 ms ± 0.67 ms | **`rook` `11.31x` faster** | 82.5 MiB / **13.4 MiB** (`6.2x` less) |
 | [`14_recursive_closures_fib28`](benches/sustained/14_recursive_closures_fib28.R) | `fib(28L)` (`1,028,457` recursive closure calls) | 339.25 ms ± 3.31 ms | 31.56 ms ± 0.80 ms | 32.86 ms ± 1.68 ms | **`rook` `10.32x` faster** (`10.75x` at `-O2`) | 80.0 MiB / **6.5 MiB** (`12.3x` less) |
 | [`15_radix_sort_match_400k`](benches/sustained/15_radix_sort_match_400k.R) | `sort` + `order` + `match` over `400,000` values | 230.26 ms ± 12.70 ms | 34.42 ms ± 3.07 ms | 33.34 ms ± 1.37 ms | **`rook` `6.91x` faster** | 93.4 MiB / **35.1 MiB** (`2.7x` less) |
-| **TOTAL / MAX-RSS** | **All 8 sustained workloads (`08`–`15`)** | **2648.37 ms** | **294.70 ms (`8.99x` faster)** | **301.65 ms (`8.78x` faster)** | **`rook` `8.78x`–`8.99x` faster** | **135.0 MiB / 35.1 MiB (`3.8x` less)** |
+| **TOTAL / MAX-RSS** | **Core 8 sustained workloads (`08`–`15`)** | **2648.37 ms** | **294.70 ms (`8.99x` faster)** | **301.65 ms (`8.78x` faster)** | **`rook` `8.78x`–`8.99x` faster** | **135.0 MiB / 35.1 MiB (`3.8x` less)** |
+
+### Expanded Full-Stack R 4.6 Comparative Workloads (`16`–`22`, [`benches/sustained/`](benches/sustained/))
+
+| Benchmark | Workload Scale & Subsystem Exercised |
+| :--- | :--- |
+| [`16_dataframe_grouped_join_1m`](benches/sustained/16_dataframe_grouped_join_1m.R) | `1,000,000`-row `data.frame` (`CompactAuto` row names) grouped `tapply(..., sum)` aggregation + 256-group hash `merge` join |
+| [`17_csv_rds_roundtrip_500k`](benches/sustained/17_csv_rds_roundtrip_500k.R) | `500,000`-row `write.csv` / `read.csv` + `saveRDS` / `readRDS` (`RDS v3`) serialization throughput & peak RSS |
+| [`18_rng_dist_glm_irls`](benches/sustained/18_rng_dist_glm_irls.R) | `1,000,000` deterministic `rnorm` draws + `4,096` `qnorm` inversions + `4,000`-observation logistic `glm(..., family = binomial())` IRLS fit |
+| [`19_regex_perl_fixed_extract`](benches/sustained/19_regex_perl_fixed_extract.R) | `250,000`-string `grepl`, capture-backreference `gsub`, and `regmatches` across `fixed = TRUE` and `perl = TRUE` lookahead |
+| [`20_sparse_csc_spmv_chol`](benches/sustained/20_sparse_csc_spmv_chol.R) | `50,000 × 50,000` compressed-sparse-column `dgCMatrix` tridiagonal SpMV (`%*%`) + sparse Cholesky linear `solve` |
+| [`21_parallel_mclapply_bootstrap`](benches/sustained/21_parallel_mclapply_bootstrap.R) | 4-worker parallel bootstrap (`1,024` resamples of `2,048` observations) with reproducible `L'Ecuyer-CMRG` parallel RNG streams |
+| [`22_svg_pdf_scatter_100k`](benches/sustained/22_svg_pdf_scatter_100k.R) | `100,000`-point headless vector `pdf()` and `svg()` scatter display-list & stream rendering throughput |
 
 ---
 
@@ -85,10 +97,10 @@ Scaling problem sizes into the `200–700 ms` GNU R range separates fixed proces
 
 ## Where the Official GNU R 4.x Toolchain Is Currently Better
 
-1. **Legacy CRAN `Rinternals.h` C/C++/Fortran Package Ecosystem**
-   - Official GNU R exposes the decades-old mutable `SEXPREC` pointer ABI (`Rinternals.h` `.Call` / `.C` / `.External` / `Rcpp`) expected by thousands of existing compiled CRAN packages. While `rook` provides a clean-room, `longjmp`-free C extension bridge (`rook_rt::ffi_bridge` and `.RookCall`), existing CRAN C/C++ packages require compiling against an adapter shim rather than loading unmodified `.so`/`.dll` binaries.
-2. **Breadth of Base/Recommended Statistical Packages (`stats`, `Matrix`, `grid`, `parallel`)**
-   - Official GNU R bundles comprehensive C/Fortran implementations of generalized linear models, distributions, splines, graphics devices, and socket/fork clusters out of the box, whereas `rook` focuses on the core R 4.x language, base vector/matrix/string/OOP primitives, and dense `BLAS`/`LAPACK` linear algebra.
+1. **Direct Binary/Source Compatibility with Legacy `Rinternals.h` CRAN C/C++/Fortran Packages**
+   - Official GNU R exposes the mutable raw-pointer `SEXPREC` C ABI (`Rinternals.h` `.Call` / `.External` / `Rcpp`) targeted by `21,000+` existing CRAN and Bioconductor packages. To preserve copy-on-modify arena safety, deterministic `Result` unwinding (zero C `longjmp`), and 32/64-bit WebAssembly parity, `rook` intentionally isolates foreign extensions behind an opaque generational C23 handle-table ABI ([`share/include/rook_ext.h`](share/include/rook_ext.h) and [`crates/rook-ext-sdk`](crates/rook-ext-sdk)) plus `.C`/`.Fortran`/`dyn.load` (`rook build-shlib`). Existing raw-`SEXPREC` CRAN C/C++ packages therefore require recompiling against `rook_ext.h` or `rook-ext-sdk` rather than loading unmodified GNU R `.so`/`.dll` binaries.
+2. **Interactive Desktop GUI Windowing Devices & TeX/PDF Vignette Toolchains**
+   - While `rook` bundles all 11 core R 4.6 standard packages (`base`, `methods`, `stats`, `utils`, `grDevices`, `graphics`, `grid`, `datasets`, `parallel`, `tools`, `compiler`), deterministic headless vector/raster devices (`svg()`, `pdf()`, `png()`), WebAssembly `Canvas2D` binary scene streaming (`wasmCanvasDevice()`), and pure-Rust `.Rd`/Markdown documentation (`?`, `help()`, `example()`, `rook doc`), official GNU R additionally ships interactive native desktop GUI graphics windows (`X11`, macOS `Quartz`, Windows `GDI+`) and LaTeX `Sweave` / `R CMD Rd2pdf` typesetting pipelines.
 
 ---
 
@@ -96,9 +108,9 @@ Scaling problem sizes into the `200–700 ms` GNU R range separates fixed proces
 
 | Priority | Target Area | Next-Generation Optimization | Subsystem(s) | Expected Impact |
 | :--- | :--- | :--- | :--- | :--- |
-| **1** | `10_sustained_s3_dispatch` (`103.6 ms`, `2.9x` faster than `R`) | **Polymorphic Inline Caches (PICs) & Devirtualized S3 `UseMethod` Speculation**: inline monomorphic/bimorphic `UseMethod` targets directly inside `FastRegOp` loops guarded by receiver class IDs and `S3DispatchEpoch` | [`crates/rook-eval/src/oop.rs`](crates/rook-eval/src/oop.rs), [`crates/rook-eval/src/fast_plan.rs`](crates/rook-eval/src/fast_plan.rs) | `3x`–`5x` further speedup on object-heavy S3 loops |
-| **2** | Multi-million-element tabular analytics (`N >= 10^7`) | **Data-Parallel `rayon` Partitioned Radix Sort & SIMD Reductions**: parallelize histogram/scatter passes and large `no_na` elemental kernels across physical CPU cores above cache-resident thresholds | [`crates/rook-rt/src/radix.rs`](crates/rook-rt/src/radix.rs), [`crates/rook-rt/src/hash_index.rs`](crates/rook-rt/src/hash_index.rs) | Near-linear multi-core scaling on large tabular joins and sorts |
-| **3** | Native extension ecosystem | **Clean-Room Handle-Table `SEXP` Shim Layer**: map opaque handle IDs to `rook_rt::ffi_bridge` buffers with automatic scope-exit pinning for ergonomic C/Rust package authoring | [`crates/rook-rt/src/ffi_bridge.rs`](crates/rook-rt/src/ffi_bridge.rs), [`crates/rook-eval/src/ffi_eval.rs`](crates/rook-eval/src/ffi_eval.rs) | Zero-copy foreign statistical kernels with full `RookError` safety |
+| **1** | Multi-million-row tabular analytics (`16_dataframe_grouped_join_1m`, `N >= 10^7`) | **Data-Parallel `rayon` Partitioned Radix Sort, Hash Joins, & SIMD Reductions**: parallelize radix histogram/scatter passes, hash-join build/probe partitions, and large `no_na` elemental kernels across physical CPU cores above cache-resident thresholds | [`crates/rook-rt/src/radix.rs`](crates/rook-rt/src/radix.rs), [`crates/rook-rt/src/hash_index.rs`](crates/rook-rt/src/hash_index.rs), [`crates/rook-eval/src/relational.rs`](crates/rook-eval/src/relational.rs) | Near-linear multi-core scaling on `10M+`-row joins, group-bys, and sorts |
+| **2** | Large-scale sparse factorizations (`20_sparse_csc_spmv_chol`, `nnz >= 10^6`) | **Supernodal / Multifrontal Sparse Cholesky & Unsymmetric Sparse `LU` (`AMD` Fill-Reducing Ordering)**: upgrade simplicial `dgCMatrix` Cholesky to `BLAS-3`-blocked supernodal frontal panels with Approximate Minimum Degree permutation | [`crates/rook-rt/src/sparse.rs`](crates/rook-rt/src/sparse.rs), [`crates/rook-eval/src/linalg_sparse_builtins.rs`](crates/rook-eval/src/linalg_sparse_builtins.rs) | `5x`–`15x` speedup on 2D/3D finite-element and spatial mixed-model sparse solves |
+| **3** | Dynamic object-heavy loops (`10_sustained_s3_dispatch`) | **Speculative Guarded Inlining Across 4-Way `S3CallSitePic` Targets**: inline monomorphic/bimorphic S3 method `FastRegOp` bodies directly into caller register frames under `(S3DispatchEpoch, ClassSignatureId)` guards | [`crates/rook-eval/src/oop.rs`](crates/rook-eval/src/oop.rs), [`crates/rook-eval/src/fast_plan.rs`](crates/rook-eval/src/fast_plan.rs) | `2x`–`4x` additional call-frame elimination on hot S3 method loops |
 
 ---
 
@@ -127,7 +139,7 @@ Re-running the benchmarks requires official GNU R `4.x` (`Rscript` on `PATH`) an
 # On Windows PowerShell:
 .\benches\run_benchmarks.ps1 --warmup 2 --runs 5
 
-# 2. Run the 8-workload sustained compute suite (`benches/sustained/*.R`):
+# 2. Run the 15-workload sustained compute & R 4.6 full-stack suite (`benches/sustained/*.R`):
 cargo run --release --locked -p rook-bench -- compare \
   --rook-bin target/release/rook \
   --suite-dir benches/sustained \

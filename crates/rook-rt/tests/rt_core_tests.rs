@@ -1209,3 +1209,52 @@ fn heap_scratch_slab_pooling_and_trim_cover_all_branches() -> RookResult<()> {
         "trim_scratch_pools cleared pools",
     )
 }
+
+/// Verifies `alloc_f64_kernel_buf_from_f64` (empty and populated) and `read_f64_kernel_buf`
+/// (null pointer, untracked address, and tracked buffer).
+///
+/// # Returns
+/// `Ok(())` when all kernel buffer allocation, read, and release checks succeed.
+///
+/// # Errors
+/// Returns [`rook_error::RookError`] on assertion failure.
+#[test]
+fn f64_kernel_buf_alloc_from_f64_and_read_cover_all_branches() -> RookResult<()> {
+    use rook_rt::abi::{
+        alloc_f64_kernel_buf_from_f64, read_f64_kernel_buf, rook_rt_release,
+        take_f64_kernel_buf_to_rdouble,
+    };
+
+    ensure(
+        read_f64_kernel_buf(core::ptr::null_mut()).is_none(),
+        "null pointer rejected",
+    )?;
+    let bogus = core::ptr::without_provenance_mut::<u8>(0xDEAD_BEE0);
+    ensure(
+        read_f64_kernel_buf(bogus).is_none(),
+        "untracked non-null pointer rejected",
+    )?;
+
+    let empty_ptr = alloc_f64_kernel_buf_from_f64(&[], true);
+    ensure(
+        read_f64_kernel_buf(empty_ptr) == Some(Vec::new()),
+        "empty kernel buf reads back as empty Vec",
+    )?;
+    rook_rt_release(empty_ptr);
+    ensure(
+        read_f64_kernel_buf(empty_ptr).is_none(),
+        "released buffer removed from table",
+    )?;
+
+    let vals = [1.5_f64, -2.25_f64, 8.0_f64];
+    let pop_ptr = alloc_f64_kernel_buf_from_f64(&vals, true);
+    ensure(
+        read_f64_kernel_buf(pop_ptr) == Some(vals.to_vec()),
+        "populated kernel buf reads exact f64 elements",
+    )?;
+    let taken = take_f64_kernel_buf_to_rdouble(pop_ptr);
+    ensure(
+        taken.is_some_and(|(v, no_na)| v.len() == 3 && no_na),
+        "take_f64_kernel_buf_to_rdouble extracts elements",
+    )
+}

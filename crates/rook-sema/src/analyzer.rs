@@ -672,8 +672,13 @@ impl<'a> DemandWalker<'a> {
                 if matches!(op, BinaryOp::Formula | BinaryOp::Help) {
                     self.prior_effect = true;
                 } else {
-                    let rhs_cond =
-                        conditional || matches!(op, BinaryOp::LogicAnd | BinaryOp::LogicOr);
+                    let is_null_coal = matches!(
+                        op,
+                        BinaryOp::Special(sym) if self.interner.resolve(sym).ok() == Some("%|%")
+                    );
+                    let rhs_cond = conditional
+                        || matches!(op, BinaryOp::LogicAnd | BinaryOp::LogicOr)
+                        || is_null_coal;
                     Self::push_visit(stack, rhs, rhs_cond);
                     Self::push_visit(stack, lhs, conditional);
                 }
@@ -764,6 +769,9 @@ impl<'a> DemandWalker<'a> {
         };
 
         let arg_vals = self.collect_arg_values(args)?;
+        if callee_name == Some("declare") {
+            return Ok(());
+        }
         if callee_name == Some("substitute") {
             if let Some(&first_val) = arg_vals.first() {
                 self.mark_substitute_tree(first_val)?;
@@ -911,7 +919,7 @@ impl<'interner> SemaBuilder<'_, 'interner> {
         imports: &[(&str, &[&str])],
     ) -> RookResult<SemaModule> {
         let scopes = ScopeGraph::with_package_imports(interner, imports)?;
-        let formula_sym = interner.intern("formula")?;
+        let formula_sym = interner.lookup("formula").unwrap_or(SymbolId::MIN);
         let global = scopes.global_scope();
 
         let (
@@ -1436,6 +1444,7 @@ impl<'interner> SemaBuilder<'_, 'interner> {
     ///
     /// # Errors
     /// Propagates subexpression errors.
+    #[allow(clippy::too_many_lines)]
     fn analyze_binary(
         &mut self,
         op: BinaryOp,
@@ -1460,8 +1469,29 @@ impl<'interner> SemaBuilder<'_, 'interner> {
             ));
         }
 
+        let is_null_coal = matches!(
+            op,
+            BinaryOp::Special(sym)
+                if self.interner.resolve(sym).unwrap_or("") == "%|%"
+                    && self
+                        .scopes
+                        .guard_status(scope, GuardedPrimitive::NullCoalesce, self.interner)
+                        == PrimitiveGuardStatus::ProvenUnshadowed
+        );
         let (lt, le, _) = self.analyze_expr(lhs, scope)?;
+        let saved_flow = is_null_coal.then(|| self.flow_env.clone());
         let (rt, re, _) = self.analyze_expr(rhs, scope)?;
+        if let Some(saved) = saved_flow {
+            self.merge_flow_env(&saved);
+            let out_ty = if lt.data_type == RDataType::Null {
+                rt
+            } else if !matches!(lt.data_type, RDataType::AnySexp | RDataType::Bottom) {
+                lt
+            } else {
+                lt.join(&rt)
+            };
+            return Ok((out_ty, le.join(re)));
+        }
         let eff = le.join(re);
 
         match op {
@@ -2282,6 +2312,12 @@ impl<'interner> SemaBuilder<'_, 'interner> {
             }
         };
 
+        if let Some(SymbolResolution::Exact(bid)) = resolved_callable.as_ref()
+            && self.scopes.builtin_name_of(*bid, self.interner) == Some("declare")
+        {
+            return Ok(self.analyze_declare_special(args, scope));
+        }
+
         let (items, combined_eff) = self.evaluate_call_args(args, scope, call_eff)?;
 
         self.classify_and_type_call(
@@ -2292,6 +2328,205 @@ impl<'interner> SemaBuilder<'_, 'interner> {
                 combined_eff,
             },
         )
+    }
+
+    /// Processes an R 4.4-4.6 `declare(...)` special form (`type(x = double(1L))`, `no_na(x)`),
+    /// refining flow-sensitive [`RTypeLattice`] facts in `scope` with zero runtime overhead.
+    ///
+    /// # Arguments
+    /// * `args` - Declaration clause [`ArgId`]s.
+    /// * `scope` - Enclosing [`ScopeId`].
+    ///
+    /// # Returns
+    /// `(null_invisible_type, EffectSummary::PureNoError)`.
+    fn analyze_declare_special(
+        &mut self,
+        args: &[ArgId],
+        scope: ScopeId,
+    ) -> (RTypeLattice, EffectSummary) {
+        for &aid in args {
+            let Some(clause_expr) = self.arena.arg(aid).ok().and_then(|a| a.value) else {
+                continue;
+            };
+            let Some(ExprKind::Call {
+                callee,
+                args: clause_args,
+            }) = self
+                .arena
+                .expr_slice()
+                .get(clause_expr.zero_index())
+                .map(|n| n.kind.clone())
+            else {
+                continue;
+            };
+            let Some(ExprKind::Ident { sym: head_sym, .. }) = self
+                .arena
+                .expr_slice()
+                .get(callee.zero_index())
+                .map(|n| n.kind.clone())
+            else {
+                continue;
+            };
+            let head_name = self.interner.resolve(head_sym).unwrap_or("").to_owned();
+            if head_name == "type" {
+                self.apply_declare_type_clauses(&clause_args, scope);
+            } else if head_name == "no_na" {
+                self.apply_declare_no_na_clauses(&clause_args, scope);
+            }
+        }
+        (Self::null_invisible_type(), EffectSummary::PureNoError)
+    }
+
+    /// Applies `type(sym = <ctor>(<opt_len>), ...)` clauses from `declare(...)`.
+    ///
+    /// # Arguments
+    /// * `clause_args` - Named `sym = ctor(...)` arguments inside `type(...)`.
+    /// * `scope` - Active [`ScopeId`].
+    fn apply_declare_type_clauses(&mut self, clause_args: &[ArgId], scope: ScopeId) {
+        let frame_scope = self.scopes.owning_frame_of(scope);
+        for arg_node in clause_args
+            .iter()
+            .filter_map(|&taid| self.arena.arg(taid).ok().copied())
+        {
+            let Some(rook_ast::ArgLabel::Ident { sym: var_sym, .. }) = arg_node.label else {
+                continue;
+            };
+            let Some(spec_expr) = arg_node.value else {
+                continue;
+            };
+            let Some((dt, shape)) = self.parse_declared_type_spec(spec_expr) else {
+                continue;
+            };
+            if let SymbolResolution::Exact(bid) =
+                self.scopes
+                    .resolve_symbol(scope, var_sym, SymbolLookup::Variable)
+                && self
+                    .scopes
+                    .bindings()
+                    .get(bid.zero_index())
+                    .is_some_and(|b| b.scope == frame_scope)
+            {
+                let prev_na = self
+                    .flow_env
+                    .get(&bid)
+                    .map_or(NaState::MayContainNa, |t| t.na);
+                let refined = RTypeLattice {
+                    data_type: dt,
+                    shape,
+                    na: prev_na,
+                    object: ObjectState::GuaranteedUnclassed,
+                    cow: CowState::BorrowedReadOnly,
+                };
+                self.scopes.refine_binding_declaration(
+                    bid,
+                    refined.clone(),
+                    Self::category_of_type(&refined),
+                );
+                self.flow_env.insert(bid, refined);
+            }
+        }
+    }
+
+    /// Parses a `<ctor>()` / `<ctor>(1L)` / `<ctor>(N)` type constructor expression inside `declare(type(...))`.
+    ///
+    /// # Arguments
+    /// * `spec_expr` - Type specification [`ExprId`].
+    ///
+    /// # Returns
+    /// `Some((RDataType, ShapeState))` for recognized constructors, else `None`.
+    #[must_use]
+    fn parse_declared_type_spec(&self, spec_expr: ExprId) -> Option<(RDataType, ShapeState)> {
+        let Some(ExprKind::Call {
+            callee,
+            args: cargs,
+        }) = self
+            .arena
+            .expr_slice()
+            .get(spec_expr.zero_index())
+            .map(|n| &n.kind)
+        else {
+            return None;
+        };
+        let Some(ExprKind::Ident { sym: ctor_sym, .. }) = self
+            .arena
+            .expr_slice()
+            .get(callee.zero_index())
+            .map(|n| &n.kind)
+        else {
+            return None;
+        };
+        let dt = match self.interner.resolve(*ctor_sym).unwrap_or("") {
+            "double" | "numeric" => RDataType::Double,
+            "integer" => RDataType::Int,
+            "logical" => RDataType::Logical,
+            "character" => RDataType::Character,
+            "complex" => RDataType::Complex,
+            "raw" => RDataType::Raw,
+            "list" => RDataType::List,
+            _ => return None,
+        };
+        let shape = cargs
+            .first()
+            .and_then(|&first_aid| self.arena.arg(first_aid).ok())
+            .and_then(|a| a.value)
+            .and_then(|len_eid| self.arena.expr_slice().get(len_eid.zero_index()))
+            .and_then(|n| {
+                if let ExprKind::Integer(ri) = &n.kind {
+                    ri.to_finite_i32()
+                } else {
+                    None
+                }
+            })
+            .and_then(|v| u64::try_from(v).ok())
+            .map_or(ShapeState::DynamicRank(Rank::VECTOR), |n| {
+                if n == 1 {
+                    ShapeState::Scalar
+                } else {
+                    ShapeState::KnownLen(DimExtent::new(n))
+                }
+            });
+        Some((dt, shape))
+    }
+
+    /// Applies `no_na(x, y, ...)` clauses from `declare(...)`.
+    ///
+    /// # Arguments
+    /// * `clause_args` - Positional identifier arguments inside `no_na(...)`.
+    /// * `scope` - Active [`ScopeId`].
+    fn apply_declare_no_na_clauses(&mut self, clause_args: &[ArgId], scope: ScopeId) {
+        let frame_scope = self.scopes.owning_frame_of(scope);
+        for &naid in clause_args {
+            let Some(veid) = self.arena.arg(naid).ok().and_then(|a| a.value) else {
+                continue;
+            };
+            let Some(ExprKind::Ident { sym: var_sym, .. }) = self
+                .arena
+                .expr_slice()
+                .get(veid.zero_index())
+                .map(|n| n.kind.clone())
+            else {
+                continue;
+            };
+            if let SymbolResolution::Exact(bid) =
+                self.scopes
+                    .resolve_symbol(scope, var_sym, SymbolLookup::Variable)
+                && let Some(cur_b) = self
+                    .scopes
+                    .bindings()
+                    .get(bid.zero_index())
+                    .filter(|b| b.scope == frame_scope)
+                    .cloned()
+            {
+                let mut refined = self.flow_env.get(&bid).cloned().unwrap_or(cur_b.ty);
+                refined.na = NaState::GuaranteedNoNa;
+                self.scopes.refine_binding_declaration(
+                    bid,
+                    refined.clone(),
+                    Self::category_of_type(&refined),
+                );
+                self.flow_env.insert(bid, refined);
+            }
+        }
     }
 
     /// Evaluates all call-site argument expressions in `args` and collects [`EvaluatedArg`] descriptors.

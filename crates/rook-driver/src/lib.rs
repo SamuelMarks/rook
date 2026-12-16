@@ -11,14 +11,44 @@
 
 /// Command-line option types and parsers for `rook` and `rook-fc1`.
 pub mod cli;
+/// Clean-room `rook doc` `.Rd` and Markdown API documentation generator and coverage verifier.
+pub mod doc_cmd;
+/// Language Server Protocol (`rook lsp`) `JSON-RPC` 2.0 server.
+pub mod lsp;
 /// Pipeline execution for `rook-fc1` stages and `rook` subcommands.
 pub mod pipeline;
+/// Clean-room R 4.6 package manager (`rook pkg build | install | check | lock`).
+pub mod pkg_cmd;
+/// Multi-line parser-aware interactive REPL, ANSI line editor, history, and `Tab` completion.
+pub mod repl;
+/// Clean-room `rook build-shlib` shared-object compiler (`R CMD SHLIB` counterpart).
+pub mod shlib_cmd;
 
 pub use cli::{
-    Fc1Action, Fc1Options, FmtMode, PassStage, RookCommand, TargetOverrides, WasmFeaturesPreset,
-    WasmLinkerMode, driver_err, parse_fc1_args, parse_rook_args,
+    BuildShlibOptions, Fc1Action, Fc1Options, FmtMode, PassStage, PkgCommand, ReplInitOptions,
+    RookCommand, TargetOverrides, WasmFeaturesPreset, WasmLinkerMode, driver_err, parse_fc1_args,
+    parse_rook_args,
+};
+pub use doc_cmd::{
+    FunctionDocSpec, GeneratedDocsReport, execute_doc_command, extract_verified_file_docs,
+    generate_docs_for_target, render_spec_to_rd, render_specs_to_markdown,
+};
+pub use lsp::{
+    LspPosition, LspRange, LspServer, byte_offset_to_lsp_pos, compute_line_starts,
+    lsp_pos_to_byte_offset, read_lsp_frame, rook_error_to_lsp_diagnostic, run_lsp_server,
+    span_to_lsp_range, write_lsp_frame,
 };
 pub use pipeline::{InputFormat, execute_fc1, execute_rook_command, run_repl};
+pub use pkg_cmd::{build_pkg_archive_from_dir, execute_pkg_command};
+pub use repl::{
+    BufReadTtyAdapter, CompletionItem, CompletionKind, InMemoryTtyAdapter, RawAnsiTtyEditor,
+    ReplCompleteness, ScriptedTtyEvent, TtyLinePort, TtyReadOutcome, check_repl_completeness,
+    complete_r_line, parse_renviron_text, run_repl_with_options, run_repl_with_port,
+};
+pub use shlib_cmd::{
+    OsShlibToolRunner, ShlibCompilerPlan, ShlibPlatformKind, ShlibSourceLang, ShlibToolRunner,
+    execute_build_shlib_in_dir, execute_build_shlib_with_runner, plan_shlib_invocation,
+};
 
 use rook_codegen::LlvmToolDriver;
 use rook_error::{RookError, RookResult};

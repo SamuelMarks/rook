@@ -84,6 +84,7 @@ compile_commands.json
 # 4. R, `rook-oracle`, `rook-lit`, & Temporary Test Sandboxes
 # ==============================================================================
 .Rhistory
+.rook_history
 .RData
 .RDataTmp
 .Rapp.history

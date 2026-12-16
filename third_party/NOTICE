@@ -136,3 +136,12 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+---
+
+## `rook` Clean-Room `datasets::` Synthetic Statistical Fixtures (`crates/rook-eval/src/std_packages.rs`)
+
+- **Origin**: Authored 100% clean-room from closed-form mathematical equations by Rook Contributors
+- **SPDX-License-Identifier**: `Apache-2.0 WITH LLVM-exception` AND `CC0-1.0`
+- **Datasets**: `penguins` (R 4.5+ 8-column morphometric schema), `iris`, `mtcars`, `volcano` (`87 x 61` Gaussian ridge matrix), `BOD` (exponential saturation curve), `pressure` (Clausius-Clapeyron vapor curve), `trees` (cylindrical allometry), `faithful` (bimodal periodic fixture)
+- **Provenance Note**: Generated algorithmically in pure Rust with zero external copyrighted or GPL/GFDL dataset tables copied or adapted.

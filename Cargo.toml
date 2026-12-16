@@ -14,6 +14,7 @@ members = [
     "crates/rook-hlrir",
     "crates/rook-rir",
     "crates/rook-rt",
+    "crates/rook-ext-sdk",
     "crates/rook-codegen",
     "crates/rook-eval",
     "crates/rook-wasm",
@@ -40,7 +41,7 @@ categories = ["compilers"]
 [workspace.dependencies]
 derive_more = { version = "2", default-features = false, features = ["std", "display", "error", "from"] }
 rayon = { version = "1.10", default-features = false }
-regex = { version = "1.11", default-features = false, features = ["std"] }
+regex = { version = "1.11", default-features = false, features = ["std", "perf", "unicode"] }
 serde_json = { version = "1", default-features = false, features = ["std"] }
 syn = { version = "2", default-features = false, features = ["full", "parsing"] }
 rook-error = { path = "crates/rook-error", version = "0.0.1" }
@@ -54,6 +55,7 @@ rook-sema = { path = "crates/rook-sema", version = "0.0.1" }
 rook-hlrir = { path = "crates/rook-hlrir", version = "0.0.1" }
 rook-rir = { path = "crates/rook-rir", version = "0.0.1" }
 rook-rt = { path = "crates/rook-rt", version = "0.0.1" }
+rook-ext-sdk = { path = "crates/rook-ext-sdk", version = "0.0.1" }
 rook-codegen = { path = "crates/rook-codegen", version = "0.0.1" }
 rook-eval = { path = "crates/rook-eval", version = "0.0.1" }
 rook-lit = { path = "crates/tools/rook-lit", version = "0.0.1" }

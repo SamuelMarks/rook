@@ -405,6 +405,22 @@ fn build_exhaustive_compiled_plan() -> CompiledClosurePlan {
         });
     }
 
+    ops.push(FastRegOp::LoadUpvalue {
+        dst: r0,
+        upval: rook_eval::fast_plan::UpvalueIdx::from_raw(0),
+    });
+    ops.push(FastRegOp::StoreUpvalue {
+        upval: rook_eval::fast_plan::UpvalueIdx::from_raw(0),
+        src: r0,
+        dst: Some(r0),
+    });
+    ops.push(FastRegOp::CallGeneric {
+        dst: r0,
+        pic: rook_eval::fast_plan::PicSlotIdx::from_raw(0),
+        sym_idx: 0,
+        raw_args: Box::from([(None, RVal::Symbol("x".to_owned()))]),
+    });
+
     let i32_ops = vec![
         I32SelfOp::Const { dst: i0, val: 1 },
         I32SelfOp::Move { dst: i0, src: i0 },
@@ -443,8 +459,15 @@ fn build_exhaustive_compiled_plan() -> CompiledClosurePlan {
 
     CompiledClosurePlan {
         compiled_epoch: BaseGuardEpoch::INITIAL,
+        enclosing_env: rook_eval::vm::EnvGenId::new(rook_eval::vm::Vm::GLOBAL_ENV, 0),
         self_name: Some("self_fn".to_owned()),
         slot_names: vec!["x".to_owned()],
+        upvalues: vec![rook_eval::fast_plan::UpvalueSlot {
+            env_gen: rook_eval::vm::EnvGenId::new(3, 1),
+            sym_idx: 0,
+        }],
+        guarded_syms: vec!["+".to_owned()],
+        pics: rook_eval::oop::PicTable::with_count(1),
         param_count: 1,
         reg_count: 2,
         f64_reg_count: 1,
@@ -514,6 +537,7 @@ fn build_v2_comprehensive_bundle() -> AotBundle {
         env_id: 2,
         purity_tier: ClosurePurityTier::EligibleFastPlan,
         fast_plan: Some(Rc::new(build_exhaustive_compiled_plan())),
+        attrs: RAttrs::default(),
     };
     let cl_dyn = ClosureVal {
         id: 102,
@@ -526,6 +550,7 @@ fn build_v2_comprehensive_bundle() -> AotBundle {
         env_id: 2,
         purity_tier: ClosurePurityTier::DynamicFallbackOnly,
         fast_plan: None,
+        attrs: RAttrs::default(),
     };
 
     let stmts = vec![
@@ -633,8 +658,11 @@ fn rookaot_v2_roundtrip_truncation_and_corruption_cover_all_branches() -> RookRe
     // Helper building minimal closure+plan prefix up to specific inner tags
     let plan_prefix = |extra: &[u8]| -> Vec<u8> {
         // str_count=0, stmt_count=1, Closure(7), id=1, params=0, body=Null(0), env=2, purity=0, has_plan=1,
-        // epoch=0, self_name=0, slots=0, p=0, r=0, f64=0, i32=0, b=0, sv=0
-        let mut p = vec![0, 1, 7, 1, 0, 0, 2, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        // epoch=0, enc_slot=0, enc_gen=0, self_name=0, slots=0, upvals=0, guarded=0, pics=0,
+        // p=0, r=0, f64=0, i32=0, b=0, sv=0
+        let mut p = vec![
+            0, 1, 7, 1, 0, 0, 2, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
         p.extend_from_slice(extra);
         p
     };
@@ -928,4 +956,201 @@ fn rook_call_foreign_bridge_covers_all_marshaling_and_error_branches() -> RookRe
         )?;
     }
     Ok(())
+}
+
+/// Mock `(SexpVal, SexpVal) -> F64SliceMut` native kernel returning `p0`.
+///
+/// # Arguments
+/// * `p0` - First matrix buffer pointer.
+/// * `_p1` - Second matrix buffer pointer.
+///
+/// # Returns
+/// `p0` unchanged.
+const extern "C" fn mock_dgemm_ret_p0(p0: *mut u8, _p1: *mut u8) -> *mut u8 {
+    p0
+}
+
+/// Mock `(SexpVal, SexpVal) -> F64SliceMut` native kernel returning `p1`.
+///
+/// # Arguments
+/// * `_p0` - First matrix buffer pointer.
+/// * `p1` - Second matrix buffer pointer.
+///
+/// # Returns
+/// `p1` unchanged.
+const extern "C" fn mock_dgemm_ret_p1(_p0: *mut u8, p1: *mut u8) -> *mut u8 {
+    p1
+}
+
+/// Mock `(SexpVal, SexpVal) -> F64SliceMut` native kernel returning `null_mut()` to force dynamic fallback.
+///
+/// # Arguments
+/// * `_p0` - First matrix buffer pointer.
+/// * `_p1` - Second matrix buffer pointer.
+///
+/// # Returns
+/// `null_mut()`.
+const extern "C" fn mock_dgemm_ret_null(_p0: *mut u8, _p1: *mut u8) -> *mut u8 {
+    core::ptr::null_mut()
+}
+
+/// Verifies `Vm::try_invoke_native_kernel` square 2-D `DGEMM` `(SexpVal, SexpVal) -> F64SliceMut`
+/// fast path and every guard/fallback branch in `vm.rs`.
+#[test]
+fn dgemm_sexp_native_kernel_fast_path_and_all_guards_are_covered() -> RookResult<()> {
+    use rook_rt::abi::{
+        NativeKernelEntry, NativeKernelFn, NativeKernelSig, NativeParamAbi, NativeRetAbi,
+        rook_rt_matmul_blas,
+    };
+
+    let sig = NativeKernelSig::new(
+        vec![NativeParamAbi::SexpVal, NativeParamAbi::SexpVal],
+        NativeRetAbi::F64SliceMut,
+    );
+    let sig_hash = sig.sig_hash();
+
+    let mut s = RSession::default();
+    let k_blas = s.vm.register_native_kernel(NativeKernelEntry {
+        symbol_name: "mm_blas".to_owned(),
+        fn_ptr: NativeKernelFn::Slice2(rook_rt_matmul_blas).raw_ptr(),
+        arity: 2,
+        sig_hash,
+        required_base_epoch: 0,
+    });
+    let k_p0 = s.vm.register_native_kernel(NativeKernelEntry {
+        symbol_name: "mm_p0".to_owned(),
+        fn_ptr: NativeKernelFn::Slice2(mock_dgemm_ret_p0).raw_ptr(),
+        arity: 2,
+        sig_hash,
+        required_base_epoch: 0,
+    });
+    let k_p1 = s.vm.register_native_kernel(NativeKernelEntry {
+        symbol_name: "mm_p1".to_owned(),
+        fn_ptr: NativeKernelFn::Slice2(mock_dgemm_ret_p1).raw_ptr(),
+        arity: 2,
+        sig_hash,
+        required_base_epoch: 0,
+    });
+    let k_null = s.vm.register_native_kernel(NativeKernelEntry {
+        symbol_name: "mm_null".to_owned(),
+        fn_ptr: NativeKernelFn::Slice2(mock_dgemm_ret_null).raw_ptr(),
+        arity: 2,
+        sig_hash,
+        required_base_epoch: 0,
+    });
+    let _ = s.eval_source(
+        FileId::MIN,
+        r#"
+        mm_blas <- function(a, b) a %*% b
+        mm_p0 <- function(a, b) a %*% b
+        mm_p1 <- function(a, b) a %*% b
+        mm_null <- function(a, b) a %*% b
+        "#,
+    )?;
+
+    let mk_mat = |vals: Vec<RDouble>, dim: Option<Vec<usize>>, no_na: bool, attrs_extra: u8| {
+        let mut custom = BTreeMap::new();
+        if attrs_extra == 2 {
+            custom.insert("tag".to_owned(), RVal::Null);
+        }
+        let dimnames = if attrs_extra == 1 {
+            Some(vec![None, None])
+        } else {
+            None
+        };
+        RVal::Atomic(Rc::new(VecBox::with_no_na(
+            AtomicStorage::Double(vals),
+            RAttrs {
+                names: None,
+                dim,
+                dimnames,
+                class: None,
+                custom,
+            },
+            no_na,
+        )))
+    };
+
+    let d4 = vec![
+        RDouble::from_f64(1.0),
+        RDouble::from_f64(2.0),
+        RDouble::from_f64(3.0),
+        RDouble::from_f64(4.0),
+    ];
+    let sq2 = mk_mat(d4.clone(), Some(vec![2, 2]), true, 0);
+
+    // Valid BLAS, p0-alias, p1-alias, and null deopt returns
+    ensure(
+        s.vm.try_invoke_native_kernel(k_blas, &[sq2.clone(), sq2.clone()])
+            .is_some(),
+        "square 2x2 DGEMM succeeds",
+    )?;
+    ensure(
+        s.vm.try_invoke_native_kernel(k_p0, &[sq2.clone(), sq2.clone()])
+            .is_some(),
+        "p0 alias return succeeds without double-free",
+    )?;
+    ensure(
+        s.vm.try_invoke_native_kernel(k_p1, &[sq2.clone(), sq2.clone()])
+            .is_some(),
+        "p1 alias return succeeds without double-free",
+    )?;
+    ensure(
+        s.vm.try_invoke_native_kernel(k_null, &[sq2.clone(), sq2.clone()])
+            .is_none(),
+        "null return triggers dynamic fallback",
+    )?;
+
+    // Exhaustive rejection guards
+    let int_v = RVal::int_vec(vec![RInteger::ONE; 4]);
+    let no_dim = mk_mat(d4.clone(), None, true, 0);
+    let na_mat = mk_mat(d4.clone(), Some(vec![2, 2]), false, 0);
+    let zero_mat = mk_mat(Vec::new(), Some(vec![0, 0]), true, 0);
+    let rect_mat = mk_mat(vec![RDouble::ONE; 6], Some(vec![2, 3]), true, 0);
+    let sq3 = mk_mat(vec![RDouble::ONE; 9], Some(vec![3, 3]), true, 0);
+    let dn_mat = mk_mat(d4.clone(), Some(vec![2, 2]), true, 1);
+    let cust_mat = mk_mat(d4, Some(vec![2, 2]), true, 2);
+
+    for pair in [
+        [RVal::Null, sq2.clone()],
+        [sq2.clone(), RVal::Null],
+        [int_v.clone(), sq2.clone()],
+        [sq2.clone(), int_v],
+        [no_dim.clone(), sq2.clone()],
+        [sq2.clone(), no_dim],
+        [na_mat.clone(), sq2.clone()],
+        [sq2.clone(), na_mat],
+        [zero_mat, sq2.clone()],
+        [rect_mat.clone(), sq2.clone()],
+        [sq2.clone(), rect_mat],
+        [sq2.clone(), sq3],
+        [dn_mat.clone(), sq2.clone()],
+        [sq2.clone(), dn_mat],
+        [cust_mat.clone(), sq2.clone()],
+        [sq2, cust_mat],
+    ] {
+        ensure(
+            s.vm.try_invoke_native_kernel(k_blas, &pair).is_none(),
+            "non-qualifying DGEMM argument pair falls back to None",
+        )?;
+    }
+
+    // Also test unknown signature hash fallthrough at end of try_invoke_native_kernel
+    let bad_sig = NativeKernelSig::new(
+        vec![NativeParamAbi::I32, NativeParamAbi::I32],
+        NativeRetAbi::F64,
+    );
+    let k_unknown = s.vm.register_native_kernel(NativeKernelEntry {
+        symbol_name: "mm_bad_sig".to_owned(),
+        fn_ptr: NativeKernelFn::Slice2(mock_dgemm_ret_null).raw_ptr(),
+        arity: 2,
+        sig_hash: bad_sig.sig_hash(),
+        required_base_epoch: 0,
+    });
+    let _ = s.eval_source(FileId::MIN, "mm_bad_sig <- function(a, b) a + b\n")?;
+    ensure(
+        s.vm.try_invoke_native_kernel(k_unknown, &[RVal::Null, RVal::Null])
+            .is_none(),
+        "unrecognized 2-arg signature returns None",
+    )
 }

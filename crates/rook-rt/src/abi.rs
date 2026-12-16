@@ -18,10 +18,10 @@
 
 pub use crate::native_kernel::{
     KernelId, NativeKernelDescriptor, NativeKernelEntry, NativeKernelFn, NativeKernelSig,
-    NativeParamAbi, NativeRetAbi, alloc_f64_kernel_buf_from_rdouble, native_kernel_descriptor_size,
-    rook_rt_alloc_vec, rook_rt_buf_len, rook_rt_ensure_unique, rook_rt_fill_zero,
-    rook_rt_matmul_blas, rook_rt_release, rook_rt_retain, take_f64_kernel_buf_to_rdouble,
-    try_words_for_kernel_buf,
+    NativeParamAbi, NativeRetAbi, alloc_f64_kernel_buf_from_f64, alloc_f64_kernel_buf_from_rdouble,
+    native_kernel_descriptor_size, read_f64_kernel_buf, rook_rt_alloc_vec, rook_rt_buf_len,
+    rook_rt_ensure_unique, rook_rt_fill_zero, rook_rt_matmul_blas, rook_rt_release, rook_rt_retain,
+    take_f64_kernel_buf_to_rdouble, try_words_for_kernel_buf,
 };
 
 use core::fmt;

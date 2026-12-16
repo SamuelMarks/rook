@@ -680,6 +680,24 @@ export class RookSession {
   }
 
   /**
+   * Drains the latest binary `RKCV\x01` Canvas2D scene command stream produced by `wasmCanvasDevice()`.
+   *
+   * @returns {Uint8Array} Raw `RKCV\x01` frame packet (`empty` when no canvas device frames exist).
+   */
+  takeCanvasStream() {
+    const { slotBufId, slotPtr } = this.bridge.allocOutSlot();
+    try {
+      const st = this.bridge.exports.rook_wasm_take_canvas_stream(this.sessionId, slotPtr) >>> 0;
+      if (st !== WASM_STATUS.OK) {
+        throw new RookWasmError("invalid session handle in takeCanvasStream()", st, "E0907");
+      }
+      return this.bridge.takeBufferBytes(this.bridge.readU32At(slotPtr));
+    } finally {
+      this.bridge.exports.rook_wasm_buf_free(slotBufId);
+    }
+  }
+
+  /**
    * Returns the estimated live heap byte footprint of this session.
    *
    * @returns {bigint} Estimated heap usage in bytes.
@@ -718,4 +736,299 @@ export class RookSession {
   [Symbol.dispose]() {
     this.dispose();
   }
+}
+
+/**
+ * Formats 4 RGBA8 bytes into a CSS `rgba(r, g, b, a)` color string.
+ *
+ * @param {number} r - Red channel (`0..255`).
+ * @param {number} g - Green channel (`0..255`).
+ * @param {number} b - Blue channel (`0..255`).
+ * @param {number} a - Alpha channel (`0..255`).
+ * @returns {string} CSS `rgba(...)` color string.
+ */
+function formatRgbaCss(r, g, b, a) {
+  return `rgba(${r}, ${g}, ${b}, ${(a / 255).toFixed(4)})`;
+}
+
+/**
+ * Maps an R `lty` integer code (`0..6`) and line width `lwd` into a Canvas2D dash array.
+ *
+ * @param {number} lty - R line type code (`0..6`).
+ * @param {number} lwd - Stroke width in points.
+ * @returns {number[]} Canvas2D `setLineDash` array.
+ */
+function canvasDashPattern(lty, lwd) {
+  const w = Math.max(lwd, 0.5);
+  if (lty <= 1) {
+    return [];
+  }
+  if (lty === 2) {
+    return [4 * w, 4 * w];
+  }
+  if (lty === 3) {
+    return [w, 3 * w];
+  }
+  return [2 * w, 2 * w, 6 * w, 2 * w];
+}
+
+/**
+ * Replays a binary `RKCV\x01` scene stream emitted by `wasmCanvasDevice()` onto an HTML5
+ * `<canvas>` / `OffscreenCanvas` 2D rendering context.
+ *
+ * @param {Uint8Array} packetBytes - Binary `RKCV\x01` frame returned by `session.takeCanvasStream()`.
+ * @param {CanvasRenderingContext2D} ctx2d - Target HTML5 / OffscreenCanvas 2D rendering context.
+ * @returns {{ widthPt: number, heightPt: number, commandCount: number }} Decoded frame metadata.
+ */
+export function replayCanvasStream(packetBytes, ctx2d) {
+  if (packetBytes.byteLength < 29) {
+    throw new RookWasmError(
+      "truncated RKCV\\x01 canvas stream header",
+      WASM_STATUS.BUNDLE_CORRUPT,
+      "E1501",
+    );
+  }
+  const magic = TEXT_DECODER.decode(packetBytes.subarray(0, 4));
+  if (magic !== "RKCV" || packetBytes[4] !== 1) {
+    throw new RookWasmError(
+      "invalid RKCV\\x01 canvas stream magic or version",
+      WASM_STATUS.BUNDLE_CORRUPT,
+      "E1501",
+    );
+  }
+  const dv = new DataView(packetBytes.buffer, packetBytes.byteOffset, packetBytes.byteLength);
+  const widthPt = dv.getFloat64(5, true);
+  const heightPt = dv.getFloat64(13, true);
+  const bgR = packetBytes[21];
+  const bgG = packetBytes[22];
+  const bgB = packetBytes[23];
+  const bgA = packetBytes[24];
+  const cmdCount = dv.getUint32(25, true);
+
+  ctx2d.clearRect(0, 0, widthPt, heightPt);
+  if (bgA > 0) {
+    ctx2d.fillStyle = formatRgbaCss(bgR, bgG, bgB, bgA);
+    ctx2d.fillRect(0, 0, widthPt, heightPt);
+  }
+
+  let off = 29;
+  let clipOpen = false;
+  const lineCaps = ["round", "butt", "square"];
+  const lineJoins = ["round", "miter", "bevel"];
+
+  for (let cmd = 0; cmd < cmdCount; cmd += 1) {
+    const op = packetBytes[off];
+    off += 1;
+    if (op === 1) {
+      const x = dv.getFloat64(off, true);
+      const y = dv.getFloat64(off + 8, true);
+      const w = dv.getFloat64(off + 16, true);
+      const h = dv.getFloat64(off + 24, true);
+      off += 32;
+      if (clipOpen) {
+        ctx2d.restore();
+      }
+      ctx2d.save();
+      ctx2d.beginPath();
+      ctx2d.rect(x, y, w, h);
+      ctx2d.clip();
+      clipOpen = true;
+    } else if (op === 2) {
+      const col = formatRgbaCss(
+        packetBytes[off],
+        packetBytes[off + 1],
+        packetBytes[off + 2],
+        packetBytes[off + 3],
+      );
+      const lwd = dv.getFloat64(off + 4, true);
+      const lty = packetBytes[off + 12];
+      const lend = packetBytes[off + 13];
+      const ljoin = packetBytes[off + 14];
+      const nPts = dv.getUint32(off + 15, true);
+      off += 19;
+      ctx2d.strokeStyle = col;
+      ctx2d.lineWidth = lwd;
+      ctx2d.setLineDash(canvasDashPattern(lty, lwd));
+      ctx2d.lineCap = lineCaps[lend];
+      ctx2d.lineJoin = lineJoins[ljoin];
+      ctx2d.beginPath();
+      for (let i = 0; i < nPts; i += 1) {
+        const px = dv.getFloat64(off, true);
+        const py = dv.getFloat64(off + 8, true);
+        off += 16;
+        if (i === 0) {
+          ctx2d.moveTo(px, py);
+        } else {
+          ctx2d.lineTo(px, py);
+        }
+      }
+      ctx2d.stroke();
+    } else if (op === 3) {
+      const hasFill = packetBytes[off] !== 0;
+      const fillCss = formatRgbaCss(
+        packetBytes[off + 1],
+        packetBytes[off + 2],
+        packetBytes[off + 3],
+        packetBytes[off + 4],
+      );
+      const hasStroke = packetBytes[off + 5] !== 0;
+      const strokeCss = formatRgbaCss(
+        packetBytes[off + 6],
+        packetBytes[off + 7],
+        packetBytes[off + 8],
+        packetBytes[off + 9],
+      );
+      const lwd = dv.getFloat64(off + 10, true);
+      const lty = packetBytes[off + 18];
+      const evenOdd = packetBytes[off + 19] !== 0;
+      const nRings = dv.getUint32(off + 20, true);
+      off += 24;
+      ctx2d.beginPath();
+      for (let r = 0; r < nRings; r += 1) {
+        const rLen = dv.getUint32(off, true);
+        off += 4;
+        for (let i = 0; i < rLen; i += 1) {
+          const px = dv.getFloat64(off, true);
+          const py = dv.getFloat64(off + 8, true);
+          off += 16;
+          if (i === 0) {
+            ctx2d.moveTo(px, py);
+          } else {
+            ctx2d.lineTo(px, py);
+          }
+        }
+        ctx2d.closePath();
+      }
+      if (hasFill) {
+        ctx2d.fillStyle = fillCss;
+        ctx2d.fill(evenOdd ? "evenodd" : "nonzero");
+      }
+      if (hasStroke) {
+        ctx2d.strokeStyle = strokeCss;
+        ctx2d.lineWidth = lwd;
+        ctx2d.setLineDash(canvasDashPattern(lty, lwd));
+        ctx2d.stroke();
+      }
+    } else if (op === 4) {
+      const x = dv.getFloat64(off, true);
+      const y = dv.getFloat64(off + 8, true);
+      const w = dv.getFloat64(off + 16, true);
+      const h = dv.getFloat64(off + 24, true);
+      const hasFill = packetBytes[off + 32] !== 0;
+      const fillCss = formatRgbaCss(
+        packetBytes[off + 33],
+        packetBytes[off + 34],
+        packetBytes[off + 35],
+        packetBytes[off + 36],
+      );
+      const hasStroke = packetBytes[off + 37] !== 0;
+      const strokeCss = formatRgbaCss(
+        packetBytes[off + 38],
+        packetBytes[off + 39],
+        packetBytes[off + 40],
+        packetBytes[off + 41],
+      );
+      const lwd = dv.getFloat64(off + 42, true);
+      const lty = packetBytes[off + 50];
+      off += 51;
+      if (hasFill) {
+        ctx2d.fillStyle = fillCss;
+        ctx2d.fillRect(x, y, w, h);
+      }
+      if (hasStroke) {
+        ctx2d.strokeStyle = strokeCss;
+        ctx2d.lineWidth = lwd;
+        ctx2d.setLineDash(canvasDashPattern(lty, lwd));
+        ctx2d.strokeRect(x, y, w, h);
+      }
+    } else if (op === 5) {
+      const cx = dv.getFloat64(off, true);
+      const cy = dv.getFloat64(off + 8, true);
+      const r = dv.getFloat64(off + 16, true);
+      const hasFill = packetBytes[off + 24] !== 0;
+      const fillCss = formatRgbaCss(
+        packetBytes[off + 25],
+        packetBytes[off + 26],
+        packetBytes[off + 27],
+        packetBytes[off + 28],
+      );
+      const hasStroke = packetBytes[off + 29] !== 0;
+      const strokeCss = formatRgbaCss(
+        packetBytes[off + 30],
+        packetBytes[off + 31],
+        packetBytes[off + 32],
+        packetBytes[off + 33],
+      );
+      const lwd = dv.getFloat64(off + 34, true);
+      const lty = packetBytes[off + 42];
+      off += 43;
+      ctx2d.beginPath();
+      ctx2d.arc(cx, cy, r, 0, Math.PI * 2);
+      if (hasFill) {
+        ctx2d.fillStyle = fillCss;
+        ctx2d.fill();
+      }
+      if (hasStroke) {
+        ctx2d.strokeStyle = strokeCss;
+        ctx2d.lineWidth = lwd;
+        ctx2d.setLineDash(canvasDashPattern(lty, lwd));
+        ctx2d.stroke();
+      }
+    } else if (op === 6) {
+      const x = dv.getFloat64(off, true);
+      const y = dv.getFloat64(off + 8, true);
+      const w = dv.getFloat64(off + 16, true);
+      const h = dv.getFloat64(off + 24, true);
+      const cols = dv.getUint32(off + 32, true);
+      const rows = dv.getUint32(off + 36, true);
+      const interp = packetBytes[off + 40] !== 0;
+      const byteLen = dv.getUint32(off + 41, true);
+      off += 45;
+      const pixels = new Uint8ClampedArray(packetBytes.subarray(off, off + byteLen));
+      off += byteLen;
+      ctx2d.imageSmoothingEnabled = interp;
+      ctx2d.putImageData({ width: cols, height: rows, data: pixels, destWidth: w, destHeight: h }, x, y);
+    } else {
+      const x = dv.getFloat64(off, true);
+      const y = dv.getFloat64(off + 8, true);
+      const col = formatRgbaCss(
+        packetBytes[off + 16],
+        packetBytes[off + 17],
+        packetBytes[off + 18],
+        packetBytes[off + 19],
+      );
+      const sizePt = dv.getFloat64(off + 20, true);
+      const face = packetBytes[off + 28];
+      const hadj = dv.getFloat64(off + 29, true);
+      const vadj = dv.getFloat64(off + 37, true);
+      const rotDeg = dv.getFloat64(off + 45, true);
+      off += 53;
+      const famLen = dv.getUint32(off, true);
+      off += 4;
+      const famStr = TEXT_DECODER.decode(packetBytes.subarray(off, off + famLen));
+      off += famLen;
+      const txtLen = dv.getUint32(off, true);
+      off += 4;
+      const txtStr = TEXT_DECODER.decode(packetBytes.subarray(off, off + txtLen));
+      off += txtLen;
+      const weight = face === 2 || face === 4 ? "bold " : "";
+      const style = face === 3 || face === 4 ? "italic " : "";
+      const cssFam = famStr.length > 0 ? famStr : "sans-serif";
+      ctx2d.save();
+      ctx2d.translate(x, y);
+      if (rotDeg !== 0) {
+        ctx2d.rotate((-rotDeg * Math.PI) / 180);
+      }
+      ctx2d.font = `${style}${weight}${sizePt.toFixed(2)}px ${cssFam}`;
+      ctx2d.fillStyle = col;
+      ctx2d.textAlign = hadj < 0.25 ? "left" : hadj > 0.75 ? "right" : "center";
+      ctx2d.fillText(txtStr, 0, vadj * 0.74 * sizePt);
+      ctx2d.restore();
+    }
+  }
+
+  if (clipOpen) {
+    ctx2d.restore();
+  }
+  return { widthPt, heightPt, commandCount: cmdCount };
 }

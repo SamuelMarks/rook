@@ -8,6 +8,8 @@
 pub mod arith;
 /// Column-major matrices, N-D arrays, and `BLAS`/`LAPACK` linear algebra wrappers.
 pub mod arrays;
+/// Functional combinators, set/vector ops, bitwise intrinsics, and R 4.6 metadata.
+pub mod base_utils;
 /// Core base primitives, operators, predicates, coercions, and attribute setters.
 pub mod builtins;
 /// Extended sequence, string, regex, NSE, environment, condition, and S4 builtins.
@@ -18,6 +20,14 @@ pub mod bundle;
 pub mod bundle_plan;
 /// Coercion hierarchy, `as.*` conversions, `c()`, and binary attribute propagation.
 pub mod coerce;
+/// R 4.6 connection constructors, stream lifecycle, and `sink` diversions.
+pub mod conn_builtins;
+/// Strongly-typed Copy-On-Modify (`COW`) `data.frame` engine and compact `RowNamesStorage`.
+pub mod dataframe;
+/// Interactive R 4.6 step debugger (`browser`, `debug`, `trace`, `traceback`, `recover`).
+pub mod debugger;
+/// R 4.6 dynamic shared-library builtins (`dyn.load`, `dyn.unload`, `is.loaded`, `.C`, `.Fortran`).
+pub mod dynlib_builtins;
 /// Epoch-guarded register bytecode closure plans and indexed frame slots.
 pub mod fast_plan;
 /// Unboxed scalar (`f64`/`i32`) register inference, small-vector SROA, and scalar self-recursion.
@@ -26,12 +36,52 @@ pub mod fast_scalar;
 pub mod ffi_eval;
 /// Exact R 4.x `print()`, `formatReal`, matrix/list/S4 display, and `deparse()`.
 pub mod format;
+/// Clean-room `grDevices::`, Base `graphics::`, and `grid::` display-list plotting builtins.
+pub mod graphics_builtins;
+/// Clean-room `.Rd` documentation parser, terminal/HTML5 renderer, `?` / `help()`, and `example()`.
+pub mod help_rd;
+/// Active/locked bindings, weakrefs, finalizers, `AltRep`, `srcref`, and `lengths()`.
+pub mod hooks_srcref;
+/// Text, CSV/TSV, binary (`readBin`/`writeBin`), and script I/O builtins.
+pub mod io_builtins;
+/// Complex/pivoted `LAPACK` and sparse `dgCMatrix` / `lgCMatrix` builtins.
+pub mod linalg_sparse_builtins;
 /// Homoiconic lowering from `rook-ast::AstModule` into `RVal`.
 pub mod lower_ast;
+/// R 4.6 `NamespaceArena`, dual lexical/attached `search()` graph, `library()`, and `use()`.
+pub mod namespace;
 /// S3 (`UseMethod`, `NextMethod`, Group & Internal Generics) and S4 multiple dispatch.
 pub mod oop;
+/// Multi-core `parallel::` worker clusters and `L'Ecuyer-CMRG` stream engine.
+pub mod parallel;
+/// Strongly-typed `DESCRIPTION` (DCF), `NAMESPACE`, and `.rookpkg` (`ROOKPKG\x01`) archive codecs.
+pub mod pkg_manifest;
+/// Deterministic & sampling CPU, memory, and COW copy profiler (`Rprof`, `summaryRprof`, `Rprofmem`, `tracemem`).
+pub mod profiler;
+/// Multi-engine R 4.6 regular-expression builtins (`grep*`, `*sub`, `*regexpr`, `*regexec`, `regmatches`, `strsplit`).
+pub mod regex_builtins;
+/// Relational joins (`merge`), grouping, contingency tables, and `cut` / `findInterval`.
+pub mod relational;
+/// Complete `methods::` S4 Meta-Object Protocol, `ReferenceClasses`, and internal generics.
+pub mod s4_mop;
+/// Deterministic PRNG, special math, and all 20 `d/p/q/r` probability distribution builtins.
+pub mod stats_builtins;
+/// Classical `"htest"` hypothesis test suite and `kmeans` clustering builtins.
+pub mod stats_htest;
+/// Wilkinson-Rogers formula engine, `model.matrix` contrasts, `lm`, and `IRLS` `glm`.
+pub mod stats_models;
+/// Descriptive statistics, `fft`, quadrature, root-finding, splines, and `optim` builtins.
+pub mod stats_numerics;
+/// Bundled clean-room R 4.6 standard packages and synthetic statistical datasets (`datasets::`).
+pub mod std_packages;
+/// String manipulation, character encoding, `iconv`, locale, and `sprintf` builtins.
+pub mod string_builtins;
 /// Subsetting (`[`, `[[`, `$`) and single-owner zero-copy subassignment (`[<-`, `[[<-`, `$<-`).
 pub mod subset;
+/// Filesystem, OS `Sys.*`/`file.*`, and `RDS` v3 / `RData` builtins.
+pub mod sys_rds_builtins;
+/// Clean-room R 4.6 temporal types (`Date`, `POSIXct`, `POSIXlt`, `difftime`) and `ClockPort`.
+pub mod temporal;
 /// Runtime `RVal`, `VecBox`, `ListBox`, `LangCall`, `ClosureVal`, and `EvalFlow` types.
 pub mod value;
 /// Virtual machine, lexical environments, lazy promises, conditions, and special forms.
@@ -48,6 +98,13 @@ pub use bundle::{
     AotBundle as PreloweredBundle, BUNDLE_MAGIC, BUNDLE_MAGIC_V1, BUNDLE_MAGIC_V2, OptLevelTag,
     precompile_bundle_closures,
 };
+pub use parallel::{FixedParallelHostAdapter, OsParallelHostAdapter, ParallelHostPort};
+pub use pkg_manifest::{
+    DepVersionOp, DynLibDirective, ImportDirective, ImportFromSymbol, NamespaceSpec,
+    PackageDepSpec, PackageManifest, PackageVersion, ROOKPKG_MAGIC_V1, RookPkgArchive,
+    S3MethodDirective, is_valid_r_package_name, parse_collate_tokens, parse_dcf_key_values,
+};
+pub use std_packages::{DatasetKind, StdPackageKind};
 
 /// Persistent R 4.x evaluation session maintaining `.GlobalEnv`, S3/S4 tables, and captured stdout.
 pub struct RSession {
@@ -80,6 +137,35 @@ impl RSession {
         }
     }
 
+    /// Constructs a deterministic in-memory [`RSession`] backed by [`rook_rt::HostIoBundle::in_memory`].
+    ///
+    /// # Arguments
+    /// * `trailing_args` - Command-line arguments following `--`.
+    ///
+    /// # Returns
+    /// Initialized virtualized [`RSession`].
+    #[must_use]
+    pub fn with_in_memory_io(trailing_args: Vec<String>) -> Self {
+        Self {
+            vm: Vm::with_in_memory_io(trailing_args),
+        }
+    }
+
+    /// Constructs an [`RSession`] injected with a custom hexagonal [`rook_rt::HostIoBundle`].
+    ///
+    /// # Arguments
+    /// * `trailing_args` - Command-line arguments following `--`.
+    /// * `io_host` - Custom [`rook_rt::HostIoBundle`] ports.
+    ///
+    /// # Returns
+    /// Initialized [`RSession`].
+    #[must_use]
+    pub fn with_host_io(trailing_args: Vec<String>, io_host: rook_rt::HostIoBundle) -> Self {
+        Self {
+            vm: Vm::with_host_io(trailing_args, io_host),
+        }
+    }
+
     /// Evaluates an R script or REPL snippet in `.GlobalEnv`, auto-`print()`ing visible top-level results!
     ///
     /// # Arguments
@@ -92,8 +178,93 @@ impl RSession {
     /// # Errors
     /// Propagates lexical, syntax, or uncaught runtime [`rook_error::RookError`]s.
     pub fn eval_source(&mut self, file: FileId, source: &str) -> RookResult<EvalOutput> {
-        let stmts = parse_and_lower_r(file, source)?;
-        self.eval_statements(&stmts)
+        let stmts = if self.vm.keep_source_enabled() {
+            let (annotated, _, _) =
+                hooks_srcref::parse_and_lower_r_with_srcref(&mut self.vm, file, "<text>", source)?;
+            annotated
+        } else {
+            parse_and_lower_r(file, source)?
+        };
+        let out = self.eval_statements(&stmts)?;
+        Self::unwrap_top_flow(
+            self.vm
+                .drain_pending_finalizers()
+                .map(|()| EvalOutput::invis(RVal::Null)),
+        )?;
+        Ok(out)
+    }
+
+    /// Overrides the target [`rook_core::PointerWidth`] enforced on 64-bit vs 32-bit `wasm32` allocations.
+    ///
+    /// # Arguments
+    /// * `width` - Target [`rook_core::PointerWidth`].
+    pub const fn set_pointer_width(&mut self, width: rook_core::PointerWidth) {
+        self.vm.set_pointer_width(width);
+    }
+
+    /// Registers a custom Rust [`rook_rt::AltRepBacking`] class on this session's `AltRepRegistry`.
+    ///
+    /// # Arguments
+    /// * `class_name` - Non-empty class identifier.
+    /// * `package_name` - Owning package or embedder name.
+    /// * `deserializer` - Optional `RDS` state byte decoder.
+    ///
+    /// # Returns
+    /// Assigned [`rook_core::AltRepClassId`].
+    ///
+    /// # Errors
+    /// Propagates empty-name validation errors.
+    pub fn register_altrep_class(
+        &mut self,
+        class_name: &str,
+        package_name: &str,
+        deserializer: Option<rook_rt::AltRepStateDeserializer>,
+    ) -> RookResult<rook_core::AltRepClassId> {
+        self.vm
+            .register_altrep_class(class_name, package_name, deserializer)
+    }
+
+    /// Instantiates a registered Rust [`rook_rt::AltRepBacking`] as an [`RVal::AltRep`].
+    ///
+    /// # Arguments
+    /// * `class_id` - Registered [`rook_core::AltRepClassId`].
+    /// * `backing` - Shared [`rook_rt::AltRepBacking`] implementation.
+    ///
+    /// # Returns
+    /// Virtual [`RVal::AltRep`].
+    ///
+    /// # Errors
+    /// Propagates unknown `class_id` or 32-bit `E0906` bounds errors.
+    pub fn make_altrep_rval(
+        &mut self,
+        class_id: rook_core::AltRepClassId,
+        backing: std::rc::Rc<dyn rook_rt::AltRepBacking>,
+    ) -> RookResult<RVal> {
+        self.vm.make_altrep_rval(class_id, backing)
+    }
+
+    /// Injects a scripted sequence of `Browse[depth]> ` / `recover()` commands via [`debugger::ScriptedDebugPort`].
+    ///
+    /// # Arguments
+    /// * `commands` - Ordered interactive debugger command lines.
+    pub fn set_debug_commands(&mut self, commands: Vec<String>) {
+        self.vm
+            .set_debug_port(Box::new(debugger::ScriptedDebugPort::new(commands)));
+    }
+
+    /// Binds `.Last.value` in `.GlobalEnv` after a top-level REPL expression completes.
+    ///
+    /// # Arguments
+    /// * `val` - Evaluated top-level [`RVal`].
+    pub fn set_last_value(&mut self, val: RVal) {
+        self.vm
+            .set_var(Vm::GLOBAL_ENV, ".Last.value".to_owned(), val);
+    }
+
+    /// Deterministic session shutdown hook executing all unfired `onexit = TRUE` `reg.finalizer`
+    /// and weak-reference callbacks plus remaining `ExternalPtr` C finalizers.
+    pub fn shutdown(&mut self) {
+        self.vm.run_onexit_finalizers();
     }
 
     /// Registers a slice of validated AOT [`rook_rt::NativeKernelEntry`] descriptors before
@@ -107,12 +278,20 @@ impl RSession {
         }
     }
 
-    /// Registers a clean-room [`rook_rt::ForeignCallable`] entrypoint invokable via `.RookCall`.
+    /// Registers a clean-room [`rook_rt::ForeignCallable`] entrypoint invokable via `.RookCall` or `.Call`.
     ///
     /// # Arguments
     /// * `callable` - Foreign C-ABI callable descriptor.
     pub fn register_foreign_callable(&mut self, callable: rook_rt::ForeignCallable) {
         self.vm.register_foreign_callable(callable);
+    }
+
+    /// Injects a custom hexagonal [`rook_rt::DynLibPort`] (e.g., [`rook_rt::InMemoryDynLibAdapter`]).
+    ///
+    /// # Arguments
+    /// * `port` - Boxed [`rook_rt::DynLibPort`] implementation.
+    pub fn set_dynlib_port(&mut self, port: Box<dyn rook_rt::DynLibPort>) {
+        self.vm.set_dynlib_port(port);
     }
 
     /// Deserializes a pre-lowered `ROOKAOT\x01` binary bundle and executes its statements in
@@ -144,13 +323,24 @@ impl RSession {
     fn eval_statements(&mut self, stmts: &[RVal]) -> RookResult<EvalOutput> {
         let mut last = EvalOutput::invis(RVal::Null);
         for stmt in stmts {
+            self.vm.debugger.error_snapshot_captured = false;
             let _ = core::mem::replace(&mut last.value, RVal::Null);
-            let out = Self::unwrap_top_flow(self.vm.eval_expr(stmt, Vm::GLOBAL_ENV))?;
-            if out.visible {
-                let _ =
-                    Self::unwrap_top_flow(self.vm.eval_print(out.value.clone(), Vm::GLOBAL_ENV))?;
+            match self.vm.eval_expr(stmt, Vm::GLOBAL_ENV) {
+                Ok(out) => {
+                    if out.visible {
+                        let _ = Self::unwrap_top_flow(
+                            self.vm.eval_print(out.value.clone(), Vm::GLOBAL_ENV),
+                        )?;
+                    }
+                    last = out;
+                }
+                Err(EvalFlow::AbortToTopLevel) => {
+                    return Ok(EvalOutput::invis(RVal::Null));
+                }
+                Err(other) => {
+                    let _ = Self::unwrap_top_flow(Err(other))?;
+                }
             }
-            last = out;
         }
         Ok(last)
     }
@@ -195,6 +385,14 @@ impl RSession {
         u64::try_from(total).unwrap_or(u64::MAX)
     }
 
+    /// Drains the latest binary `RKCV\x01` `Canvas2D` scene command stream produced by `wasmCanvasDevice()`.
+    ///
+    /// # Returns
+    /// Raw `RKCV\x01` frame bytes (`empty` when no canvas device frames are pending).
+    pub fn take_wasm_canvas_stream(&mut self) -> Vec<u8> {
+        self.vm.take_wasm_canvas_stream()
+    }
+
     /// Converts a top-level [`EvalFlow`] into a [`rook_error::RookError`].
     ///
     /// # Arguments
@@ -208,13 +406,24 @@ impl RSession {
     fn unwrap_top_flow(res: Result<EvalOutput, EvalFlow>) -> RookResult<EvalOutput> {
         match res {
             Ok(out) => Ok(out),
+            Err(EvalFlow::AbortToTopLevel) => Ok(EvalOutput::invis(RVal::Null)),
             Err(EvalFlow::Error(err)) => Err(err),
             Err(EvalFlow::Break | EvalFlow::Next) => {
                 Err(rt_err("no loop for break/next, jumping to top level"))
             }
             Err(
-                EvalFlow::Return(_) | EvalFlow::ExitingCatch { .. } | EvalFlow::RestartJump { .. },
+                EvalFlow::Return(_)
+                | EvalFlow::TailCall(_)
+                | EvalFlow::ExitingCatch { .. }
+                | EvalFlow::RestartJump { .. },
             ) => Err(rt_err("no function to return from, jumping to top level")),
         }
+    }
+}
+
+impl Drop for RSession {
+    /// Runs any remaining `onexit = TRUE` R finalizers and `ExternalPtr` C finalizers deterministically.
+    fn drop(&mut self) {
+        self.vm.run_onexit_finalizers();
     }
 }

@@ -102,17 +102,77 @@ const NA_REAL_LOW_WORD: u64 = 1954;
 const LOW_WORD_MASK: u64 = 0xffff_ffff;
 
 /// Kleene three-valued R logical scalar (`FALSE`, `TRUE`, `NA`).
+#[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RLogical {
     /// Logical `FALSE` (`0`).
-    False,
+    False = 0,
     /// Logical `TRUE` (`1`).
-    True,
-    /// Missing logical value `NA`.
-    Na,
+    True = 1,
+    /// Missing logical value `NA` (`2` in 1-byte `rook` ABI).
+    Na = 2,
 }
 
 impl RLogical {
+    /// Encodes this [`RLogical`] into its 1-byte `rook_ext.h` C23 ABI code (`0 = FALSE`, `1 = TRUE`, `2 = NA`).
+    ///
+    /// # Returns
+    /// Raw 1-byte C23 ABI code.
+    #[must_use]
+    pub const fn to_ffi_u8(self) -> u8 {
+        match self {
+            Self::False => 0,
+            Self::True => 1,
+            Self::Na => 2,
+        }
+    }
+
+    /// Decodes a 1-byte `rook_ext.h` C23 ABI code into [`RLogical`] (`0 -> FALSE`, `1 -> TRUE`, `>= 2 -> NA`).
+    ///
+    /// # Arguments
+    /// * `code` - Raw 1-byte logical code from C23 FFI.
+    ///
+    /// # Returns
+    /// Decoded [`RLogical`].
+    #[must_use]
+    pub const fn from_ffi_u8(code: u8) -> Self {
+        match code {
+            0 => Self::False,
+            1 => Self::True,
+            _ => Self::Na,
+        }
+    }
+
+    /// Encodes this [`RLogical`] into the 32-bit compatibility integer convention (`0`, `1`, `i32::MIN`).
+    ///
+    /// # Returns
+    /// Signed 32-bit logical integer (`0 = FALSE`, `1 = TRUE`, `i32::MIN = NA_LOGICAL`).
+    #[must_use]
+    pub const fn to_compat_i32(self) -> i32 {
+        match self {
+            Self::False => 0,
+            Self::True => 1,
+            Self::Na => i32::MIN,
+        }
+    }
+
+    /// Decodes a 32-bit compatibility integer (`0 -> FALSE`, `i32::MIN -> NA`, non-zero -> `TRUE`) into [`RLogical`].
+    ///
+    /// # Arguments
+    /// * `raw` - Signed 32-bit logical word.
+    ///
+    /// # Returns
+    /// Decoded [`RLogical`].
+    #[must_use]
+    pub const fn from_compat_i32(raw: i32) -> Self {
+        if raw == i32::MIN {
+            Self::Na
+        } else if raw == 0 {
+            Self::False
+        } else {
+            Self::True
+        }
+    }
     /// Converts a Rust `bool` into [`RLogical::True`] or [`RLogical::False`].
     ///
     /// # Arguments
@@ -794,6 +854,7 @@ impl fmt::Display for RDouble {
 }
 
 /// Strongly-typed R `complex` scalar (`re + im*i`), where `is.na` holds if either part is `NA`/`NaN`.
+#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RComplex {
     /// Real part (`double`).

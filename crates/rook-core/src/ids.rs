@@ -177,6 +177,232 @@ define_entity_id!(
     "prom"
 );
 
+define_entity_id!(
+    /// Strongly-typed R package namespace arena identifier.
+    NamespaceId,
+    "ns"
+);
+
+define_entity_id!(
+    /// Strongly-typed installed or loaded R package manifest identifier.
+    PackageId,
+    "pkg"
+);
+
+define_entity_id!(
+    /// Strongly-typed `NAMESPACE` export symbol table identifier.
+    ExportTableId,
+    "exp"
+);
+
+define_entity_id!(
+    /// Strongly-typed extensible `AltRep` vector class descriptor identifier.
+    AltRepClassId,
+    "altcls"
+);
+
+define_entity_id!(
+    /// Strongly-typed extensible `AltRep` vector instance identifier.
+    AltRepInstanceId,
+    "altvec"
+);
+
+define_entity_id!(
+    /// Strongly-typed active or background graphics device identifier.
+    GraphicsDeviceId,
+    "dev"
+);
+
+define_entity_id!(
+    /// Strongly-typed `grid` or base graphics display-list scene node identifier.
+    DisplayListNodeId,
+    "grob"
+);
+
+define_entity_id!(
+    /// Strongly-typed `makeActiveBinding` callback slot identifier.
+    ActiveBindingId,
+    "actbind"
+);
+
+define_entity_id!(
+    /// Strongly-typed garbage-collector weak reference handle identifier.
+    WeakRefId,
+    "wref"
+);
+
+define_entity_id!(
+    /// Strongly-typed `reg.finalizer` callback registration identifier.
+    FinalizerId,
+    "fin"
+);
+
+define_entity_id!(
+    /// Strongly-typed `srcref` source provenance record identifier.
+    SrcRefId,
+    "srcref"
+);
+
+define_entity_id!(
+    /// Strongly-typed interactive step-debugger breakpoint identifier.
+    BreakpointId,
+    "bp"
+);
+
+define_entity_id!(
+    /// Strongly-typed `Rprof` call-stack sample record identifier.
+    ProfileSampleId,
+    "prof"
+);
+
+/// Generates a `#[repr(C)]` generational `(slot, generation)` [`NonZeroU32`] handle newtype
+/// immune to ABA slot-reuse bugs across connection tables and foreign C23 handle scopes.
+macro_rules! define_generational_id {
+    ($(#[$meta:meta])* $name:ident, $prefix:literal) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        #[repr(C)]
+        pub struct $name {
+            /// One-based arena slot index.
+            slot: NonZeroU32,
+            /// Monotonic non-zero slot generation counter.
+            generation: NonZeroU32,
+        }
+
+        impl $name {
+            /// Minimum valid generational handle (`slot = 1, generation = 1`).
+            pub const MIN: Self = Self {
+                slot: NonZeroU32::MIN,
+                generation: NonZeroU32::MIN,
+            };
+
+            /// Constructs a generational handle from validated [`NonZeroU32`] `slot` and `generation` parts.
+            ///
+            /// # Arguments
+            /// * `slot` - One-based non-zero slot index.
+            /// * `generation` - Non-zero generation counter.
+            ///
+            /// # Returns
+            /// Constructed generational handle.
+            #[must_use]
+            pub const fn new(slot: NonZeroU32, generation: NonZeroU32) -> Self {
+                Self { slot, generation }
+            }
+
+            /// Constructs a generational handle from raw `u32` `slot` and `generation` words.
+            ///
+            /// # Arguments
+            /// * `slot` - Raw 1-based slot word (`0` rejected).
+            /// * `generation` - Raw 1-based generation word (`0` rejected).
+            ///
+            /// # Returns
+            /// `Some(Self)` when both `slot >= 1` and `generation >= 1`, otherwise `None`.
+            #[must_use]
+            pub const fn from_raw_parts(slot: u32, generation: u32) -> Option<Self> {
+                let Some(s) = NonZeroU32::new(slot) else {
+                    return None;
+                };
+                let Some(g) = NonZeroU32::new(generation) else {
+                    return None;
+                };
+                Some(Self {
+                    slot: s,
+                    generation: g,
+                })
+            }
+
+            /// Returns the 1-based [`NonZeroU32`] arena slot component.
+            ///
+            /// # Returns
+            /// Non-zero slot identifier.
+            #[must_use]
+            pub const fn slot(self) -> NonZeroU32 {
+                self.slot
+            }
+
+            /// Returns the 1-based [`NonZeroU32`] generation component.
+            ///
+            /// # Returns
+            /// Non-zero generation counter.
+            #[must_use]
+            pub const fn generation(self) -> NonZeroU32 {
+                self.generation
+            }
+
+            /// Returns the 0-based `usize` arena index (`self.slot().get() - 1`).
+            ///
+            /// # Returns
+            /// Zero-based `usize` slot index.
+            #[must_use]
+            pub fn zero_index(self) -> usize {
+                usize::try_from(self.slot.get().saturating_sub(1)).unwrap_or(0)
+            }
+
+            /// Packs `(generation << 32) | slot` into a single C-ABI `u64` word.
+            ///
+            /// # Returns
+            /// Non-zero 64-bit packed handle.
+            #[must_use]
+            pub fn pack_u64(self) -> u64 {
+                (u64::from(self.generation.get()) << 32) | u64::from(self.slot.get())
+            }
+
+            /// Unpacks a 64-bit word produced by [`Self::pack_u64`].
+            ///
+            /// # Arguments
+            /// * `packed` - Packed `(generation << 32) | slot` word.
+            ///
+            /// # Returns
+            /// `Some(Self)` when both halves are non-zero, otherwise `None`.
+            #[must_use]
+            pub fn unpack_u64(packed: u64) -> Option<Self> {
+                let lo = u32::try_from(packed & 0xffff_ffff).unwrap_or(0);
+                let hi = u32::try_from(packed >> 32).unwrap_or(0);
+                Self::from_raw_parts(lo, hi)
+            }
+        }
+
+        impl fmt::Display for $name {
+            /// Formats the generational handle as `<prefix>#<slot>@<generation>`.
+            ///
+            /// # Arguments
+            /// * `f` - Destination formatter.
+            ///
+            /// # Returns
+            /// `fmt::Result` indicating formatting success or failure.
+            ///
+            /// # Errors
+            /// Returns [`fmt::Error`] if writing to the underlying formatter fails.
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(
+                    f,
+                    concat!($prefix, "#{}@{}"),
+                    self.slot.get(),
+                    self.generation.get()
+                )
+            }
+        }
+    };
+}
+
+define_generational_id!(
+    /// Generational handle identifying an open or closed R stream/file/socket connection.
+    ConnectionId,
+    "conn"
+);
+
+define_generational_id!(
+    /// Generational opaque value handle passed across the clean-room `C23` foreign extension ABI.
+    FfiHandleId,
+    "ffi"
+);
+
+define_generational_id!(
+    /// Generational RAII pin-scope handle protecting temporary FFI allocations.
+    FfiPinScopeId,
+    "ffiscope"
+);
+
 /// Maximum supported tensor/array rank (`64` dimensions).
 pub const MAX_ARRAY_RANK: u8 = 64;
 

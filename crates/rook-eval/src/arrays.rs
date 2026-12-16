@@ -8,11 +8,15 @@ use crate::coerce::{
     CoerceRank, combine_c, rank_of, to_chr_vec, to_cplx_vec, to_dbl_vec, to_int_vec, to_lgl_vec,
     to_list_elems, to_raw_vec,
 };
-use crate::value::{AtomicStorage, ListBox, RAttrs, RVal, VecBox, rt_err};
+use crate::linalg_sparse_builtins::{
+    eval_complex_crossprod_r, eval_complex_det_r, eval_complex_matmul_r, eval_complex_solve_r,
+    eval_sparse_crossprod_r, eval_sparse_matmul_r, eval_sparse_solve_r, is_complex_rval,
+    is_sparse_s4, s4_to_csc_f64, sparse_diag_extract, sparse_row_col_stat, sparse_transpose,
+};
+use crate::value::{AtomicStorage, RAttrs, RVal, VecBox, rt_err};
 use rook_core::{RDouble, RInteger, RLogical};
 use rook_error::RookResult;
-use rook_rt::linalg::{self, CompactQr, DenseMatrix, EigenSymmetric, SvdDecomposition};
-use std::collections::BTreeMap;
+use rook_rt::linalg::{self, DenseMatrix};
 use std::rc::Rc;
 
 /// Converts a [`DenseMatrix`] into a 2-D `double` [`RVal`] with optional `(rownames, colnames)`.
@@ -425,6 +429,9 @@ pub fn eval_array(
 /// # Errors
 /// Returns [`rook_error::RookError::Runtime`] if `val` has rank >= 3 or is non-vector.
 pub fn eval_transpose(val: &RVal, warns: &mut Vec<&'static str>) -> RookResult<RVal> {
+    if is_sparse_s4(val) {
+        return sparse_transpose(val);
+    }
     if let Some(dims) = val.attrs().and_then(|a| a.dim.as_ref())
         && dims.len() != 2
     {
@@ -710,6 +717,12 @@ pub fn eval_cbind_rbind(
 /// # Errors
 /// Returns [`rook_error::RookError::Runtime`] (`"non-conformable arguments"`) on mismatched inner dimensions.
 pub fn eval_matmul_r(lhs: &RVal, rhs: &RVal, warns: &mut Vec<&'static str>) -> RookResult<RVal> {
+    if is_sparse_s4(lhs) || is_sparse_s4(rhs) {
+        return eval_sparse_matmul_r(lhs, rhs, warns);
+    }
+    if is_complex_rval(lhs) || is_complex_rval(rhs) {
+        return eval_complex_matmul_r(lhs, rhs, warns);
+    }
     let l_data = rval_to_f64_vec(lhs, warns)?;
     let r_data = rval_to_f64_vec(rhs, warns)?;
     let l_dim = lhs.attrs().and_then(|a| a.dim.as_ref());
@@ -790,6 +803,12 @@ pub fn eval_crossprod_r(
     is_tcross: bool,
     warns: &mut Vec<&'static str>,
 ) -> RookResult<RVal> {
+    if is_sparse_s4(x) || y_opt.is_some_and(is_sparse_s4) {
+        return eval_sparse_crossprod_r(x, y_opt, is_tcross, warns);
+    }
+    if is_complex_rval(x) || y_opt.is_some_and(is_complex_rval) {
+        return eval_complex_crossprod_r(x, y_opt, is_tcross, warns);
+    }
     if let Some(y) = y_opt {
         return if is_tcross {
             let ty = if y.attrs().and_then(|a| a.dim.as_ref()).is_some() {
@@ -890,6 +909,9 @@ pub fn eval_row_col_stat(
     na_rm: bool,
     warns: &mut Vec<&'static str>,
 ) -> RookResult<RVal> {
+    if is_sparse_s4(mat_val) {
+        return sparse_row_col_stat(mat_val, by_row, is_mean, na_rm);
+    }
     let Some(dims) = mat_val.attrs().and_then(|a| a.dim.as_ref()) else {
         return Err(rt_err("'x' must be an array of at least two dimensions"));
     };
@@ -972,6 +994,9 @@ pub fn eval_diag(
     ncol_opt: Option<usize>,
     warns: &mut Vec<&'static str>,
 ) -> RookResult<RVal> {
+    if nrow_opt.is_none() && ncol_opt.is_none() && is_sparse_s4(x) {
+        return sparse_diag_extract(x);
+    }
     if nrow_opt.is_none()
         && ncol_opt.is_none()
         && let Some(dims) = x.attrs().and_then(|a| a.dim.as_ref())
@@ -1093,6 +1118,12 @@ pub fn eval_solve_r(
     b_opt: Option<&RVal>,
     warns: &mut Vec<&'static str>,
 ) -> RookResult<RVal> {
+    if is_sparse_s4(a) || b_opt.is_some_and(is_sparse_s4) {
+        return eval_sparse_solve_r(a, b_opt, warns);
+    }
+    if is_complex_rval(a) || b_opt.is_some_and(is_complex_rval) {
+        return eval_complex_solve_r(a, b_opt, warns);
+    }
     let ma = rval_to_dense(a, warns)?;
     let Some(b) = b_opt else {
         let inv = linalg::invert(&ma)?;
@@ -1111,232 +1142,24 @@ pub fn eval_solve_r(
 /// Evaluates `det(x)` determinant (`0.0` on singular matrices).
 ///
 /// # Arguments
-/// * `x` - Square numeric matrix.
+/// * `x` - Square numeric, complex, or sparse matrix.
 /// * `warns` - Warning accumulator.
 ///
 /// # Returns
-/// Scalar `double` determinant.
+/// Scalar `double` or `complex` determinant.
 ///
 /// # Errors
 /// Propagates non-square or `NA`/`Inf` errors.
 pub fn eval_det_r(x: &RVal, warns: &mut Vec<&'static str>) -> RookResult<RVal> {
-    let m = rval_to_dense(x, warns)?;
+    if is_complex_rval(x) {
+        return eval_complex_det_r(x, warns);
+    }
+    let m_res = if is_sparse_s4(x) {
+        s4_to_csc_f64(x).map(|c| c.to_dense_matrix())
+    } else {
+        rval_to_dense(x, warns)
+    };
+    let m = m_res?;
     let d = linalg::det(&m)?;
     Ok(RVal::scalar_dbl(RDouble::from_f64(d)))
-}
-
-/// Evaluates `backsolve(r, x)` upper-triangular linear solve.
-///
-/// # Arguments
-/// * `r` - Upper-triangular matrix.
-/// * `x` - RHS vector.
-/// * `warns` - Warning accumulator.
-///
-/// # Returns
-/// Solution `double` vector.
-///
-/// # Errors
-/// Propagates zero-diagonal or non-conformable errors.
-pub fn eval_backsolve_r(r: &RVal, x: &RVal, warns: &mut Vec<&'static str>) -> RookResult<RVal> {
-    let mr = rval_to_dense(r, warns)?;
-    let rhs_f: Vec<f64> = to_dbl_vec(x, warns)?
-        .into_iter()
-        .map(RDouble::to_f64)
-        .collect();
-    let sol = linalg::backsolve(&mr, &rhs_f)?;
-    Ok(RVal::dbl_vec(
-        sol.into_iter().map(RDouble::from_f64).collect(),
-    ))
-}
-
-/// Evaluates `chol(x)` upper-triangular Cholesky factorization.
-///
-/// # Arguments
-/// * `x` - Symmetric positive-definite matrix.
-/// * `warns` - Warning accumulator.
-///
-/// # Returns
-/// Upper-triangular `R` matrix (`t(R) %*% R == x`).
-///
-/// # Errors
-/// Propagates non-SPD or `NA`/`Inf` errors.
-pub fn eval_chol_r(x: &RVal, warns: &mut Vec<&'static str>) -> RookResult<RVal> {
-    let m = rval_to_dense(x, warns)?;
-    let c = linalg::chol(&m)?;
-    Ok(dense_to_rval(&c, None))
-}
-
-/// Evaluates `qr(x)` returning R's compact lazy S3 `"qr"` list (`$qr`, `$rank`, `$qraux`, `$pivot`).
-///
-/// Only performs Householder `QR` factorization (`dgeqrf_` / blocked `WY`) without materializing
-/// `Q` until `qr.Q(qf)` ([`eval_qr_q_r`]) is called.
-///
-/// # Arguments
-/// * `x` - Input numeric matrix.
-/// * `warns` - Warning accumulator.
-///
-/// # Returns
-/// S3 `"qr"` list [`RVal`].
-///
-/// # Errors
-/// Propagates `NA`/`Inf` or dimension errors.
-pub fn eval_qr_r(x: &RVal, warns: &mut Vec<&'static str>) -> RookResult<RVal> {
-    let m = rval_to_dense(x, warns)?;
-    let CompactQr {
-        rank,
-        qr_packed,
-        qraux,
-        pivot,
-        ..
-    } = linalg::qr_compact(&m)?;
-    let rank_i =
-        RInteger::from_finite_i32(i32::try_from(rank).unwrap_or(0)).unwrap_or(RInteger::NA);
-    let qr_val = dense_to_rval(&qr_packed, None);
-    let qraux_val = RVal::dbl_vec_no_na(qraux.into_iter().map(RDouble::from_f64).collect());
-    let piv_val = RVal::int_vec(pivot.into_iter().map(RInteger::from_raw_abi).collect());
-    Ok(RVal::List(Rc::new(ListBox {
-        elems: vec![qr_val, RVal::scalar_int(rank_i), qraux_val, piv_val],
-        is_pairlist: false,
-        is_expr_vec: false,
-        attrs: RAttrs {
-            names: Some(vec![
-                Some("qr".to_owned()),
-                Some("rank".to_owned()),
-                Some("qraux".to_owned()),
-                Some("pivot".to_owned()),
-            ]),
-            class: Some(vec!["qr".to_owned()]),
-            custom: BTreeMap::new(),
-            dim: None,
-            dimnames: None,
-        },
-    })))
-}
-
-/// Evaluates `qr.Q(qf)` materializing the `m x min(m, n)` orthogonal factor `Q` from a compact `"qr"` list.
-///
-/// # Arguments
-/// * `qf` - S3 `"qr"` list produced by [`eval_qr_r`].
-/// * `warns` - Warning accumulator.
-///
-/// # Returns
-/// 2-D orthogonal matrix `Q` [`RVal`].
-///
-/// # Errors
-/// Returns [`rook_error::RookError`] if `qf` is not a list or lacks valid `"qr"` / `"qraux"` fields.
-pub fn eval_qr_q_r(qf: &RVal, warns: &mut Vec<&'static str>) -> RookResult<RVal> {
-    let RVal::List(lb) = qf else {
-        return Err(rt_err("argument is not a QR object"));
-    };
-    let names = lb
-        .attrs
-        .names
-        .as_ref()
-        .ok_or_else(|| rt_err("malformed QR object"))?;
-    let qr_pos = names
-        .iter()
-        .position(|c| c.as_deref() == Some("qr"))
-        .ok_or_else(|| rt_err("malformed QR object"))?;
-    let qraux_pos = names
-        .iter()
-        .position(|c| c.as_deref() == Some("qraux"))
-        .ok_or_else(|| rt_err("malformed QR object"))?;
-    let qr_elem = lb.elems.get(qr_pos).unwrap_or(&RVal::Null);
-    let qraux_elem = lb.elems.get(qraux_pos).unwrap_or(&RVal::Null);
-    let qr_packed = rval_to_dense(qr_elem, warns)?;
-    let qraux = rval_to_f64_vec(qraux_elem, warns)?;
-    let compact = CompactQr {
-        rows: qr_packed.rows,
-        cols: qr_packed.cols,
-        rank: 0,
-        qr_packed,
-        qraux,
-        pivot: Vec::new(),
-    };
-    let q_mat = linalg::qr_materialize_q(&compact)?;
-    Ok(dense_to_rval(&q_mat, None))
-}
-
-/// Evaluates `qr.R(qf)` extracting the `min(m, n) x n` upper-triangular factor `R` from a compact `"qr"` list.
-///
-/// # Arguments
-/// * `qf` - S3 `"qr"` list produced by [`eval_qr_r`].
-/// * `warns` - Warning accumulator.
-///
-/// # Returns
-/// 2-D upper-triangular matrix `R` [`RVal`].
-///
-/// # Errors
-/// Returns [`rook_error::RookError`] if `qf` is not a list or lacks a valid `"qr"` matrix field.
-pub fn eval_qr_r_r(qf: &RVal, warns: &mut Vec<&'static str>) -> RookResult<RVal> {
-    let RVal::List(lb) = qf else {
-        return Err(rt_err("argument is not a QR object"));
-    };
-    let qr_pos = lb
-        .attrs
-        .names
-        .as_ref()
-        .and_then(|n| n.iter().position(|c| c.as_deref() == Some("qr")))
-        .ok_or_else(|| rt_err("malformed QR object"))?;
-    let qr_elem = lb.elems.get(qr_pos).unwrap_or(&RVal::Null);
-    let qr_packed = rval_to_dense(qr_elem, warns)?;
-    let compact = CompactQr {
-        rows: qr_packed.rows,
-        cols: qr_packed.cols,
-        rank: 0,
-        qr_packed,
-        qraux: Vec::new(),
-        pivot: Vec::new(),
-    };
-    Ok(dense_to_rval(&compact.extract_r(), None))
-}
-
-/// Evaluates `eigen(x)` returning `list(values = ..., vectors = ...)`.
-///
-/// # Arguments
-/// * `x` - Square symmetric numeric matrix.
-/// * `warns` - Warning accumulator.
-///
-/// # Returns
-/// Named `list` of eigenvalues and eigenvectors.
-///
-/// # Errors
-/// Propagates `NA`/`Inf` or non-square errors.
-pub fn eval_eigen_r(x: &RVal, warns: &mut Vec<&'static str>) -> RookResult<RVal> {
-    let m = rval_to_dense(x, warns)?;
-    let EigenSymmetric { values, vectors } = linalg::eigen_symmetric(&m)?;
-    let vals_r = RVal::dbl_vec(values.into_iter().map(RDouble::from_f64).collect());
-    let vecs_r = dense_to_rval(&vectors, None);
-    Ok(RVal::list_with_names(
-        vec![vals_r, vecs_r],
-        Some(vec![Some("values".to_owned()), Some("vectors".to_owned())]),
-    ))
-}
-
-/// Evaluates `svd(x)` returning `list(d = ..., u = ..., v = ...)`.
-///
-/// # Arguments
-/// * `x` - Numeric matrix.
-/// * `warns` - Warning accumulator.
-///
-/// # Returns
-/// Named `list` of singular values and singular vector matrices.
-///
-/// # Errors
-/// Propagates `NA`/`Inf` errors.
-pub fn eval_svd_r(x: &RVal, warns: &mut Vec<&'static str>) -> RookResult<RVal> {
-    let m = rval_to_dense(x, warns)?;
-    let SvdDecomposition { d, u, v } = linalg::svd(&m)?;
-    Ok(RVal::list_with_names(
-        vec![
-            RVal::dbl_vec(d.into_iter().map(RDouble::from_f64).collect()),
-            dense_to_rval(&u, None),
-            dense_to_rval(&v, None),
-        ],
-        Some(vec![
-            Some("d".to_owned()),
-            Some("u".to_owned()),
-            Some("v".to_owned()),
-        ]),
-    ))
 }

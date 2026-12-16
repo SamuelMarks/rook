@@ -270,7 +270,9 @@ pub const fn classify_error_status(err: &RookError) -> WasmStatusCode {
         | RookError::ParserMismatchedDelimiter { .. }
         | RookError::ParserInvalidAssignmentTarget { .. }
         | RookError::UnparserRoundTripMismatch { .. }
-        | RookError::Sema { .. } => WasmStatusCode::SyntaxOrSemaError,
+        | RookError::Sema { .. }
+        | RookError::PipeExtractionInvalid { .. }
+        | RookError::StrictR46AntiPattern { .. } => WasmStatusCode::SyntaxOrSemaError,
         RookError::InvalidSpanBounds { .. }
         | RookError::SpanFileMismatch { .. }
         | RookError::SourceOffsetOutOfBounds { .. }
@@ -299,7 +301,36 @@ pub const fn classify_error_status(err: &RookError) -> WasmStatusCode {
         | RookError::WasiSdkIncomplete { .. }
         | RookError::WasmLinkerFailed { .. }
         | RookError::WasmOptFailed { .. }
-        | RookError::WitContractViolation { .. } => WasmStatusCode::RuntimeError,
+        | RookError::WitContractViolation { .. }
+        | RookError::DeclareConstraintMismatch { .. }
+        | RookError::TailcallNonCallable { .. }
+        | RookError::DataFrameRowLengthMismatch { .. }
+        | RookError::TemporalParseInvalid { .. }
+        | RookError::EncodingConversionFailed { .. }
+        | RookError::RegexPatternInvalid { .. }
+        | RookError::InvalidRngSeedState { .. }
+        | RookError::DistributionDomainError { .. }
+        | RookError::OptimizerNonConvergence { .. }
+        | RookError::SingularModelMatrix { .. }
+        | RookError::ConnectionClosedOrInvalid { .. }
+        | RookError::ConnectionModeViolation { .. }
+        | RookError::CsvMalformedRecord { .. }
+        | RookError::RdsFormatCorrupt { .. }
+        | RookError::RdsUnsupportedVersion { .. }
+        | RookError::PackageNotFound { .. }
+        | RookError::NamespaceExportMissing { .. }
+        | RookError::NamespaceCycleDetected { .. }
+        | RookError::NamespaceSealedMutation { .. }
+        | RookError::FfiStaleOrInvalidHandle { .. }
+        | RookError::DynLibLoadFailed { .. }
+        | RookError::NoActiveGraphicsDevice { .. }
+        | RookError::GraphicsViewportInvalid { .. }
+        | RookError::SparseDimensionMismatch { .. }
+        | RookError::ParallelWorkerFault { .. }
+        | RookError::DebuggerCommandInvalid { .. }
+        | RookError::ProfilerAlreadyActive { .. }
+        | RookError::RdSyntaxInvalid { .. }
+        | RookError::LspProtocolError { .. } => WasmStatusCode::RuntimeError,
     }
 }
 
@@ -1171,13 +1202,16 @@ pub extern "C" fn rook_wasm_val_type_tag(sess_id: u32, val_id: u32) -> u32 {
             },
             RVal::MissingArg
             | RVal::CompactSeq(_, _, _)
+            | RVal::AltRep(_)
             | RVal::List(_)
             | RVal::Symbol(_)
             | RVal::Call(_)
             | RVal::Closure(_)
             | RVal::Builtin(_)
             | RVal::Env(_)
-            | RVal::S4(_) => WasmValueTag::Composite,
+            | RVal::S4(_)
+            | RVal::ExternalPtr(_)
+            | RVal::WeakRef(_) => WasmValueTag::Composite,
         };
         tag.code()
     })
@@ -1346,6 +1380,39 @@ pub unsafe extern "C" fn rook_wasm_take_stdout(
         };
         // SAFETY: `out_buf_id` checked non-null above.
         unsafe { st.store_output_buf(stdout.into_bytes(), out_buf_id) }
+    })
+}
+
+/// Drains the latest `RKCV\x01` `wasmCanvasDevice()` binary scene frame of `sess_id` into `*out_buf_id`.
+///
+/// # Arguments
+/// * `sess_id` - Raw `WasmSessionId` handle.
+/// * `out_buf_id` - Non-null pointer receiving the newly allocated binary `WasmBufferId`.
+///
+/// # Returns
+/// [`WasmStatusCode::Ok`] or [`WasmStatusCode::InvalidHandle`].
+///
+/// # Safety
+/// When non-null, `out_buf_id` must point to a valid, aligned, writable `u32` memory location.
+#[must_use]
+#[cfg_attr(not(test), unsafe(no_mangle))]
+pub unsafe extern "C" fn rook_wasm_take_canvas_stream(
+    sess_id: u32,
+    out_buf_id: *mut u32,
+) -> WasmStatusCode {
+    if out_buf_id.is_null() {
+        return WasmStatusCode::InvalidHandle;
+    }
+    BRIDGE.with(|cell| {
+        let mut st = cell.borrow_mut();
+        let stream = {
+            let Ok(slot) = st.sessions.get_mut(sess_id) else {
+                return WasmStatusCode::InvalidHandle;
+            };
+            slot.session.take_wasm_canvas_stream()
+        };
+        // SAFETY: `out_buf_id` checked non-null above.
+        unsafe { st.store_output_buf(stream, out_buf_id) }
     })
 }
 

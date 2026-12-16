@@ -670,6 +670,65 @@ pub fn alloc_f64_kernel_buf_from_rdouble(slice: &[RDouble], no_na: bool) -> *mut
     ptr
 }
 
+/// Reads a tracked `f64` slice from a live kernel buffer pointer without consuming it.
+///
+/// # Arguments
+/// * `ptr` - Data pointer returned by [`rook_rt_alloc_vec`] or [`alloc_f64_kernel_buf_from_rdouble`].
+///
+/// # Returns
+/// `Some(Vec<f64>)` when `ptr` names a live tracked buffer, else `None`.
+#[must_use]
+pub fn read_f64_kernel_buf(ptr: *mut u8) -> Option<Vec<f64>> {
+    if ptr.is_null() {
+        return None;
+    }
+    lock_kernel_bufs().get(&ptr.addr()).map(|rec| {
+        let n = usize::try_from(rec.elem_len).unwrap_or(0);
+        rec.words
+            .iter()
+            .take(n)
+            .copied()
+            .map(f64::from_bits)
+            .collect()
+    })
+}
+
+/// Allocates a tracked `f64` kernel buffer populated directly from raw `f64` values.
+///
+/// # Arguments
+/// * `slice` - Source `f64` elements.
+/// * `no_na` - Proven `no_na` invariant.
+///
+/// # Returns
+/// Tracked 8-byte-aligned buffer pointer suitable for `@rook_fn_*` returns.
+#[must_use]
+pub fn alloc_f64_kernel_buf_from_f64(slice: &[f64], no_na: bool) -> *mut u8 {
+    let elem_len = i64::try_from(slice.len()).unwrap_or(0);
+    let mut words: Box<[u64]> = if slice.is_empty() {
+        vec![0_u64; 1].into_boxed_slice()
+    } else {
+        slice
+            .iter()
+            .copied()
+            .map(f64::to_bits)
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+    };
+    let ptr = words.as_mut_ptr().cast::<u8>();
+    let addr = ptr.addr();
+    lock_kernel_bufs().insert(
+        addr,
+        KernelBufRecord {
+            words,
+            elem_len,
+            elem_code: 5,
+            no_na,
+            refcount: 1,
+        },
+    );
+    ptr
+}
+
 /// Extracts `(Vec<RDouble>, no_na)` from a buffer returned by a compiled `@rook_fn_*` kernel and releases it.
 ///
 /// # Arguments

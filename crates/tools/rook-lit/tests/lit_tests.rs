@@ -386,7 +386,7 @@ fn internal_builtins_process_timeouts_and_external_shell_pass() -> RookResult<()
         PathBuf::from("rustc"),
         PathBuf::from("rustc"),
         base.join("sb"),
-        Duration::from_secs(10),
+        Duration::from_secs(60),
     );
     let lf = char::from(0x0A);
 

@@ -488,7 +488,7 @@ impl BundleWriter {
     /// * `val` - Runtime value or homoiconic AST node to serialize.
     fn write_rval(&mut self, val: &RVal) {
         match val {
-            RVal::Null => self.write_u8(0),
+            RVal::Null | RVal::ExternalPtr(_) | RVal::WeakRef(_) => self.write_u8(0),
             RVal::MissingArg => self.write_u8(1),
             RVal::Symbol(s) => {
                 self.write_u8(2);
@@ -563,6 +563,13 @@ impl BundleWriter {
                 for (k, v) in &s4.slots {
                     self.write_str(k);
                     self.write_rval(v);
+                }
+            }
+            RVal::AltRep(ab) => {
+                if let Ok(mat) = crate::coerce::materialize_altrep_to_atomic(ab) {
+                    self.write_rval(&mat);
+                } else {
+                    self.write_u8(0);
                 }
             }
         }

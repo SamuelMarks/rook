@@ -26,6 +26,7 @@ use crate::fast_scalar::{
     try_exec_unboxed_i32_self_program, unwrap_parens, write_inline_small_vec_f64,
     write_vec_f64_by_i32_in_place,
 };
+use crate::oop::{ClassSignatureId, PicGenericKind, PicTable, S3PicEntry};
 use crate::subset::{
     apply_subassign_double, apply_subassign_single, eval_subset_double, eval_subset_single,
     match_name_index, vec_gather_contiguous_int_fast, vec_get_scalar_fast, vec_set_scalar_fast,
@@ -34,7 +35,7 @@ use crate::value::{
     AtomicStorage, ClosureVal, CompactSeqMode, EvalFlow, EvalOutput, FlowResult, FormalSpec,
     LangCall, RAttrs, RVal, rt_err,
 };
-use crate::vm::{CallFrame, HandlerEntry, S3ActiveContext, VarSlot, Vm};
+use crate::vm::{CallFrame, EnvGenId, HandlerEntry, S3ActiveContext, VarSlot, Vm};
 use rook_core::{RDouble, RInteger, RLogical};
 use rook_error::RookError;
 use rook_rt::CompactSeqDesc;
@@ -157,6 +158,95 @@ impl RegIdx {
     pub fn index(self) -> usize {
         usize::from(self.0)
     }
+}
+
+/// Validated 16-bit index into [`CompiledClosurePlan::upvalues`] for captured lexical variables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(transparent)]
+pub struct UpvalueIdx(
+    /// Raw zero-based 16-bit upvalue descriptor index.
+    u16,
+);
+
+impl UpvalueIdx {
+    /// Wraps a raw `u16` upvalue slot index.
+    ///
+    /// # Arguments
+    /// * `raw` - Zero-based upvalue index.
+    ///
+    /// # Returns
+    /// Typed [`UpvalueIdx`].
+    #[must_use]
+    pub const fn from_raw(raw: u16) -> Self {
+        Self(raw)
+    }
+
+    /// Returns the raw `u16` upvalue index.
+    ///
+    /// # Returns
+    /// Zero-based `u16` index.
+    #[must_use]
+    pub const fn raw(self) -> u16 {
+        self.0
+    }
+
+    /// Converts this upvalue index into `usize` without `as` casts.
+    ///
+    /// # Returns
+    /// Zero-based `usize` index.
+    #[must_use]
+    pub fn index(self) -> usize {
+        usize::from(self.0)
+    }
+}
+
+/// Validated 16-bit index into [`CompiledClosurePlan::pics`] for 4-way S3/S4 generic call sites.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(transparent)]
+pub struct PicSlotIdx(
+    /// Raw zero-based 16-bit call-site PIC index.
+    u16,
+);
+
+impl PicSlotIdx {
+    /// Wraps a raw `u16` PIC call-site index.
+    ///
+    /// # Arguments
+    /// * `raw` - Zero-based PIC index.
+    ///
+    /// # Returns
+    /// Typed [`PicSlotIdx`].
+    #[must_use]
+    pub const fn from_raw(raw: u16) -> Self {
+        Self(raw)
+    }
+
+    /// Returns the raw `u16` PIC index.
+    ///
+    /// # Returns
+    /// Zero-based `u16` index.
+    #[must_use]
+    pub const fn raw(self) -> u16 {
+        self.0
+    }
+
+    /// Converts this PIC index into `usize` without `as` casts.
+    ///
+    /// # Returns
+    /// Zero-based `usize` index.
+    #[must_use]
+    pub fn index(self) -> usize {
+        usize::from(self.0)
+    }
+}
+
+/// Generational lexical upvalue capture descriptor stored on [`CompiledClosurePlan`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UpvalueSlot {
+    /// Generational handle of the lexical [`crate::vm::EnvSlot`] expected to own this upvalue.
+    pub env_gen: EnvGenId,
+    /// Symbol name index inside [`CompiledClosurePlan::symbols`].
+    pub sym_idx: u16,
 }
 
 /// Static eligibility classification determining whether an R closure can execute via [`CompiledClosurePlan`].
@@ -433,6 +523,22 @@ pub enum FastRegOp {
         /// Symbol pool index.
         sym_idx: u16,
     },
+    /// Loads a captured lexical upvalue via generational [`UpvalueSlot`] `upval` into `dst`.
+    LoadUpvalue {
+        /// Destination virtual register.
+        dst: RegIdx,
+        /// Captured upvalue descriptor index.
+        upval: UpvalueIdx,
+    },
+    /// Mutates a captured lexical upvalue (`var <<- rhs`) via generational [`UpvalueSlot`] `upval`.
+    StoreUpvalue {
+        /// Captured upvalue descriptor index.
+        upval: UpvalueIdx,
+        /// Source value register.
+        src: RegIdx,
+        /// Optional destination register when `<<-` appears in value position.
+        dst: Option<RegIdx>,
+    },
     /// Stores `regs[src]` into `slots[slot]` (copying to `dst` only when assignment result is read).
     StoreLocal {
         /// Target local variable slot index.
@@ -627,6 +733,17 @@ pub enum FastRegOp {
         /// Callee symbol index in `symbols`.
         sym_idx: u16,
         /// Original `(optional_tag, raw_expr)` call arguments.
+        raw_args: Box<[(Option<String>, RVal)]>,
+    },
+    /// Invokes a 1-argument S3/S4 generic (or user closure) equipped with a 4-way [`crate::oop::S3CallSitePic`].
+    CallGeneric {
+        /// Destination virtual register.
+        dst: RegIdx,
+        /// Call-site 4-way PIC index in `plan.pics`.
+        pic: PicSlotIdx,
+        /// Callee symbol index in `symbols`.
+        sym_idx: u16,
+        /// Original `(optional_tag, raw_expr)` call argument slice (`len == 1`).
         raw_args: Box<[(Option<String>, RVal)]>,
     },
     /// Invokes the enclosing closure directly on [`FastExecStack`] when its `.GlobalEnv` binding is unchanged.
@@ -951,6 +1068,8 @@ impl FastRegOp {
             | Self::LoadLocal { .. }
             | Self::TakeLocal { .. }
             | Self::LoadFree { .. }
+            | Self::LoadUpvalue { .. }
+            | Self::StoreUpvalue { .. }
             | Self::StoreLocal { .. }
             | Self::Unary { .. }
             | Self::BinArith { .. }
@@ -965,6 +1084,7 @@ impl FastRegOp {
             | Self::ForRangePop { .. }
             | Self::CallBuiltin { .. }
             | Self::CallDynamic { .. }
+            | Self::CallGeneric { .. }
             | Self::CallNativeKernel { .. }
             | Self::CountLeF64 { .. }
             | Self::SelfCall { .. }
@@ -1061,12 +1181,20 @@ impl FastExecStack {
 /// Pre-compiled flat register bytecode plan attached to an eligible [`ClosureVal`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompiledClosurePlan {
-    /// `BaseGuardEpoch` captured when this plan was compiled.
+    /// `BaseGuardEpoch` captured when this plan was compiled or last re-validated.
     pub compiled_epoch: BaseGuardEpoch,
+    /// Generational [`EnvGenId`] of the closure's enclosing lexical environment.
+    pub enclosing_env: EnvGenId,
     /// Optional `.GlobalEnv` binding name enabling [`FastRegOp::SelfCall`] / [`FastRegOp::TailSelfCall`].
     pub self_name: Option<String>,
     /// Ordered local slot names (`0..param_count` are formals, `param_count..` are assigned locals).
     pub slot_names: Vec<String>,
+    /// Generational upvalue capture descriptors referenced by `LoadUpvalue` / `StoreUpvalue`.
+    pub upvalues: Vec<UpvalueSlot>,
+    /// Guarded `base` operator/primitive names assumed unshadowed by this bytecode plan.
+    pub guarded_syms: Vec<String>,
+    /// Per-call-site 4-way S3/S4 polymorphic inline caches indexed by [`PicSlotIdx`].
+    pub pics: PicTable,
     /// Number of formal parameters (`0..=slot_names.len()`).
     pub param_count: usize,
     /// Total boxed virtual registers required during execution.
@@ -1128,6 +1256,7 @@ pub fn is_guarded_base_primitive(name: &str) -> bool {
             | "$"
             | "$<-"
             | "%*%"
+            | "%|%"
             | "c"
             | "list"
             | "sum"
@@ -1177,6 +1306,15 @@ pub fn is_guarded_base_primitive(name: &str) -> bool {
             | ".rook_cow_copies"
             | ".rook_is_compact_seq"
             | ".RookCall"
+            | ".Call"
+            | ".External"
+            | ".C"
+            | ".Fortran"
+            | "dyn.load"
+            | "dyn.unload"
+            | "is.loaded"
+            | "getLoadedDLLs"
+            | "getDLLRegisteredRoutines"
     )
 }
 
@@ -1213,6 +1351,14 @@ fn is_disqualifying_head(name: &str) -> bool {
                 | "missing"
                 | "assign"
                 | "delayedAssign"
+                | "makeActiveBinding"
+                | "bindingIsActive"
+                | "lockEnvironment"
+                | "environmentIsLocked"
+                | "lockBinding"
+                | "unlockBinding"
+                | "bindingIsLocked"
+                | "gc"
                 | "get"
                 | "rm"
                 | "ls"
@@ -1221,7 +1367,6 @@ fn is_disqualifying_head(name: &str) -> bool {
                 | "on.exit"
                 | "UseMethod"
                 | "NextMethod"
-                | "<<-"
                 | "~"
                 | "::"
                 | ":::"
@@ -1230,9 +1375,14 @@ fn is_disqualifying_head(name: &str) -> bool {
                 | "slot"
                 | "slot<-"
                 | "Recall"
+                | "Tailcall"
+                | "declare"
                 | "match.call"
                 | "do.call"
                 | "standardGeneric"
+                | "callNextMethod"
+                | "callGeneric"
+                | "callSuper"
                 | "switch"
                 | "tryCatch"
                 | "withCallingHandlers"
@@ -1241,7 +1391,33 @@ fn is_disqualifying_head(name: &str) -> bool {
                 | "suppressMessages"
                 | "invokeRestart"
                 | "globalCallingHandlers"
+                | "browser"
+                | "browserText"
+                | "browserCondition"
+                | "debug"
+                | "debugonce"
+                | "undebug"
+                | "isdebugged"
                 | "trace"
+                | "untrace"
+                | "traceback"
+                | "recover"
+                | "Rprof"
+                | "summaryRprof"
+                | "Rprofmem"
+                | "tracemem"
+                | "untracemem"
+                | "retracemem"
+                | "with"
+                | "within"
+                | "subset"
+                | "transform"
+                | "curve"
+                | "xtabs"
+                | "aggregate"
+                | "system.time"
+                | "eapply"
+                | ".rook_vectorize_exec"
                 | "...length"
                 | "...elt"
                 | "...names"
@@ -1287,12 +1463,15 @@ const fn sym_str(val: &RVal) -> &str {
         | RVal::MissingArg
         | RVal::Atomic(_)
         | RVal::CompactSeq(..)
+        | RVal::AltRep(_)
         | RVal::List(_)
         | RVal::Call(_)
         | RVal::Closure(_)
         | RVal::Builtin(_)
         | RVal::Env(_)
-        | RVal::S4(_) => "",
+        | RVal::S4(_)
+        | RVal::ExternalPtr(_)
+        | RVal::WeakRef(_) => "",
     }
 }
 
@@ -1323,12 +1502,15 @@ fn dollar_field_name(lc: &LangCall) -> Option<&str> {
         RVal::Null
         | RVal::MissingArg
         | RVal::CompactSeq(..)
+        | RVal::AltRep(_)
         | RVal::List(_)
         | RVal::Call(_)
         | RVal::Closure(_)
         | RVal::Builtin(_)
         | RVal::Env(_)
-        | RVal::S4(_) => None,
+        | RVal::S4(_)
+        | RVal::ExternalPtr(_)
+        | RVal::WeakRef(_) => None,
     }
 }
 
@@ -1383,11 +1565,14 @@ fn scan_expr_eligibility(
         RVal::Null
         | RVal::Atomic(_)
         | RVal::CompactSeq(..)
+        | RVal::AltRep(_)
         | RVal::List(_)
         | RVal::Closure(_)
         | RVal::Builtin(_)
         | RVal::Env(_)
-        | RVal::S4(_) => true,
+        | RVal::S4(_)
+        | RVal::ExternalPtr(_)
+        | RVal::WeakRef(_) => true,
     }
 }
 
@@ -1414,6 +1599,18 @@ fn scan_call_eligibility(
     }
 
     match head {
+        "<<-" => {
+            if lc.args.len() != 2 {
+                return false;
+            }
+            let lhs = lc.args.first().map_or(&RVal::MissingArg, |(_, v)| v);
+            let rhs = lc.args.get(1).map_or(&RVal::MissingArg, |(_, v)| v);
+            let RVal::Symbol(var_name) = lhs else {
+                return false;
+            };
+            is_valid_local_slot_name(var_name)
+                && scan_expr_eligibility(rhs, loop_depth, slot_names, exists_probes)
+        }
         "<-" | ":=" | "=" => {
             if lc.args.len() != 2 {
                 return false;
@@ -1635,8 +1832,83 @@ fn collect_eligible_slots(
             .all(|lit| !slot_names.iter().any(|s| s == lit))
 }
 
+/// Collects all guarded `base` operator/primitive names referenced in `expr` into `out`.
+///
+/// # Arguments
+/// * `expr` - Closure body expression subtree.
+/// * `out` - Deduplicated output list of guarded `base` symbols.
+fn collect_guarded_syms(expr: &RVal, out: &mut Vec<String>) {
+    let RVal::Call(lc) = expr else {
+        return;
+    };
+    let head = sym_str(&lc.head);
+    if is_guarded_base_primitive(head) && !out.iter().any(|s| s == head) {
+        out.push(head.to_owned());
+    }
+    if matches!(head, "<-" | ":=" | "=")
+        && let Some((sub_op, _, _)) = lc.args.first().and_then(|(_, v)| extract_subassign_lhs(v))
+    {
+        let setter = if sub_op == "[[" { "[[<-" } else { "[<-" };
+        if !out.iter().any(|s| s == setter) {
+            out.push(setter.to_owned());
+        }
+    }
+    for (_, a) in &lc.args {
+        collect_guarded_syms(a, out);
+    }
+}
+
+/// Collects all non-local free variable names read or `<<-`-mutated inside `expr` into `out`.
+///
+/// # Arguments
+/// * `expr` - Closure body expression subtree.
+/// * `slot_names` - Closure formal and local variable slot names.
+/// * `out` - Deduplicated output list of captured free symbol names.
+pub fn collect_free_upvalue_names(expr: &RVal, slot_names: &[String], out: &mut Vec<String>) {
+    match expr {
+        RVal::Symbol(s) => {
+            if !s.is_empty() && !slot_names.iter().any(|n| n == s) && !out.iter().any(|n| n == s) {
+                out.push(s.clone());
+            }
+        }
+        RVal::Call(lc) => {
+            let head = sym_str(&lc.head);
+            if head == "<<-" {
+                if let Some((_, RVal::Symbol(lhs_s))) = lc.args.first()
+                    && !out.iter().any(|n| n == lhs_s)
+                {
+                    out.push(lhs_s.clone());
+                }
+                if let Some((_, rhs)) = lc.args.get(1) {
+                    collect_free_upvalue_names(rhs, slot_names, out);
+                }
+            } else if head == "$" {
+                if let Some((_, base_e)) = lc.args.first() {
+                    collect_free_upvalue_names(base_e, slot_names, out);
+                }
+            } else {
+                for (_, a) in &lc.args {
+                    collect_free_upvalue_names(a, slot_names, out);
+                }
+            }
+        }
+        RVal::Null
+        | RVal::MissingArg
+        | RVal::Atomic(_)
+        | RVal::CompactSeq(..)
+        | RVal::AltRep(_)
+        | RVal::List(_)
+        | RVal::Closure(_)
+        | RVal::Builtin(_)
+        | RVal::Env(_)
+        | RVal::S4(_)
+        | RVal::ExternalPtr(_)
+        | RVal::WeakRef(_) => {}
+    }
+}
+
 /// Compiles `(params, body)` into an `Rc<CompiledClosurePlan>` stamped with `compiled_epoch`
-/// whenever [`classify_closure_purity`] returns [`ClosurePurityTier::EligibleFastPlan`].
+/// in `.GlobalEnv` whenever [`classify_closure_purity`] returns [`ClosurePurityTier::EligibleFastPlan`].
 ///
 /// # Arguments
 /// * `params` - Closure formal parameters.
@@ -1652,6 +1924,36 @@ pub fn compile_closure_plan(
     compiled_epoch: BaseGuardEpoch,
 ) -> Option<Rc<CompiledClosurePlan>> {
     compile_closure_plan_with_name(params, body, compiled_epoch, None)
+}
+
+/// Compiles `(params, body)` for a specific lexical `enclosing_env` and pre-resolved `upvalue_envs`.
+///
+/// # Arguments
+/// * `params` - Closure formal parameters.
+/// * `body` - Closure body expression.
+/// * `compiled_epoch` - Current [`BaseGuardEpoch`].
+/// * `enclosing_env` - Generational [`EnvGenId`] of the enclosing lexical environment.
+/// * `upvalue_envs` - Pre-resolved `(symbol_name, target_env_gen)` pairs for captured upvalues.
+///
+/// # Returns
+/// `Some(Rc<CompiledClosurePlan>)` when eligible, otherwise `None`.
+#[must_use]
+pub fn compile_closure_plan_for_env(
+    params: &[FormalSpec],
+    body: &RVal,
+    compiled_epoch: BaseGuardEpoch,
+    enclosing_env: EnvGenId,
+    upvalue_envs: &[(String, EnvGenId)],
+) -> Option<Rc<CompiledClosurePlan>> {
+    compile_closure_plan_full(
+        params,
+        body,
+        compiled_epoch,
+        enclosing_env,
+        None,
+        &std::collections::BTreeMap::new(),
+        upvalue_envs,
+    )
 }
 
 /// Compiles `(params, body)` into an `Rc<CompiledClosurePlan>` stamped with `compiled_epoch` and
@@ -1701,11 +2003,50 @@ pub fn compile_closure_plan_with_kernels(
     self_name: Option<&str>,
     known_kernels: &std::collections::BTreeMap<String, (rook_rt::KernelId, u16)>,
 ) -> Option<Rc<CompiledClosurePlan>> {
+    compile_closure_plan_full(
+        params,
+        body,
+        compiled_epoch,
+        EnvGenId::new(Vm::GLOBAL_ENV, 0),
+        self_name,
+        known_kernels,
+        &[],
+    )
+}
+
+/// Compiles `(params, body)` with full generational lexical `enclosing_env`, upvalue descriptors,
+/// optional `self_name`, and registered `@rook_fn_*` native kernel metadata.
+///
+/// # Arguments
+/// * `params` - Closure formal parameters.
+/// * `body` - Closure body expression.
+/// * `compiled_epoch` - Current [`BaseGuardEpoch`].
+/// * `enclosing_env` - Generational [`EnvGenId`] of the enclosing lexical scope.
+/// * `self_name` - Optional `.GlobalEnv` self-binding symbol.
+/// * `known_kernels` - Registered `.GlobalEnv` native kernel `(KernelId, arity)` map.
+/// * `upvalue_envs` - Pre-resolved `(symbol_name, target_env_gen)` pairs for captured upvalues.
+///
+/// # Returns
+/// `Some(Rc<CompiledClosurePlan>)` when eligible, otherwise `None`.
+#[must_use]
+pub fn compile_closure_plan_full(
+    params: &[FormalSpec],
+    body: &RVal,
+    compiled_epoch: BaseGuardEpoch,
+    enclosing_env: EnvGenId,
+    self_name: Option<&str>,
+    known_kernels: &std::collections::BTreeMap<String, (rook_rt::KernelId, u16)>,
+    upvalue_envs: &[(String, EnvGenId)],
+) -> Option<Rc<CompiledClosurePlan>> {
     let mut slot_names = Vec::new();
     if !collect_eligible_slots(params, body, &mut slot_names) {
         return None;
     }
-    let valid_self = self_name
+    let mut guarded_syms = Vec::new();
+    collect_guarded_syms(body, &mut guarded_syms);
+    let valid_self = (enclosing_env.slot == Vm::GLOBAL_ENV)
+        .then_some(self_name)
+        .flatten()
         .filter(|nm| is_valid_local_slot_name(nm) && !slot_names.iter().any(|s| s == *nm))
         .map(str::to_owned);
     let unboxed_self_prog =
@@ -1713,8 +2054,15 @@ pub fn compile_closure_plan_with_kernels(
     let slot_plan = classify_closure_slots(body, params.len(), &slot_names);
     let mut builder = PlanBuilder {
         closure_body: body.clone(),
+        enclosing_env,
+        upvalue_env_hints: upvalue_envs.iter().map(|(k, v)| (k.clone(), *v)).collect(),
+        upvalues: Vec::new(),
         self_name: valid_self.clone(),
-        known_kernels: known_kernels.clone(),
+        known_kernels: if enclosing_env.slot == Vm::GLOBAL_ENV {
+            known_kernels.clone()
+        } else {
+            std::collections::BTreeMap::new()
+        },
         param_count: params.len(),
         slot_names,
         slot_reps: slot_plan.reps,
@@ -1726,6 +2074,7 @@ pub fn compile_closure_plan_with_kernels(
         next_f64_reg: slot_plan.reserved_f64_regs,
         next_i32_reg: slot_plan.reserved_i32_regs,
         next_bool_reg: 0,
+        next_pic_slot: 0,
         consts: Vec::new(),
         symbols: Vec::new(),
         ops: Vec::new(),
@@ -1738,8 +2087,12 @@ pub fn compile_closure_plan_with_kernels(
     builder.emit_deferred_axpy_stubs();
     Some(Rc::new(CompiledClosurePlan {
         compiled_epoch,
+        enclosing_env,
         self_name: valid_self,
         slot_names: builder.slot_names,
+        upvalues: builder.upvalues,
+        guarded_syms,
+        pics: PicTable::with_count(usize::from(builder.next_pic_slot)),
         param_count: builder.param_count,
         reg_count: usize::from(builder.next_reg),
         f64_reg_count: usize::from(builder.next_f64_reg),
@@ -1819,11 +2172,14 @@ fn count_symbol_mentions(expr: &RVal, target_sym: &str) -> usize {
         | RVal::MissingArg
         | RVal::Atomic(_)
         | RVal::CompactSeq(..)
+        | RVal::AltRep(_)
         | RVal::List(_)
         | RVal::Closure(_)
         | RVal::Builtin(_)
         | RVal::Env(_)
-        | RVal::S4(_) => 0,
+        | RVal::S4(_)
+        | RVal::ExternalPtr(_)
+        | RVal::WeakRef(_) => 0,
     }
 }
 
@@ -1849,11 +2205,14 @@ fn expr_mentions_symbol(expr: &RVal, target_sym: &str) -> bool {
         | RVal::MissingArg
         | RVal::Atomic(_)
         | RVal::CompactSeq(..)
+        | RVal::AltRep(_)
         | RVal::List(_)
         | RVal::Closure(_)
         | RVal::Builtin(_)
         | RVal::Env(_)
-        | RVal::S4(_) => false,
+        | RVal::S4(_)
+        | RVal::ExternalPtr(_)
+        | RVal::WeakRef(_) => false,
     }
 }
 
@@ -1890,6 +2249,12 @@ struct DeferredAxpyStub {
 struct PlanBuilder {
     /// Root closure body expression (used to check post-loop variable liveness).
     closure_body: RVal,
+    /// Generational [`EnvGenId`] of the closure's enclosing lexical scope.
+    enclosing_env: EnvGenId,
+    /// Pre-resolved lexical upvalue environment hints (`symbol_name -> target_env_gen`).
+    upvalue_env_hints: std::collections::BTreeMap<String, EnvGenId>,
+    /// Interned generational upvalue capture table.
+    upvalues: Vec<UpvalueSlot>,
     /// Optional `.GlobalEnv` self-binding symbol for direct recursive calls.
     self_name: Option<String>,
     /// Registered `.GlobalEnv` native `@rook_fn_*` kernel `(KernelId, arity)` descriptors.
@@ -1916,6 +2281,8 @@ struct PlanBuilder {
     next_i32_reg: u16,
     /// Next unboxed `bool` guard register id.
     next_bool_reg: u16,
+    /// Next 4-way S3/S4 call-site PIC index.
+    next_pic_slot: u16,
     /// Constant pool.
     consts: Vec<RVal>,
     /// Interned symbol/builtin name pool.
@@ -1959,6 +2326,43 @@ impl PlanBuilder {
         let id = self.next_i32_reg;
         self.next_i32_reg = self.next_i32_reg.saturating_add(1);
         I32RegIdx::from_raw(id)
+    }
+
+    /// Allocates a fresh 4-way [`PicSlotIdx`] for a 1-argument generic/user call site.
+    ///
+    /// # Returns
+    /// Fresh [`PicSlotIdx`].
+    const fn alloc_pic(&mut self) -> PicSlotIdx {
+        let id = self.next_pic_slot;
+        self.next_pic_slot = self.next_pic_slot.saturating_add(1);
+        PicSlotIdx::from_raw(id)
+    }
+
+    /// Interns a captured lexical upvalue symbol `sym`, associating it with its pre-resolved
+    /// generational [`EnvGenId`] (defaulting to `self.enclosing_env`).
+    ///
+    /// # Arguments
+    /// * `sym` - Captured lexical variable name.
+    ///
+    /// # Returns
+    /// Interned [`UpvalueIdx`].
+    fn intern_upvalue(&mut self, sym: &str) -> UpvalueIdx {
+        let sym_idx = self.add_symbol(sym);
+        let env_gen = self
+            .upvalue_env_hints
+            .get(sym)
+            .copied()
+            .unwrap_or(self.enclosing_env);
+        if let Some(pos) = self
+            .upvalues
+            .iter()
+            .position(|u| u.sym_idx == sym_idx && u.env_gen == env_gen)
+        {
+            return UpvalueIdx::from_raw(u16::try_from(pos).unwrap_or(0));
+        }
+        let idx = u16::try_from(self.upvalues.len()).unwrap_or(0);
+        self.upvalues.push(UpvalueSlot { env_gen, sym_idx });
+        UpvalueIdx::from_raw(idx)
     }
 
     /// Allocates or reuses an entry-cached `(F64RegIdx, BoolRegIdx)` pair for an unmutated formal `expr`.
@@ -2096,9 +2500,12 @@ impl PlanBuilder {
                             self.ops.push(FastRegOp::LoadLocal { dst, slot });
                         }
                     }
-                } else {
+                } else if self.enclosing_env.slot == Vm::GLOBAL_ENV {
                     let sym_idx = self.add_symbol(s);
                     self.ops.push(FastRegOp::LoadFree { dst, sym_idx });
+                } else {
+                    let upval = self.intern_upvalue(s);
+                    self.ops.push(FastRegOp::LoadUpvalue { dst, upval });
                 }
                 dst
             }
@@ -2107,11 +2514,14 @@ impl PlanBuilder {
             | RVal::MissingArg
             | RVal::Atomic(_)
             | RVal::CompactSeq(..)
+            | RVal::AltRep(_)
             | RVal::List(_)
             | RVal::Closure(_)
             | RVal::Builtin(_)
             | RVal::Env(_)
-            | RVal::S4(_) => {
+            | RVal::S4(_)
+            | RVal::ExternalPtr(_)
+            | RVal::WeakRef(_) => {
                 let dst = self.alloc_reg();
                 let const_idx = self.add_const(expr.clone());
                 self.ops.push(FastRegOp::LoadConst {
@@ -2416,6 +2826,15 @@ impl PlanBuilder {
                 self.ops.push(FastRegOp::Return { src: ret_reg });
                 ret_reg
             }
+            "<<-" => {
+                let var_name = lc.args.first().map_or("", |(_, v)| sym_str(v));
+                let rhs = lc.args.get(1).map_or(&RVal::Null, |(_, v)| v);
+                let src = self.lower_expr(rhs, true, false);
+                let upval = self.intern_upvalue(var_name);
+                let dst = need_val.then(|| self.alloc_reg());
+                self.ops.push(FastRegOp::StoreUpvalue { upval, src, dst });
+                dst.unwrap_or(RegIdx::from_raw(0))
+            }
             "<-" | ":=" | "=" => self.lower_assign_call(lc, need_val),
             "&&" | "||" => {
                 let is_or = head == "||";
@@ -2610,12 +3029,25 @@ impl PlanBuilder {
                     let local_callee = self.find_slot(head);
                     let sym_idx = self.add_symbol(head);
                     let dst = self.alloc_reg();
-                    self.ops.push(FastRegOp::CallDynamic {
-                        dst,
-                        local_callee,
-                        sym_idx,
-                        raw_args: lc.args.clone().into_boxed_slice(),
-                    });
+                    if local_callee.is_none()
+                        && lc.args.len() == 1
+                        && lc.args.first().is_some_and(|(t, _)| t.is_none())
+                    {
+                        let pic = self.alloc_pic();
+                        self.ops.push(FastRegOp::CallGeneric {
+                            dst,
+                            pic,
+                            sym_idx,
+                            raw_args: lc.args.clone().into_boxed_slice(),
+                        });
+                    } else {
+                        self.ops.push(FastRegOp::CallDynamic {
+                            dst,
+                            local_callee,
+                            sym_idx,
+                            raw_args: lc.args.clone().into_boxed_slice(),
+                        });
+                    }
                     dst
                 }
             }
@@ -3754,11 +4186,14 @@ pub fn try_eval_pure_call_arg(expr: &RVal, vm: &Vm, caller_env: u32) -> Option<R
         RVal::Null
         | RVal::Atomic(_)
         | RVal::CompactSeq(..)
+        | RVal::AltRep(_)
         | RVal::List(_)
         | RVal::Closure(_)
         | RVal::Builtin(_)
         | RVal::Env(_)
-        | RVal::S4(_) => Some(expr.clone()),
+        | RVal::S4(_)
+        | RVal::ExternalPtr(_)
+        | RVal::WeakRef(_) => Some(expr.clone()),
         RVal::Symbol(s) => {
             (!s.is_empty() && s != "..." && !s.starts_with("..") && vm.has_eager_var(caller_env, s))
                 .then(|| vm.read_eager_var(caller_env, s))
@@ -3848,22 +4283,177 @@ impl Vm {
         false
     }
 
-    /// Returns `true` when `plan` is valid for execution under the current [`BaseGuardEpoch`] and handler state.
+    /// Returns `true` when `plan` is valid for execution under the current [`BaseGuardEpoch`],
+    /// generational [`EnvGenId`], and active condition handler state.
     ///
     /// # Arguments
     /// * `plan` - Candidate [`CompiledClosurePlan`].
     /// * `enclosing_env` - Closure lexical `env_id`.
     ///
     /// # Returns
-    /// `true` when speculative `base` guards hold and no `Calling` handlers are active.
+    /// `true` when speculative `base` guards and generational environment handles hold.
     #[must_use]
     pub fn can_enter_fast_plan(&self, plan: &CompiledClosurePlan, enclosing_env: u32) -> bool {
-        self.base_guard_epoch == plan.compiled_epoch
-            && enclosing_env == Self::GLOBAL_ENV
+        plan.enclosing_env.slot == enclosing_env
+            && !self.requires_slow_closure_frames()
+            && self.resolve_env_gen(plan.enclosing_env).is_some()
+            && self.base_guard_epoch == plan.compiled_epoch
             && !self
                 .handler_stack
                 .iter()
                 .any(|h| matches!(h, HandlerEntry::Calling { .. }))
+            && (self.base_guard_epoch == BaseGuardEpoch::INITIAL
+                || !self.is_any_guarded_sym_shadowed(enclosing_env, &plan.guarded_syms))
+    }
+
+    /// Checks whether any symbol in `guarded_syms` resolves to a callable or promise binding in
+    /// any non-`baseenv()` lexical frame along `start_env -> ... -> .GlobalEnv`.
+    ///
+    /// # Arguments
+    /// * `start_env` - Starting enclosing environment id.
+    /// * `guarded_syms` - Guarded `base` operator/primitive names used by a plan.
+    ///
+    /// # Returns
+    /// `true` when at least one guarded symbol is shadowed by a user callable or promise.
+    #[must_use]
+    pub fn is_any_guarded_sym_shadowed(&self, start_env: u32, guarded_syms: &[String]) -> bool {
+        if guarded_syms.is_empty() {
+            return false;
+        }
+        let mut cur = Some(start_env);
+        while let Some(eid) = cur {
+            if eid == Self::BASE_ENV {
+                break;
+            }
+            let Some(env) = usize::try_from(eid).ok().and_then(|i| self.envs.get(i)) else {
+                break;
+            };
+            if guarded_syms.iter().any(|sym| {
+                matches!(
+                    env.bindings.get(sym),
+                    Some(
+                        VarSlot::Eager(RVal::Closure(_) | RVal::Builtin(_))
+                            | VarSlot::Promise { .. }
+                    )
+                )
+            }) {
+                return true;
+            }
+            cur = env.parent;
+        }
+        false
+    }
+
+    /// Resolves owning generational [`EnvGenId`] handles for all captured lexical upvalues in `(params, body)`.
+    ///
+    /// # Arguments
+    /// * `enclosing_env` - Defining lexical environment id.
+    /// * `params` - Closure formal parameters.
+    /// * `body` - Closure body expression.
+    ///
+    /// # Returns
+    /// Vector of `(symbol_name, owning_env_gen)` pairs for non-`baseenv` lexical bindings.
+    #[must_use]
+    pub fn resolve_lexical_upvalues(
+        &self,
+        enclosing_env: u32,
+        params: &[FormalSpec],
+        body: &RVal,
+    ) -> Vec<(String, EnvGenId)> {
+        if enclosing_env == Self::GLOBAL_ENV {
+            return Vec::new();
+        }
+        let mut slot_names = Vec::new();
+        if !collect_eligible_slots(params, body, &mut slot_names) {
+            return Vec::new();
+        }
+        let mut free_syms = Vec::new();
+        collect_free_upvalue_names(body, &slot_names, &mut free_syms);
+        let mut resolved = Vec::with_capacity(free_syms.len());
+        for sym in free_syms {
+            let owner = self.find_binding_env(enclosing_env, &sym, false);
+            let target_slot = if owner == Self::BASE_ENV
+                || Some(owner) == self.namespaces.base_ns_env_id
+                || self.namespaces.is_attached_search_env(owner)
+            {
+                enclosing_env
+            } else {
+                owner
+            };
+            if let Some(gen_id) = self.env_gen_id(target_slot) {
+                resolved.push((sym, gen_id));
+            }
+        }
+        resolved
+    }
+
+    /// Returns a validated [`CompiledClosurePlan`] for `cl`, lazily re-validating or recompiling
+    /// at `self.base_guard_epoch` when `plan.compiled_epoch` is stale and no used primitive is shadowed.
+    ///
+    /// # Arguments
+    /// * `cl` - Target [`ClosureVal`].
+    ///
+    /// # Returns
+    /// `Some(Rc<CompiledClosurePlan>)` when eligible and unshadowed at the current epoch.
+    #[must_use]
+    pub fn resolve_or_recompile_fast_plan(
+        &self,
+        cl: &Rc<ClosureVal>,
+    ) -> Option<Rc<CompiledClosurePlan>> {
+        if let Some(ref plan) = cl.fast_plan
+            && self.can_enter_fast_plan(plan, cl.env_id)
+        {
+            return Some(plan.clone());
+        }
+        if cl.purity_tier != ClosurePurityTier::EligibleFastPlan
+            || self.requires_slow_closure_frames()
+            || self
+                .handler_stack
+                .iter()
+                .any(|h| matches!(h, HandlerEntry::Calling { .. }))
+        {
+            return None;
+        }
+        let env_gen = self.env_gen_id(cl.env_id)?;
+        let prev_self = cl.fast_plan.as_ref().and_then(|p| p.self_name.as_deref());
+        let upvals = self.resolve_lexical_upvalues(cl.env_id, &cl.params, &cl.body);
+        let recompiled = compile_closure_plan_full(
+            &cl.params,
+            &cl.body,
+            self.base_guard_epoch,
+            env_gen,
+            prev_self,
+            &self.native_kernel_by_name,
+            &upvals,
+        )?;
+        if self.base_guard_epoch != BaseGuardEpoch::INITIAL
+            && self.is_any_guarded_sym_shadowed(cl.env_id, &recompiled.guarded_syms)
+        {
+            return None;
+        }
+        Some(recompiled)
+    }
+
+    /// Ensures `cl.fast_plan` is compiled and up to date with `self.base_guard_epoch`, caching any
+    /// recompiled plan in place on `cl` for higher-order loops (`lapply`, `vapply`, `Map`, `Reduce`, `Filter`).
+    ///
+    /// # Arguments
+    /// * `cl` - Mutable reference-counted [`ClosureVal`].
+    ///
+    /// # Returns
+    /// `Some(Rc<CompiledClosurePlan>)` when fast-plan execution is active for `cl`.
+    pub fn upgrade_closure_fast_plan_in_place(
+        &self,
+        cl: &mut Rc<ClosureVal>,
+    ) -> Option<Rc<CompiledClosurePlan>> {
+        if let Some(ref plan) = cl.fast_plan
+            && self.can_enter_fast_plan(plan, cl.env_id)
+        {
+            return Some(plan.clone());
+        }
+        let fresh = self.resolve_or_recompile_fast_plan(cl)?;
+        Rc::make_mut(cl).fast_plan = Some(fresh.clone());
+        Some(fresh)
     }
 
     /// Unwraps `res` and flushes any accumulated `warns` via [`Self::flush_warnings`].
@@ -4204,6 +4794,20 @@ impl Vm {
                     set_reg_at(&mut stack.virt_regs, reg_base, *dst, v);
                     last_vis = true;
                 }
+                FastRegOp::LoadUpvalue { dst, upval } => {
+                    let v = self.exec_load_upvalue(plan, *upval, cl.env_id)?;
+                    set_reg_at(&mut stack.virt_regs, reg_base, *dst, v);
+                    last_vis = true;
+                }
+                FastRegOp::StoreUpvalue { upval, src, dst } => {
+                    let v = take_reg_at(&mut stack.virt_regs, reg_base, *src);
+                    if let Some(d) = dst {
+                        set_reg_at(&mut stack.virt_regs, reg_base, *d, v.clone());
+                    }
+                    self.exec_store_upvalue(plan, *upval, cl.env_id, v)?;
+                    self_valid = self.is_self_binding_unchanged(cl, plan);
+                    last_vis = false;
+                }
                 FastRegOp::StoreLocal { slot, src, dst } => {
                     let v = take_reg_at(&mut stack.virt_regs, reg_base, *src);
                     if let Some(d) = dst {
@@ -4218,18 +4822,7 @@ impl Vm {
                 FastRegOp::Unary { dst, kind, src } => {
                     let arg = take_reg_at(&mut stack.virt_regs, reg_base, *src);
                     let op_s = kind.as_op_str();
-                    if arg.is_object()
-                        && let Some((mname, mfn, rem)) =
-                            self.find_s3_op_or_group(op_s, Some("Ops"), &arg, cl.env_id)
-                    {
-                        let ctx = S3ActiveContext {
-                            generic: op_s.to_owned(),
-                            method_name: mname,
-                            remaining_classes: rem,
-                            forwarded_args: vec![(None, arg)],
-                            search_env: cl.env_id,
-                        };
-                        let out = self.invoke_s3_method_with_ctx(mfn, ctx)?;
+                    if let Some(out) = self.try_oop_unary_op(op_s, &arg, cl.env_id)? {
                         self_valid = self.is_self_binding_unchanged(cl, plan);
                         set_reg_at(&mut stack.virt_regs, reg_base, *dst, out.value);
                         last_vis = out.visible;
@@ -4645,6 +5238,32 @@ impl Vm {
                             sym_idx: *sym_idx,
                             raw_args,
                         },
+                        caller_env,
+                        s3_ctx,
+                    )?;
+                    self_valid = self.is_self_binding_unchanged(cl, plan);
+                    set_reg_at(&mut stack.virt_regs, reg_base, *dst, out.value);
+                    last_vis = out.visible;
+                }
+                FastRegOp::CallGeneric {
+                    dst,
+                    pic,
+                    sym_idx,
+                    raw_args,
+                } => {
+                    let out = self.exec_fast_call_generic(
+                        cl,
+                        plan,
+                        stack,
+                        FrameBases {
+                            slot: slot_base,
+                            f64_r: f64_base,
+                            i32_r: i32_base,
+                            sv: sv_base,
+                        },
+                        *pic,
+                        *sym_idx,
+                        raw_args,
                         caller_env,
                         s3_ctx,
                     )?;
@@ -5869,8 +6488,30 @@ impl Vm {
     ///
     /// # Errors
     /// Propagates S3 `$.<cls>` or invalid atomic `$` errors.
-    fn eval_fast_dollar(&mut self, base: RVal, field_name: &str, env_id: u32) -> FlowResult {
-        if base.is_object()
+    pub(crate) fn eval_fast_dollar(
+        &mut self,
+        base: RVal,
+        field_name: &str,
+        env_id: u32,
+    ) -> FlowResult {
+        if let RVal::S4(ref s4) = base {
+            if let Some(out) = self.try_dispatch_s4_direct(
+                "$",
+                &[base.clone(), RVal::scalar_str(field_name.to_owned())],
+                vec![
+                    (None, base.clone()),
+                    (None, RVal::scalar_str(field_name.to_owned())),
+                ],
+                None,
+                env_id,
+            )? {
+                return Ok(out);
+            }
+            if self.ref_classes.contains_key(&s4.class_name) {
+                return self.eval_ref_class_dollar(&base, field_name);
+            }
+        }
+        if self.val_is_object(&base)
             && !matches!(base, RVal::S4(_))
             && let Some((mname, mfn, rem)) = self.find_s3_op_or_group("$", None, &base, env_id)
         {
@@ -5911,10 +6552,13 @@ impl Vm {
             | RVal::Symbol(_)
             | RVal::Atomic(_)
             | RVal::CompactSeq(..)
+            | RVal::AltRep(_)
             | RVal::Call(_)
             | RVal::Closure(_)
             | RVal::Builtin(_)
-            | RVal::S4(_) => Err(rt_err("$ operator is invalid for atomic vectors").into()),
+            | RVal::S4(_)
+            | RVal::ExternalPtr(_)
+            | RVal::WeakRef(_) => Err(rt_err("$ operator is invalid for atomic vectors").into()),
         }
     }
 
@@ -5996,11 +6640,10 @@ impl Vm {
             && let Some(eval_args) =
                 self.try_eval_pure_fast_args(raw_args, cur_slots, plan, cl.env_id)
         {
-            if let Some(ref sub_plan) = target_cl.fast_plan
-                && self.can_enter_fast_plan(sub_plan, target_cl.env_id)
+            if let Some(sub_plan) = self.resolve_or_recompile_fast_plan(target_cl)
                 && let Some(matched) = match_strict_args(&target_cl.params, eval_args.clone())
             {
-                return self.exec_fast_plan(target_cl, sub_plan, matched, caller_env, None);
+                return self.exec_fast_plan(target_cl, &sub_plan, matched, caller_env, None);
             }
             if let [(None, recv)] = eval_args.as_slice()
                 && let Some(s3_res) = self.try_fast_s3_generic_call(target_cl, recv, caller_env)
@@ -6035,6 +6678,8 @@ impl Vm {
                 call_expr: RVal::make_call(sframe.call_expr.clone(), Vec::new()),
                 on_exit: Vec::new(),
                 s3_ctx: (depth_idx == 0).then(|| s3_ctx.cloned()).flatten(),
+                s4_ctx: None,
+                srcref: cl.attrs.custom.get("srcref").cloned(),
             });
             materialized_frames.push((anc_base, anc_env));
             prev_caller_env = anc_env;
@@ -6063,6 +6708,8 @@ impl Vm {
                 .is_empty()
                 .then(|| s3_ctx.cloned())
                 .flatten(),
+            s4_ctx: None,
+            srcref: cl.attrs.custom.get("srcref").cloned(),
         });
         materialized_frames.push((slot_base, frame_env));
 
@@ -6091,7 +6738,10 @@ impl Vm {
                     .and_then(|e| e.bindings.get(name))
                     .and_then(|vs| match vs {
                         VarSlot::Eager(v) => Some(v.clone()),
-                        VarSlot::Promise { .. } | VarSlot::Missing | VarSlot::Dots(_) => None,
+                        VarSlot::Promise { .. }
+                        | VarSlot::Missing
+                        | VarSlot::Dots(_)
+                        | VarSlot::ActiveBinding { .. } => None,
                     });
                 set_slice_at(&mut stack.local_slots, f_base.saturating_add(idx), updated);
             }
@@ -6173,11 +6823,14 @@ impl Vm {
             RVal::Null
             | RVal::Atomic(_)
             | RVal::CompactSeq(..)
+            | RVal::AltRep(_)
             | RVal::List(_)
             | RVal::Closure(_)
             | RVal::Builtin(_)
             | RVal::Env(_)
-            | RVal::S4(_) => Some(expr.clone()),
+            | RVal::S4(_)
+            | RVal::ExternalPtr(_)
+            | RVal::WeakRef(_) => Some(expr.clone()),
             RVal::Symbol(s) => plan
                 .slot_names
                 .iter()
@@ -6243,6 +6896,256 @@ impl Vm {
             out.push((tag.clone(), val));
         }
         Some(out)
+    }
+
+    /// Reads a captured lexical upvalue via generational [`UpvalueSlot`] lookup, falling back to
+    /// parent-chain resolution when the variable is lazy or resides in an ancestor frame.
+    ///
+    /// # Arguments
+    /// * `plan` - Active [`CompiledClosurePlan`].
+    /// * `upval` - Upvalue descriptor index.
+    /// * `enclosing_env` - Closure lexical `env_id`.
+    ///
+    /// # Returns
+    /// Resolved [`RVal`].
+    ///
+    /// # Errors
+    /// Propagates unbound-symbol or promise forcing errors.
+    fn exec_load_upvalue(
+        &mut self,
+        plan: &CompiledClosurePlan,
+        upval: UpvalueIdx,
+        enclosing_env: u32,
+    ) -> FlowResult<RVal> {
+        let Some(spec) = plan.upvalues.get(upval.index()).copied() else {
+            return Err(rt_err("invalid upvalue descriptor").into());
+        };
+        let name = plan
+            .symbols
+            .get(usize::from(spec.sym_idx))
+            .map_or("", String::as_str);
+        if let Some(env) = self.resolve_env_gen(spec.env_gen)
+            && let Some(VarSlot::Eager(val)) = env.bindings.get(name)
+        {
+            return Ok(val.clone());
+        }
+        self.lookup_var(enclosing_env, name, false)
+    }
+
+    /// Mutates a captured lexical upvalue (`var <<- val`) directly in its generational [`EnvSlot`]
+    /// when already bound there, or delegates to `super_set_from_parent(Some(enclosing_env), ...)`.
+    ///
+    /// # Arguments
+    /// * `plan` - Active [`CompiledClosurePlan`].
+    /// * `upval` - Upvalue descriptor index.
+    /// * `enclosing_env` - Closure lexical `env_id`.
+    /// * `val` - Assigned [`RVal`].
+    ///
+    /// # Returns
+    /// `Ok(())` when mutation succeeds.
+    ///
+    /// # Errors
+    /// Returns [`rook_error::RookError::NamespaceSealedMutation`] (`E1404`) when mutating a sealed namespace binding.
+    fn exec_store_upvalue(
+        &mut self,
+        plan: &CompiledClosurePlan,
+        upval: UpvalueIdx,
+        enclosing_env: u32,
+        val: RVal,
+    ) -> FlowResult<()> {
+        let Some(spec) = plan.upvalues.get(upval.index()).copied() else {
+            return Ok(());
+        };
+        let name = plan
+            .symbols
+            .get(usize::from(spec.sym_idx))
+            .cloned()
+            .unwrap_or_default();
+        if spec.env_gen.slot != Self::BASE_ENV
+            && spec.env_gen.slot != Self::EMPTY_ENV
+            && self
+                .resolve_env_gen(spec.env_gen)
+                .is_some_and(|e| e.bindings.contains_key(&name))
+        {
+            return self.write_var_checked(spec.env_gen.slot, name, val);
+        }
+        self.super_set_from_parent_checked(Some(enclosing_env), name, val)
+    }
+
+    /// Evaluates a 1-argument generic receiver expression (including pure `base[[idx]]` / `base[idx]`
+    /// element extractions on unclassed local vectors/lists) without allocating a shadow frame.
+    ///
+    /// # Arguments
+    /// * `expr` - Receiver expression at a confirmed 1-arg S3/S4 generic call site.
+    /// * `slots` - Synced active local slots.
+    /// * `plan` - Active caller [`CompiledClosurePlan`].
+    /// * `enclosing_env` - Caller closure lexical `env_id`.
+    ///
+    /// # Returns
+    /// `Some(RVal)` when evaluated cleanly without warnings or errors, else `None`.
+    fn try_eval_generic_receiver_expr(
+        &self,
+        expr: &RVal,
+        slots: &[Option<RVal>],
+        plan: &CompiledClosurePlan,
+        enclosing_env: u32,
+    ) -> Option<RVal> {
+        if let Some(v) = self.try_eval_pure_fast_expr(expr, slots, plan, enclosing_env) {
+            return Some(v);
+        }
+        let RVal::Call(lc) = unwrap_parens(expr) else {
+            return None;
+        };
+        let op = sym_str(&lc.head);
+        if !matches!(op, "[" | "[[") || self.base_guard_epoch != BaseGuardEpoch::INITIAL {
+            return None;
+        }
+        let [(None, base_e), (None, idx_e)] = lc.args.as_slice() else {
+            return None;
+        };
+        let base_v = self.try_eval_pure_fast_expr(base_e, slots, plan, enclosing_env)?;
+        if base_v.is_object() {
+            return None;
+        }
+        let idx_v = self.try_eval_pure_fast_expr(idx_e, slots, plan, enclosing_env)?;
+        let mut warns = Vec::new();
+        let res = if op == "[[" {
+            eval_subset_double(&base_v, &[idx_v], true, &mut warns).ok()?
+        } else {
+            eval_subset_single(&base_v, &[idx_v], true, &mut warns).ok()?
+        };
+        warns.is_empty().then_some(res)
+    }
+
+    /// Executes [`FastRegOp::CallGeneric`] using the call site's 4-way [`crate::oop::S3CallSitePic`]
+    /// keyed by `(S3DispatchEpoch, S4DispatchEpoch, ClassSignatureId)`, falling back seamlessly to
+    /// [`Self::exec_fast_dynamic_call`] on non-generics, multi-class hierarchies, or NSE methods.
+    ///
+    /// # Arguments
+    /// * `cl` - Active caller [`ClosureVal`].
+    /// * `plan` - Active caller [`CompiledClosurePlan`].
+    /// * `stack` - Active [`FastExecStack`].
+    /// * `bases` - Active [`FrameBases`].
+    /// * `pic_idx` - Call-site [`PicSlotIdx`] in `plan.pics`.
+    /// * `sym_idx` - Callee symbol index in `plan.symbols`.
+    /// * `raw_args` - Single-element raw call argument slice.
+    /// * `caller_env` - Dynamic caller environment id.
+    /// * `s3_ctx` - Optional active S3 context.
+    ///
+    /// # Returns
+    /// Dispatched callee [`EvalOutput`].
+    ///
+    /// # Errors
+    /// Propagates lookup, dispatch, or callee evaluation errors.
+    #[allow(clippy::too_many_arguments)]
+    fn exec_fast_call_generic(
+        &mut self,
+        cl: &Rc<ClosureVal>,
+        plan: &CompiledClosurePlan,
+        stack: &mut FastExecStack,
+        bases: FrameBases,
+        pic_idx: PicSlotIdx,
+        sym_idx: u16,
+        raw_args: &[(Option<String>, RVal)],
+        caller_env: u32,
+        s3_ctx: Option<&S3ActiveContext>,
+    ) -> FlowResult {
+        let fname = plan
+            .symbols
+            .get(usize::from(sym_idx))
+            .map_or("", String::as_str);
+        if let Some(RVal::Closure(callee_cl)) = self.lookup_callable_opt(cl.env_id, fname) {
+            let gen_kind = plan
+                .pics
+                .borrow_mut()
+                .get_mut(pic_idx.index())
+                .map_or(PicGenericKind::NotGeneric, |p| {
+                    p.classify_callee(&callee_cl)
+                });
+            let generic_target = match &gen_kind {
+                PicGenericKind::S3UseMethod(g) => Some((g.as_ref(), false)),
+                PicGenericKind::S4StandardGeneric(g) => Some((g.as_ref(), true)),
+                PicGenericKind::Unknown | PicGenericKind::NotGeneric => None,
+            };
+            if let Some((gname, is_s4)) = generic_target {
+                sync_unboxed_frame_slots(plan, stack, bases);
+                let slot_len = plan.slot_names.len();
+                let cur_slots = frame_slots(&stack.local_slots, bases.slot, slot_len);
+                let recv_opt = raw_args.first().and_then(|(_, expr)| {
+                    self.try_eval_generic_receiver_expr(expr, cur_slots, plan, cl.env_id)
+                });
+                if let Some(recv) = recv_opt
+                    && let Some((sig_id, explicit_cls)) = ClassSignatureId::classify(&recv)
+                {
+                    let s3_ep = self.s3_dispatch_epoch;
+                    let s4_ep = self.s4_dispatch_epoch;
+                    let pic_hit = plan
+                        .pics
+                        .borrow_mut()
+                        .get_mut(pic_idx.index())
+                        .and_then(|p| p.probe(s3_ep, s4_ep, sig_id, explicit_cls));
+                    if let Some(hit_cl) = pic_hit
+                        && let Some(hit_plan) = self.resolve_or_recompile_fast_plan(&hit_cl)
+                    {
+                        return self.exec_fast_plan(
+                            &hit_cl,
+                            &hit_plan,
+                            vec![recv],
+                            caller_env,
+                            None,
+                        );
+                    }
+                    let explicit_owned = explicit_cls.map(Rc::<str>::from);
+                    let resolved_method = if is_s4 {
+                        self.resolve_single_arg_s4_method(gname, &recv)
+                    } else {
+                        let cls_name = explicit_cls
+                            .or_else(|| crate::oop::implicit_unclassed_s3_class(&recv))
+                            .unwrap_or_else(|| {
+                                if recv
+                                    .attrs()
+                                    .and_then(|a| a.dim.as_deref())
+                                    .is_some_and(|d| d.len() == 2)
+                                {
+                                    "matrix"
+                                } else {
+                                    "array"
+                                }
+                            });
+                        self.resolve_single_class_use_method(gname, cls_name, cl.env_id)
+                            .map(|(_, mfn, _)| mfn)
+                    };
+                    if let Some(RVal::Closure(mut mcl)) = resolved_method
+                        && mcl.params.len() == 1
+                        && let Some(mplan) = self.upgrade_closure_fast_plan_in_place(&mut mcl)
+                    {
+                        let _ = plan.pics.borrow_mut().get_mut(pic_idx.index()).map(|p| {
+                            p.insert(S3PicEntry {
+                                s3_epoch: s3_ep,
+                                s4_epoch: s4_ep,
+                                sig_id,
+                                explicit_class: explicit_owned,
+                                target_method: mcl.clone(),
+                            });
+                        });
+                        return self.exec_fast_plan(&mcl, &mplan, vec![recv], caller_env, None);
+                    }
+                }
+            }
+        }
+        self.exec_fast_dynamic_call(
+            cl,
+            plan,
+            stack,
+            bases,
+            DynamicCallSpec {
+                local_callee: None,
+                sym_idx,
+                raw_args,
+            },
+            caller_env,
+            s3_ctx,
+        )
     }
 }
 
@@ -6639,6 +7542,8 @@ pub fn rewrite_f64_dst(op: &mut FastRegOp, old_dst: F64RegIdx, new_dst: F64RegId
         | FastRegOp::LoadLocal { .. }
         | FastRegOp::TakeLocal { .. }
         | FastRegOp::LoadFree { .. }
+        | FastRegOp::LoadUpvalue { .. }
+        | FastRegOp::StoreUpvalue { .. }
         | FastRegOp::StoreLocal { .. }
         | FastRegOp::Unary { .. }
         | FastRegOp::BinArith { .. }
@@ -6659,6 +7564,7 @@ pub fn rewrite_f64_dst(op: &mut FastRegOp, old_dst: F64RegIdx, new_dst: F64RegId
         | FastRegOp::ForRangePop { .. }
         | FastRegOp::CallBuiltin { .. }
         | FastRegOp::CallDynamic { .. }
+        | FastRegOp::CallGeneric { .. }
         | FastRegOp::CallNativeKernel { .. }
         | FastRegOp::MandelbrotRecurrenceLoop { .. }
         | FastRegOp::CountLeF64 { .. }
@@ -7042,6 +7948,8 @@ fn run_unboxed_slice_loop(
             | FastRegOp::LoadLocal { .. }
             | FastRegOp::TakeLocal { .. }
             | FastRegOp::LoadFree { .. }
+            | FastRegOp::LoadUpvalue { .. }
+            | FastRegOp::StoreUpvalue { .. }
             | FastRegOp::StoreLocal { .. }
             | FastRegOp::Unary { .. }
             | FastRegOp::BinArith { .. }
@@ -7063,6 +7971,7 @@ fn run_unboxed_slice_loop(
             | FastRegOp::ForRangePop { .. }
             | FastRegOp::CallBuiltin { .. }
             | FastRegOp::CallDynamic { .. }
+            | FastRegOp::CallGeneric { .. }
             | FastRegOp::CallNativeKernel { .. }
             | FastRegOp::MandelbrotRecurrenceLoop { .. }
             | FastRegOp::CountLeF64 { .. }

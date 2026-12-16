@@ -16,7 +16,7 @@ use rook_codegen::{
     print_mlir, run_mlir_passes, run_wasm_opt_pass,
 };
 use rook_core::{Unresolved, Verified};
-use rook_error::{RookError, RookResult, render_diagnostic};
+use rook_error::{RookError, RookResult};
 use rook_eval::{OptLevelTag, PreloweredBundle, RSession};
 use rook_hlrir::{
     HlModule, lower_sema_module, optimize_hlrir, parse_hlrir, print_hlrir, scalarize_small_vectors,
@@ -26,7 +26,7 @@ use rook_lexer::{format_token_stream, lex_source};
 use rook_parser::parse_source;
 use rook_rir::{RirModule, bufferize_hlrir, optimize_rir, parse_rir, print_rir, verify_rir};
 use rook_rt::RtHeap;
-use rook_sema::{analyze_module, format_sema_summary};
+use rook_sema::{analyze_module, check_r46_best_practices, format_sema_summary};
 use rook_source::{SourceMap, SymbolInterner};
 use rook_unparser::{unparse_canonical, unparse_lossless, verify_ast_roundtrip};
 use std::fs;
@@ -354,25 +354,28 @@ fn write_or_summarize_fc1_wasm(opts: &Fc1Options, bytes: &[u8]) -> RookResult<St
     )
 }
 
-/// Compiles an R snippet in `jit` against `heap`, registering speculative `base_guard_epoch`
-/// artifacts in the in-process JIT engine before execution.
+/// Compiles an R snippet in `jit` and registers all extracted SIMD elemental, reduction,
+/// recurrence, and `DGEMM` [`rook_rt::NativeKernelEntry`] descriptors directly into `session`
+/// via [`rook_codegen::JitKernelBridge`] before execution.
 ///
 /// # Arguments
 /// * `file_id` - Registered [`rook_core::FileId`].
 /// * `src` - UTF-8 R source text.
 /// * `jit` - Active [`JitEngine`].
-/// * `heap` - Runtime [`RtHeap`] providing `base_guard_epoch`.
+/// * `heap` - Mutable [`RtHeap`] synchronized with `session.vm.base_guard_epoch()`.
+/// * `session` - Target [`RSession`] receiving compiled native SIMD kernels.
 ///
 /// # Returns
-/// `Ok(())` once lexing, parsing, IR lowering, and JIT compilation succeed.
+/// `Ok(())` once lexing, parsing, IR lowering, JIT compilation, and kernel registration succeed.
 ///
 /// # Errors
 /// Propagates lexical or syntax errors immediately.
-fn jit_prepare_r_module(
+pub(crate) fn jit_prepare_r_module(
     file_id: rook_core::FileId,
     src: &str,
     jit: &mut JitEngine,
-    heap: &RtHeap,
+    heap: &mut RtHeap,
+    session: &mut RSession,
 ) -> RookResult<()> {
     let mut interner = SymbolInterner::new();
     let opt_rir = lower_to_rir(
@@ -382,7 +385,14 @@ fn jit_prepare_r_module(
         PassStage::Optimized,
         &mut interner,
     )?;
-    let _ = jit.compile_module(&opt_rir, &interner, heap);
+    heap.envs.base_guard_epoch = session.vm.base_guard_epoch().raw();
+    let bridge = jit.compile_and_bridge(
+        &opt_rir,
+        &interner,
+        heap,
+        session.vm.s3_dispatch_epoch().raw(),
+    );
+    session.register_native_kernels(&bridge.native_entries);
     Ok(())
 }
 
@@ -582,6 +592,7 @@ fn execute_build_command(
 ///
 /// # Errors
 /// Propagates I/O, frontend/static check, formatting mismatch, codegen, or runtime errors.
+#[allow(clippy::too_many_lines)]
 pub fn execute_rook_command(
     cmd: &RookCommand,
     llvm_driver: &dyn LlvmToolDriver,
@@ -630,21 +641,31 @@ pub fn execute_rook_command(
             let ctx = CodegenContext::from_validated_target(target.resolve()?, *opt_level);
             let (file_id, src) = load_disk_source(input)?;
             let mut jit = JitEngine::new(ctx);
-            let heap = RtHeap::default();
-            jit_prepare_r_module(file_id, &src, &mut jit, &heap)?;
+            let mut heap = RtHeap::default();
             let mut session = RSession::new(trailing_args.clone());
+            jit_prepare_r_module(file_id, &src, &mut jit, &mut heap, &mut session)?;
             let _ = session.eval_source(file_id, &src)?;
             let stdout = session.take_stdout();
             out_writer
                 .write_all(stdout.as_bytes())
                 .map_err(RookError::from)
         }
-        RookCommand::Check { input } => {
+        RookCommand::Check { input, strict_r46 } => {
             let (file_id, src) = load_disk_source(input)?;
             let mut interner = SymbolInterner::new();
             let summary = parse_source(file_id, &src, &mut interner)
                 .and_then(|module| analyze_module(Unresolved::new(module), &mut interner))
-                .and_then(|resolved| format_sema_summary(resolved.inner(), &interner))?;
+                .and_then(|resolved| {
+                    if *strict_r46
+                        && let Some(first_lint) =
+                            check_r46_best_practices(resolved.inner(), &interner)
+                                .into_iter()
+                                .next()
+                    {
+                        return Err(first_lint.into_rook_error());
+                    }
+                    format_sema_summary(resolved.inner(), &interner)
+                })?;
             writeln!(
                 out_writer,
                 "rook check ok: {} ({} bytes sema summary)",
@@ -654,7 +675,10 @@ pub fn execute_rook_command(
             .map_err(RookError::from)
         }
         RookCommand::Fmt { input, mode } => execute_fmt_command(input, *mode, out_writer),
-        RookCommand::Repl { opt_level } => run_repl(*opt_level, repl_in, out_writer),
+        RookCommand::Repl {
+            opt_level,
+            init_opts,
+        } => crate::repl::run_repl_with_options(*opt_level, *init_opts, repl_in, out_writer),
         RookCommand::ExecBundle {
             input,
             opt_level: _,
@@ -670,6 +694,19 @@ pub fn execute_rook_command(
                 stdin_bytes
             };
             exec_bundle_to_writer(&bundle_bytes, trailing_args, out_writer)
+        }
+        RookCommand::Pkg(pkg_cmd) => crate::pkg_cmd::execute_pkg_command(pkg_cmd, out_writer),
+        RookCommand::BuildShlib(shlib_opts) => crate::shlib_cmd::execute_build_shlib_with_runner(
+            shlib_opts,
+            &crate::shlib_cmd::OsShlibToolRunner,
+            out_writer,
+        )
+        .map(|_| ()),
+        RookCommand::Lsp { strict_r46 } => {
+            crate::lsp::run_lsp_server(*strict_r46, repl_in, out_writer)
+        }
+        RookCommand::Doc { target, output } => {
+            crate::doc_cmd::execute_doc_command(target, output.as_deref(), out_writer)
         }
     }
 }
@@ -691,54 +728,10 @@ pub fn run_repl(
     repl_in: &mut dyn BufRead,
     out_writer: &mut dyn Write,
 ) -> RookResult<()> {
-    let ctx = CodegenContext::host(opt_level);
-    let mut jit = JitEngine::new(ctx);
-    let heap = RtHeap::default();
-    let mut session = RSession::default();
-    let mut smap = SourceMap::new();
-    let mut line_no: u64 = 0;
-
-    loop {
-        out_writer.write_all(b"rook> ").map_err(RookError::from)?;
-        out_writer.flush().map_err(RookError::from)?;
-
-        let mut line = String::new();
-        let n_read = repl_in.read_line(&mut line).map_err(RookError::from)?;
-        if n_read == 0 {
-            writeln!(out_writer).map_err(RookError::from)?;
-            return Ok(());
-        }
-
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if matches!(trimmed, "q()" | "quit()" | ":q") {
-            return Ok(());
-        }
-
-        line_no = line_no.saturating_add(1);
-        let vname = format!("<repl:{line_no}>");
-        let eval_res = smap
-            .add_virtual_file(vname, line.clone())
-            .and_then(|file_id| {
-                jit_prepare_r_module(file_id, &line, &mut jit, &heap)
-                    .and_then(|()| session.eval_source(file_id, &line))
-            });
-
-        match eval_res {
-            Ok(_) => {
-                let stdout = session.take_stdout();
-                out_writer
-                    .write_all(stdout.as_bytes())
-                    .map_err(RookError::from)?;
-            }
-            Err(err) => {
-                let diag = render_diagnostic(&err, &smap);
-                out_writer
-                    .write_all(diag.as_bytes())
-                    .map_err(RookError::from)?;
-            }
-        }
-    }
+    crate::repl::run_repl_with_options(
+        opt_level,
+        crate::cli::ReplInitOptions::default(),
+        repl_in,
+        out_writer,
+    )
 }

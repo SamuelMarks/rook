@@ -811,6 +811,9 @@ fn format_list_box(lb: &ListBox, prefix: &str) -> String {
 /// # Returns
 /// Multi-line S4 object representation.
 fn format_s4_box(s4: &S4Box) -> String {
+    if s4.class_name == "dgCMatrix" || s4.class_name == "lgCMatrix" {
+        return crate::linalg_sparse_builtins::format_sparse_s4(s4);
+    }
     let mut out = format!("An object of class \"{}\"", s4.class_name);
     for (k, v) in &s4.slots {
         let _ = write!(out, "\nSlot \"{k}\":\n{}", format_rval_for_print(v));
@@ -854,12 +857,27 @@ pub fn format_rval_for_print(val: &RVal) -> String {
         RVal::Symbol(s) => format_symbol_ident(s),
         RVal::Atomic(vb) => format_atomic_with_attrs(&vb.storage, &vb.attrs),
         RVal::CompactSeq(seq, mode, attrs) => format_compact_seq(seq, *mode, attrs),
+        RVal::AltRep(ab) => {
+            if ab.vec.len() > 256 {
+                format!(
+                    "<altrep {} [{} elements]>",
+                    ab.vec.typeof_str(),
+                    ab.vec.len()
+                )
+            } else if let Ok(st) = ab.materialize_storage() {
+                format_atomic_with_attrs(&st, &ab.attrs)
+            } else {
+                format!("<altrep {}>", ab.vec.typeof_str())
+            }
+        }
         RVal::List(lb) => format_list_box(lb, ""),
         RVal::Call(_) => deparse_val(val),
         RVal::Closure(cl) => format_closure(cl),
         RVal::Builtin(name) => format!("function (...)  .Primitive(\"{name}\")"),
         RVal::Env(id) => format!("<environment: #{id}>"),
         RVal::S4(s4) => format_s4_box(s4),
+        RVal::ExternalPtr(ep) => format!("<pointer: 0x{:x}>", ep.raw_addr()),
+        RVal::WeakRef(wid) => format!("<weakref: #{}>", wid.raw()),
     }
 }
 
@@ -977,7 +995,7 @@ fn deparse_call(lc: &LangCall, parent_prec: u8) -> String {
                 deparse_val(b)
             );
         }
-        if op == "function" && lc.args.len() == 2 {
+        if op == "function" && (lc.args.len() == 2 || lc.args.len() == 3) {
             let pl = lc.args.first().map_or(&RVal::Null, |(_, x)| x);
             let b = lc.args.get(1).map_or(&RVal::Null, |(_, x)| x);
             let p_str = if let RVal::List(lb) = pl {
@@ -1055,12 +1073,15 @@ fn deparse_call(lc: &LangCall, parent_prec: u8) -> String {
         | RVal::MissingArg
         | RVal::Atomic(_)
         | RVal::CompactSeq(..)
+        | RVal::AltRep(_)
         | RVal::List(_)
         | RVal::Call(_)
         | RVal::Closure(_)
         | RVal::Builtin(_)
         | RVal::Env(_)
-        | RVal::S4(_) => format!("({})", deparse_val(&lc.head)),
+        | RVal::S4(_)
+        | RVal::ExternalPtr(_)
+        | RVal::WeakRef(_) => format!("({})", deparse_val(&lc.head)),
     };
     format!("{head_s}({})", deparse_args(&lc.args))
 }
@@ -1094,6 +1115,15 @@ fn deparse_inner(val: &RVal, parent_prec: u8) -> String {
             }
         }
         RVal::Atomic(vb) => deparse_atomic(&vb.storage),
+        RVal::AltRep(ab) => {
+            if ab.vec.len() <= 256
+                && let Ok(st) = ab.materialize_storage()
+            {
+                deparse_atomic(&st)
+            } else {
+                format!("<altrep:{}:{}>", ab.vec.typeof_str(), ab.vec.len())
+            }
+        }
         RVal::List(lb) => {
             let fn_name = if lb.is_pairlist {
                 "pairlist"
@@ -1124,6 +1154,8 @@ fn deparse_inner(val: &RVal, parent_prec: u8) -> String {
         RVal::Builtin(name) => format!(".Primitive(\"{name}\")"),
         RVal::Env(id) => format!("<environment: #{id}>"),
         RVal::S4(s4) => format!("new(\"{}\")", s4.class_name),
+        RVal::ExternalPtr(ep) => format!("<pointer: 0x{:x}>", ep.raw_addr()),
+        RVal::WeakRef(wid) => format!("<weakref: #{}>", wid.raw()),
     }
 }
 

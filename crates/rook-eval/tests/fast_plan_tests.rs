@@ -1190,8 +1190,12 @@ fn inplace_vector_arithmetic_and_fma_kernels_cover_all_ownership_modes() -> Rook
     // Also cover synthetic empty-ops `CompiledClosurePlan` fallthrough return
     let empty_plan = Rc::new(CompiledClosurePlan {
         compiled_epoch: BaseGuardEpoch::INITIAL,
+        enclosing_env: rook_eval::vm::EnvGenId::new(Vm::GLOBAL_ENV, 0),
         self_name: None,
         slot_names: Vec::new(),
+        upvalues: Vec::new(),
+        guarded_syms: Vec::new(),
+        pics: rook_eval::oop::PicTable::default(),
         param_count: 0,
         reg_count: 1,
         f64_reg_count: 0,
@@ -1212,6 +1216,7 @@ fn inplace_vector_arithmetic_and_fma_kernels_cover_all_ownership_modes() -> Rook
         env_id: Vm::GLOBAL_ENV,
         purity_tier: ClosurePurityTier::EligibleFastPlan,
         fast_plan: Some(empty_plan.clone()),
+        attrs: RAttrs::default(),
     });
     let mut vm_empty = Vm::default();
     let empty_out = vm_empty
@@ -1219,10 +1224,12 @@ fn inplace_vector_arithmetic_and_fma_kernels_cover_all_ownership_modes() -> Rook
         .map_err(|f| match f {
             rook_eval::value::EvalFlow::Error(e) => e,
             rook_eval::value::EvalFlow::Return(_)
+            | rook_eval::value::EvalFlow::TailCall(_)
             | rook_eval::value::EvalFlow::Break
             | rook_eval::value::EvalFlow::Next
             | rook_eval::value::EvalFlow::ExitingCatch { .. }
-            | rook_eval::value::EvalFlow::RestartJump { .. } => {
+            | rook_eval::value::EvalFlow::RestartJump { .. }
+            | rook_eval::value::EvalFlow::AbortToTopLevel => {
                 rook_eval::value::rt_err("unexpected flow")
             }
         })?;
@@ -1246,6 +1253,7 @@ fn inplace_vector_arithmetic_and_fma_kernels_cover_all_ownership_modes() -> Rook
             &RVal::Symbol("x".to_owned()),
             BaseGuardEpoch::INITIAL,
         ),
+        attrs: RAttrs::default(),
     }));
     ensure(
         vm_miss
@@ -2040,6 +2048,7 @@ fn self_call_tail_self_call_and_fast_cmp_cover_all_branches() -> RookResult<()> 
         env_id: 99,
         purity_tier: ClosurePurityTier::EligibleFastPlan,
         fast_plan: None,
+        attrs: RAttrs::default(),
     });
     try_upgrade_self_plan(&mut cl_non_global, "f_rec", BaseGuardEpoch::INITIAL);
     ensure(cl_non_global.fast_plan.is_none(), "non-global env skipped")?;
@@ -2051,6 +2060,7 @@ fn self_call_tail_self_call_and_fast_cmp_cover_all_branches() -> RookResult<()> 
         env_id: Vm::GLOBAL_ENV,
         purity_tier: ClosurePurityTier::EligibleFastPlan,
         fast_plan: None,
+        attrs: RAttrs::default(),
     });
     try_upgrade_self_plan(&mut cl_global, "f_rec", bumped_epoch);
     try_upgrade_self_plan(&mut cl_global, "..1", BaseGuardEpoch::INITIAL);
@@ -2074,6 +2084,7 @@ fn self_call_tail_self_call_and_fast_cmp_cover_all_branches() -> RookResult<()> 
         env_id: Vm::GLOBAL_ENV,
         purity_tier: ClosurePurityTier::DynamicFallbackOnly,
         fast_plan: None,
+        attrs: RAttrs::default(),
     });
     try_upgrade_self_plan(&mut cl_dyn, "f_rec", BaseGuardEpoch::INITIAL);
 
@@ -2249,8 +2260,12 @@ fn self_call_tail_self_call_and_fast_cmp_cover_all_branches() -> RookResult<()> 
     // Synthetic `CompiledClosurePlan` with `RVal::MissingArg` in `CallDynamic::raw_args` to cover `MissingArg => None`
     let miss_plan = Rc::new(CompiledClosurePlan {
         compiled_epoch: BaseGuardEpoch::INITIAL,
+        enclosing_env: rook_eval::vm::EnvGenId::new(Vm::GLOBAL_ENV, 0),
         self_name: None,
         slot_names: Vec::new(),
+        upvalues: Vec::new(),
+        guarded_syms: Vec::new(),
+        pics: rook_eval::oop::PicTable::default(),
         param_count: 0,
         reg_count: 2,
         f64_reg_count: 0,
@@ -2281,6 +2296,7 @@ fn self_call_tail_self_call_and_fast_cmp_cover_all_branches() -> RookResult<()> 
         env_id: Vm::GLOBAL_ENV,
         purity_tier: ClosurePurityTier::EligibleFastPlan,
         fast_plan: Some(miss_plan.clone()),
+        attrs: RAttrs::default(),
     });
     let _ = sess
         .vm
@@ -3441,8 +3457,12 @@ fn phase5_classifier_lowering_and_parent_frame_sync_edges() -> RookResult<()> {
     // Synthetic burst-only plan (no `Return` terminator) covering `run_unboxed_slice_loop` EOF return
     let burst_eof_plan = Rc::new(CompiledClosurePlan {
         compiled_epoch: BaseGuardEpoch::INITIAL,
+        enclosing_env: rook_eval::vm::EnvGenId::new(Vm::GLOBAL_ENV, 0),
         self_name: None,
         slot_names: Vec::new(),
+        upvalues: Vec::new(),
+        guarded_syms: Vec::new(),
+        pics: rook_eval::oop::PicTable::default(),
         param_count: 0,
         reg_count: 1,
         f64_reg_count: 1,
@@ -3466,6 +3486,7 @@ fn phase5_classifier_lowering_and_parent_frame_sync_edges() -> RookResult<()> {
         env_id: Vm::GLOBAL_ENV,
         purity_tier: ClosurePurityTier::EligibleFastPlan,
         fast_plan: Some(burst_eof_plan.clone()),
+        attrs: RAttrs::default(),
     });
     let mut vm_eof = Vm::default();
     let eof_out = vm_eof
@@ -3598,8 +3619,12 @@ fn phase5_classifier_lowering_and_parent_frame_sync_edges() -> RookResult<()> {
     // Synthetic plan covering `sync_local_slots_to_unboxed` when `local_slots[slot]` is `None` (`SmallVec` with `len == 0`)
     let uninit_sv_plan = Rc::new(CompiledClosurePlan {
         compiled_epoch: BaseGuardEpoch::INITIAL,
+        enclosing_env: rook_eval::vm::EnvGenId::new(Vm::GLOBAL_ENV, 0),
         self_name: None,
         slot_names: vec!["sv_u".to_owned()],
+        upvalues: Vec::new(),
+        guarded_syms: Vec::new(),
+        pics: rook_eval::oop::PicTable::default(),
         param_count: 0,
         reg_count: 2,
         f64_reg_count: 0,
@@ -3633,6 +3658,7 @@ fn phase5_classifier_lowering_and_parent_frame_sync_edges() -> RookResult<()> {
         env_id: Vm::GLOBAL_ENV,
         purity_tier: ClosurePurityTier::EligibleFastPlan,
         fast_plan: Some(uninit_sv_plan.clone()),
+        attrs: RAttrs::default(),
     });
     let _ = err_sess
         .vm
@@ -4555,7 +4581,24 @@ fn phase_2_no_na_simd_mandelbrot_count_le_and_native_kernel_dispatch_cover_all_b
         FileId::MIN,
         "f_preshadow <- 42L\nf_preshadow <- function(x) x + 3L\n",
     )?;
-    // Also exercise `!cur_ok` (`cl.id != expected_id`) when `.GlobalEnv` binding is mutated via `<<-`
+    // Exercise `!cur_ok` (`cl.id != expected_id`) when `.GlobalEnv` binding is replaced via `delayedAssign`,
+    // and then verify `<<-` super-assignment also invalidates the bound kernel!
+    let _ = ks.eval_source(
+        FileId::MIN,
+        "delayedAssign(\"f_d2\", function(x, y) x + y)\ninvisible(f_d2)\n",
+    )?;
+    ensure(
+        ks.vm
+            .try_invoke_native_kernel(
+                KernelId::from_raw(3),
+                &[
+                    RVal::scalar_dbl(RDouble::ONE),
+                    RVal::scalar_dbl(RDouble::ONE),
+                ],
+            )
+            .is_none(),
+        "delayedAssign forced closure invalidates cur_ok via cl.id mismatch",
+    )?;
     let _ = ks.eval_source(
         FileId::MIN,
         "(function() { f_d2 <<- function(x, y) x + y })()\n",
@@ -4942,5 +4985,1114 @@ fn phase_2_no_na_simd_mandelbrot_count_le_and_native_kernel_dispatch_cover_all_b
     )?;
     fp_s.trim_scratch_pools();
 
+    Ok(())
+}
+
+/// Verifies `S4DispatchEpoch`, `ClassSignatureId`, `PicTable`, `S3CallSitePic`,
+/// `extract_s4_generic_name`, and `Vm::resolve_single_arg_s4_method` across all branches in `oop.rs`.
+#[test]
+fn phase2_oop_pic_and_class_signature_cover_all_branches() -> RookResult<()> {
+    use rook_core::{RComplex, RLogical};
+    use rook_eval::oop::{
+        ClassSignatureId, PicGenericKind, PicTable, S3CallSitePic, S3PicEntry, S4DispatchEpoch,
+        S4MethodDef, extract_s4_generic_name,
+    };
+    use rook_rt::RefCountWord;
+    use std::collections::BTreeMap;
+
+    // S4DispatchEpoch accessors and bump
+    let mut s4_ep = S4DispatchEpoch::from_raw(0);
+    ensure(
+        s4_ep == S4DispatchEpoch::INITIAL && s4_ep.raw() == 0,
+        "S4DispatchEpoch initial 0",
+    )?;
+    s4_ep.bump();
+    ensure(s4_ep.raw() == 1, "S4DispatchEpoch bumped to 1")?;
+
+    // ClassSignatureId clamping, hashing, and exhaustive 19-variant + RAttrs classification
+    ensure(
+        ClassSignatureId::from_raw_clamped(0).raw() == 1
+            && ClassSignatureId::from_raw_clamped(7).raw() == 7,
+        "ClassSignatureId::from_raw_clamped",
+    )?;
+    let s3_sig = ClassSignatureId::for_explicit_class("widget", false);
+    let s4_sig = ClassSignatureId::for_explicit_class("widget", true);
+    ensure(
+        s3_sig.raw() >= 17 && s4_sig.raw() >= 17 && s3_sig != s4_sig,
+        "S3 and S4 explicit class hashes are >= 17 and domain-separated",
+    )?;
+
+    let seq_desc = CompactSeqDesc {
+        start: 1,
+        step: 1,
+        len: 3,
+        refcount: RefCountWord::UNIQUE,
+    };
+    let dummy_cl = Rc::new(ClosureVal::new(
+        0,
+        vec![FormalSpec {
+            name: "x".to_owned(),
+            default_expr: None,
+            is_dots: false,
+        }],
+        RVal::Symbol("x".to_owned()),
+        2,
+        BaseGuardEpoch::INITIAL,
+    ));
+
+    let unclassed_cases: Vec<(RVal, u32)> = vec![
+        (RVal::Null, 1),
+        (RVal::lgl_vec(vec![RLogical::True]), 2),
+        (RVal::int_vec(vec![RInteger::ONE]), 3),
+        (
+            RVal::CompactSeq(
+                seq_desc,
+                CompactSeqMode::Integer,
+                Rc::new(RAttrs::default()),
+            ),
+            3,
+        ),
+        (RVal::dbl_vec(vec![RDouble::ONE]), 4),
+        (
+            RVal::CompactSeq(seq_desc, CompactSeqMode::Double, Rc::new(RAttrs::default())),
+            4,
+        ),
+        (RVal::cplx_vec(vec![RComplex::from_f64_pair(1.0, 2.0)]), 5),
+        (RVal::chr_vec(vec![Some("a".to_owned())]), 6),
+        (
+            RVal::Atomic(Rc::new(VecBox::new(
+                AtomicStorage::Raw(vec![1]),
+                RAttrs::default(),
+            ))),
+            7,
+        ),
+        (RVal::list_with_names(vec![RVal::Null], None), 8),
+        (
+            RVal::List(Rc::new(ListBox {
+                elems: vec![RVal::Null],
+                is_pairlist: true,
+                is_expr_vec: false,
+                attrs: RAttrs::default(),
+            })),
+            9,
+        ),
+        (
+            RVal::List(Rc::new(ListBox {
+                elems: vec![RVal::Null],
+                is_pairlist: false,
+                is_expr_vec: true,
+                attrs: RAttrs::default(),
+            })),
+            10,
+        ),
+        (RVal::make_call(RVal::Symbol("f".to_owned()), vec![]), 11),
+        (RVal::Symbol("x".to_owned()), 12),
+        (RVal::MissingArg, 12),
+        (RVal::Closure(dummy_cl.clone()), 13),
+        (RVal::Builtin("sum".to_owned()), 13),
+        (RVal::Env(2), 14),
+    ];
+    for (v, expected_code) in unclassed_cases {
+        ensure(
+            ClassSignatureId::classify(&v)
+                == Some((ClassSignatureId::from_raw_clamped(expected_code), None)),
+            "implicit ClassSignatureId matches expected code",
+        )?;
+    }
+
+    // Empty Some(vec![]) class falls through to dim / storage; matrix (15), 3D array (16), S3, multi-S3, S4
+    let empty_cls_mat = RVal::Atomic(Rc::new(VecBox::new(
+        AtomicStorage::Double(vec![RDouble::ONE; 4]),
+        RAttrs {
+            class: Some(Vec::new()),
+            dim: Some(vec![2, 2]),
+            ..RAttrs::default()
+        },
+    )));
+    ensure(
+        ClassSignatureId::classify(&empty_cls_mat)
+            == Some((ClassSignatureId::from_raw_clamped(15), None)),
+        "2D matrix classified as code 15",
+    )?;
+    let arr3d = RVal::Atomic(Rc::new(VecBox::new(
+        AtomicStorage::Double(vec![RDouble::ONE; 8]),
+        RAttrs {
+            dim: Some(vec![2, 2, 2]),
+            ..RAttrs::default()
+        },
+    )));
+    ensure(
+        ClassSignatureId::classify(&arr3d) == Some((ClassSignatureId::from_raw_clamped(16), None)),
+        "3D array classified as code 16",
+    )?;
+    let single_s3 = RVal::Atomic(Rc::new(VecBox::new(
+        AtomicStorage::Double(vec![RDouble::ONE]),
+        RAttrs {
+            class: Some(vec!["widget".to_owned()]),
+            ..RAttrs::default()
+        },
+    )));
+    ensure(
+        ClassSignatureId::classify(&single_s3) == Some((s3_sig, Some("widget"))),
+        "single-class S3 object classified",
+    )?;
+    let multi_s3 = RVal::Atomic(Rc::new(VecBox::new(
+        AtomicStorage::Double(vec![RDouble::ONE]),
+        RAttrs {
+            class: Some(vec!["sub".to_owned(), "base".to_owned()]),
+            ..RAttrs::default()
+        },
+    )));
+    ensure(
+        ClassSignatureId::classify(&multi_s3).is_none(),
+        "multi-class S3 returns None for NextMethod hierarchy traversal",
+    )?;
+    let s4_val = RVal::S4(Rc::new(S4Box {
+        class_name: "widget".to_owned(),
+        slots: BTreeMap::new(),
+    }));
+    ensure(
+        ClassSignatureId::classify(&s4_val) == Some((s4_sig, Some("widget"))),
+        "S4 object classified",
+    )?;
+
+    // PicTable and 4-way S3CallSitePic insert/probe/wraparound/callee-flush
+    let empty_pics = PicTable::default();
+    ensure(empty_pics.is_empty(), "empty PicTable")?;
+    let pics2 = PicTable::with_count(2);
+    ensure(
+        !pics2.is_empty() && pics2.len() == 2 && pics2.clone() == pics2 && pics2 != empty_pics,
+        "PicTable len/clone/eq",
+    )?;
+    ensure(pics2.borrow().len() == 2, "PicTable::borrow")?;
+
+    let mut pic = S3CallSitePic::new();
+    ensure(
+        pic.classify_callee(&dummy_cl) == PicGenericKind::NotGeneric
+            && pic.classify_callee(&dummy_cl) == PicGenericKind::NotGeneric,
+        "S3CallSitePic caches NotGeneric classification",
+    )?;
+
+    let s3_gen_cl = ClosureVal::new(
+        2,
+        vec![FormalSpec {
+            name: "x".to_owned(),
+            default_expr: None,
+            is_dots: false,
+        }],
+        RVal::make_call(
+            RVal::Symbol("UseMethod".to_owned()),
+            vec![(None, RVal::scalar_chr(Some("g_s3".to_owned())))],
+        ),
+        99,
+        BaseGuardEpoch::INITIAL,
+    );
+    let s4_gen_cl = ClosureVal::new(
+        3,
+        vec![FormalSpec {
+            name: "x".to_owned(),
+            default_expr: None,
+            is_dots: false,
+        }],
+        RVal::make_call(
+            RVal::Symbol("{".to_owned()),
+            vec![(
+                None,
+                RVal::make_call(
+                    RVal::Symbol("standardGeneric".to_owned()),
+                    vec![(None, RVal::scalar_chr(Some("g_s4".to_owned())))],
+                ),
+            )],
+        ),
+        2,
+        BaseGuardEpoch::INITIAL,
+    );
+    ensure(
+        pic.classify_callee(&s3_gen_cl) == PicGenericKind::S3UseMethod(Rc::from("g_s3"))
+            && pic.classify_callee(&s4_gen_cl)
+                == PicGenericKind::S4StandardGeneric(Rc::from("g_s4")),
+        "classify_callee transitions across S3 and braced S4 generics",
+    )?;
+
+    // Insert 5 entries to exercise all 4 lanes (0, 1, 2, 3) and wraparound back to lane 0
+    for code in 1_u32..=5 {
+        pic.insert(S3PicEntry {
+            s3_epoch: S3DispatchEpoch::INITIAL,
+            s4_epoch: S4DispatchEpoch::INITIAL,
+            sig_id: ClassSignatureId::from_raw_clamped(code),
+            explicit_class: Some(Rc::from("c")),
+            target_method: dummy_cl.clone(),
+        });
+    }
+    ensure(pic.misses == 5, "5 PIC insertions counted")?;
+    ensure(
+        pic.probe(
+            S3DispatchEpoch::INITIAL,
+            S4DispatchEpoch::INITIAL,
+            ClassSignatureId::from_raw_clamped(1),
+            Some("c"),
+        )
+        .is_none(),
+        "lane 0 evicted by 5th round-robin insertion",
+    )?;
+    ensure(
+        pic.probe(
+            S3DispatchEpoch::INITIAL,
+            S4DispatchEpoch::INITIAL,
+            ClassSignatureId::from_raw_clamped(5),
+            Some("c"),
+        )
+        .is_some()
+            && pic.hits == 1,
+        "5th entry present in lane 0",
+    )?;
+    // Probe mismatches on s3_epoch, s4_epoch, and explicit_class
+    let sig5 = ClassSignatureId::from_raw_clamped(5);
+    ensure(
+        pic.probe(
+            S3DispatchEpoch::from_raw(1),
+            S4DispatchEpoch::INITIAL,
+            sig5,
+            Some("c"),
+        )
+        .is_none()
+            && pic
+                .probe(
+                    S3DispatchEpoch::INITIAL,
+                    S4DispatchEpoch::from_raw(1),
+                    sig5,
+                    Some("c"),
+                )
+                .is_none()
+            && pic
+                .probe(
+                    S3DispatchEpoch::INITIAL,
+                    S4DispatchEpoch::INITIAL,
+                    sig5,
+                    Some("other"),
+                )
+                .is_none(),
+        "epoch and explicit_class mismatches miss cleanly",
+    )?;
+
+    // Exhaustive extract_s4_generic_name rejection arms
+    let p_norm = FormalSpec {
+        name: "x".to_owned(),
+        default_expr: None,
+        is_dots: false,
+    };
+    let p_dots = FormalSpec {
+        name: "...".to_owned(),
+        default_expr: None,
+        is_dots: true,
+    };
+    let p_def = FormalSpec {
+        name: "x".to_owned(),
+        default_expr: Some(RVal::Null),
+        is_dots: false,
+    };
+    let sg_ok = RVal::make_call(
+        RVal::Symbol("standardGeneric".to_owned()),
+        vec![(None, RVal::scalar_chr(Some("g".to_owned())))],
+    );
+    let reject_s4_closures = [
+        ClosureVal::new(10, vec![], sg_ok.clone(), 2, BaseGuardEpoch::INITIAL),
+        ClosureVal::new(11, vec![p_dots], sg_ok.clone(), 2, BaseGuardEpoch::INITIAL),
+        ClosureVal::new(12, vec![p_def], sg_ok.clone(), 2, BaseGuardEpoch::INITIAL),
+        ClosureVal::new(
+            13,
+            vec![p_norm.clone()],
+            RVal::make_call(
+                RVal::Symbol("{".to_owned()),
+                vec![(None, RVal::Null), (None, sg_ok)],
+            ),
+            2,
+            BaseGuardEpoch::INITIAL,
+        ),
+        ClosureVal::new(
+            14,
+            vec![p_norm.clone()],
+            RVal::Null,
+            2,
+            BaseGuardEpoch::INITIAL,
+        ),
+        ClosureVal::new(
+            15,
+            vec![p_norm.clone()],
+            RVal::make_call(RVal::Null, vec![]),
+            2,
+            BaseGuardEpoch::INITIAL,
+        ),
+        ClosureVal::new(
+            16,
+            vec![p_norm.clone()],
+            RVal::make_call(RVal::Symbol("otherFn".to_owned()), vec![]),
+            2,
+            BaseGuardEpoch::INITIAL,
+        ),
+        ClosureVal::new(
+            17,
+            vec![p_norm.clone()],
+            RVal::make_call(
+                RVal::Symbol("standardGeneric".to_owned()),
+                vec![(Some("f".to_owned()), RVal::scalar_chr(Some("g".to_owned())))],
+            ),
+            2,
+            BaseGuardEpoch::INITIAL,
+        ),
+        ClosureVal::new(
+            18,
+            vec![p_norm.clone()],
+            RVal::make_call(
+                RVal::Symbol("standardGeneric".to_owned()),
+                vec![(None, RVal::scalar_int(RInteger::ONE))],
+            ),
+            2,
+            BaseGuardEpoch::INITIAL,
+        ),
+        ClosureVal::new(
+            19,
+            vec![p_norm],
+            RVal::make_call(
+                RVal::Symbol("standardGeneric".to_owned()),
+                vec![(None, RVal::chr_vec(vec![None]))],
+            ),
+            2,
+            BaseGuardEpoch::INITIAL,
+        ),
+    ];
+    for bad_cl in &reject_s4_closures {
+        ensure(
+            extract_s4_generic_name(bad_cl).is_none(),
+            "non-standard S4 generic rejected",
+        )?;
+    }
+
+    // Vm::resolve_single_arg_s4_method inheritance distance & edge cases
+    let mut s = RSession::default();
+    ensure(
+        s.vm.s4_dispatch_epoch() == S4DispatchEpoch::INITIAL,
+        "initial Vm s4_dispatch_epoch == 0",
+    )?;
+    let _ = s.eval_source(
+        FileId::MIN,
+        r#"
+        setClass("BaseA", slots = c(v = "numeric"))
+        setClass("SubA", contains = "BaseA")
+        setGeneric("s4_one", function(x) standardGeneric("s4_one"))
+        setGeneric("s4_two", function(x, y) standardGeneric("s4_two"))
+        setMethod("s4_one", "BaseA", function(x) 1L)
+        setMethod("s4_one", "SubA", function(x) 2L)
+        obj_sub <- new("SubA", v = 5.0)
+        "#,
+    )?;
+    ensure(
+        s.vm.s4_dispatch_epoch().raw() >= 5,
+        "setClass/setGeneric/setMethod bumped s4_dispatch_epoch",
+    )?;
+    ensure(
+        s.vm.resolve_single_arg_s4_method("missing_gen", &RVal::Null)
+            .is_none()
+            && s.vm
+                .resolve_single_arg_s4_method("s4_two", &RVal::Null)
+                .is_none()
+            && s.vm
+                .resolve_single_arg_s4_method("s4_one", &RVal::Null)
+                .is_none(),
+        "resolve_single_arg_s4_method rejects missing/2-arg/unmatched",
+    )?;
+    // Inject a synthetic 2-arg signature entry + trailing superclass entry so both `else continue`
+    // and `best_score.is_none_or(|cur| d < cur)` false arm execute
+    if let Some(gdef) = s.vm.s4_generics.get_mut("s4_one") {
+        gdef.methods.push(S4MethodDef {
+            signature: vec!["BaseA".to_owned(), "BaseA".to_owned()],
+            method_fn: RVal::Closure(dummy_cl.clone()),
+        });
+        gdef.methods.push(S4MethodDef {
+            signature: vec!["BaseA".to_owned()],
+            method_fn: RVal::Closure(dummy_cl),
+        });
+    }
+    let sub_s4 = RVal::S4(Rc::new(S4Box {
+        class_name: "SubA".to_owned(),
+        slots: BTreeMap::new(),
+    }));
+    ensure(
+        s.vm.resolve_single_arg_s4_method("s4_one", &sub_s4)
+            .is_some(),
+        "resolve_single_arg_s4_method selects closest SubA method",
+    )
+}
+
+/// Verifies lexical upvalues (`LoadUpvalue`/`StoreUpvalue`), lazy epoch recompilation,
+/// `CallGeneric` 4-way S3/S4 PIC loops, and `try_eval_generic_receiver_expr` in `fast_plan.rs`.
+#[test]
+fn phase2_lexical_upvalues_lazy_recompilation_and_call_generic_cover_all_branches() -> RookResult<()>
+{
+    use rook_eval::fast_plan::{PicSlotIdx, UpvalueIdx, UpvalueSlot, collect_free_upvalue_names};
+    use rook_eval::oop::PicTable;
+    use rook_eval::vm::EnvGenId;
+
+    let u_idx = UpvalueIdx::from_raw(3);
+    let p_idx = PicSlotIdx::from_raw(2);
+    ensure(
+        u_idx.raw() == 3 && u_idx.index() == 3 && p_idx.raw() == 2 && p_idx.index() == 2,
+        "UpvalueIdx and PicSlotIdx accessors",
+    )?;
+
+    // Direct unit checks on collect_free_upvalue_names AST edge cases
+    let mut free = Vec::new();
+    let slots = vec!["loc".to_owned()];
+    for expr in [
+        RVal::Symbol(String::new()),
+        RVal::Symbol("loc".to_owned()),
+        RVal::Symbol("up1".to_owned()),
+        RVal::Symbol("up1".to_owned()),
+        RVal::make_call(
+            RVal::Symbol("<<-".to_owned()),
+            vec![
+                (None, RVal::Symbol("up2".to_owned())),
+                (None, RVal::Symbol("up3".to_owned())),
+            ],
+        ),
+        RVal::make_call(
+            RVal::Symbol("<<-".to_owned()),
+            vec![(None, RVal::Symbol("up2".to_owned())), (None, RVal::Null)],
+        ),
+        RVal::make_call(RVal::Symbol("<<-".to_owned()), vec![(None, RVal::Null)]),
+        RVal::make_call(RVal::Symbol("<<-".to_owned()), vec![]),
+        RVal::make_call(
+            RVal::Symbol("$".to_owned()),
+            vec![
+                (None, RVal::Symbol("up4".to_owned())),
+                (None, RVal::Symbol("field_ignored".to_owned())),
+            ],
+        ),
+        RVal::make_call(RVal::Symbol("$".to_owned()), vec![]),
+    ] {
+        collect_free_upvalue_names(&expr, &slots, &mut free);
+    }
+    ensure(
+        free == vec!["up1", "up2", "up3", "up4"],
+        "collect_free_upvalue_names deduplicates and ignores $-RHS field names",
+    )?;
+
+    // Eligibility rejections for malformed/subassign `<<-`
+    let malformed_super = RVal::make_call(
+        RVal::Symbol("<<-".to_owned()),
+        vec![(None, RVal::Symbol("a".to_owned()))],
+    );
+    ensure(
+        compile_closure_plan(&[], &malformed_super, BaseGuardEpoch::INITIAL).is_none(),
+        "1-arg `<<-` rejected by scan_call_eligibility",
+    )?;
+    let (_, sub_super_body) = lower_fn_parts("function(v) { arr[1L] <<- v }")?;
+    ensure(
+        compile_closure_plan(&[], &sub_super_body, BaseGuardEpoch::INITIAL).is_none(),
+        "subassign `arr[1L] <<- v` falls back cleanly to dynamic evaluation",
+    )?;
+
+    // Vm::is_any_guarded_sym_shadowed & resolve_lexical_upvalues edge cases
+    let mut s = RSession::default();
+    ensure(
+        !s.vm.is_any_guarded_sym_shadowed(Vm::GLOBAL_ENV, &[])
+            && !s
+                .vm
+                .is_any_guarded_sym_shadowed(Vm::EMPTY_ENV, &["+".to_owned()])
+            && !s.vm.is_any_guarded_sym_shadowed(999_999, &["+".to_owned()]),
+        "is_any_guarded_sym_shadowed handles empty, EMPTY_ENV, and invalid env_id",
+    )?;
+    let child_env = s.vm.alloc_env(Some(Vm::GLOBAL_ENV));
+    let (_, eval_body) = lower_fn_parts("function() eval(quote(1L))")?;
+    ensure(
+        s.vm.resolve_lexical_upvalues(Vm::GLOBAL_ENV, &[], &RVal::Symbol("u".to_owned()))
+            .is_empty()
+            && s.vm
+                .resolve_lexical_upvalues(child_env, &[], &eval_body)
+                .is_empty()
+            && s.vm
+                .resolve_lexical_upvalues(999_999, &[], &RVal::Symbol("u".to_owned()))
+                .is_empty(),
+        "resolve_lexical_upvalues handles GLOBAL_ENV, ineligible body, and invalid env_id",
+    )?;
+    let (_, base_and_unbound_body) = lower_fn_parts("function() pi + never_bound_sym")?;
+    let resolved_up =
+        s.vm.resolve_lexical_upvalues(child_env, &[], &base_and_unbound_body);
+    ensure(
+        resolved_up.len() == 2 && resolved_up.iter().all(|(_, g)| g.slot == child_env),
+        "BASE_ENV and EMPTY_ENV free symbols anchor to enclosing_env",
+    )?;
+
+    // Lexical closure factories, promise upvalues, .GlobalEnv `<<-`, lazy recompilation, and rm("+")
+    let lexical_script = r#"
+        make_acc <- function(start_val, lazy_bonus) {
+            total <- start_val
+            step <- function(delta) {
+                total <<- total + delta
+                snap <- (total <<- total + 1L)
+                snap + lazy_bonus + pi * 0.0
+            }
+            step
+        }
+        acc <- make_acc(10L, 2L + 3L)
+        print(acc(4L) == 20.0)
+        print(acc(5L) == 26.0)
+
+        g_total <- 100L
+        local({
+            bump_global <- function(d) {
+                g_total <<- g_total + d
+                created_from_nested <<- d * 10L
+                g_total
+            }
+            print(bump_global(7L) == 107L)
+        })
+        print(g_total == 107L && created_from_nested == 70L)
+
+        # Lazy epoch re-validation: shadowing `+` recompiles `only_mul` while deoptimizing `uses_add`
+        only_mul <- function(x) x * 3L
+        uses_add <- function(x) x + 10L
+        print(only_mul(4L) == 12L && uses_add(4L) == 14L)
+        `+` <- function(a, b) a - b
+        nested_under_shadow <- local({
+            y <- 5L
+            function(x) x + y
+        })
+        print(only_mul(4L) == 12L)
+        print(uses_add(10L) == 0L)
+        print(nested_under_shadow(20L) == 15L)
+        print(sum(unlist(lapply(1L:3L, only_mul))) == 18L)
+        print(sum(unlist(lapply(10L:12L, uses_add))) == 3L)
+
+        # Removing shadowed `+` bumps base_guard_epoch and lazily restores FastPlan on `uses_add`!
+        rm("+")
+        print(uses_add(4L) == 14L)
+
+        # Active calling handler disables FastPlan entry/recompilation cleanly
+        withCallingHandlers(
+            print(only_mul(5L) == 15L),
+            warning = function(w) invokeRestart("muffleWarning")
+        )
+    "#;
+    let _ = s.eval_source(FileId::MIN, lexical_script)?;
+    let out = s.take_stdout();
+    ensure(
+        !out.contains("FALSE"),
+        "lexical upvalues, super-assignment, and epoch recompilation checks pass",
+    )?;
+
+    // Direct unit checks on can_enter_fast_plan, resolve_or_recompile_fast_plan, & upgrade_closure_fast_plan_in_place
+    let fresh_s = RSession::default();
+    let mut epoch0_no_plan = Rc::new(ClosureVal {
+        id: 775,
+        params: vec![],
+        body: RVal::scalar_int(RInteger::ONE),
+        env_id: Vm::GLOBAL_ENV,
+        purity_tier: ClosurePurityTier::EligibleFastPlan,
+        fast_plan: None,
+        attrs: RAttrs::default(),
+    });
+    ensure(
+        fresh_s
+            .vm
+            .upgrade_closure_fast_plan_in_place(&mut epoch0_no_plan)
+            .is_some(),
+        "resolve_or_recompile_fast_plan at INITIAL epoch succeeds",
+    )?;
+    if let Some(ref p0) = epoch0_no_plan.fast_plan {
+        let mut stale_env_plan = (**p0).clone();
+        stale_env_plan.enclosing_env = EnvGenId::new(Vm::GLOBAL_ENV, 999);
+        ensure(
+            !fresh_s
+                .vm
+                .can_enter_fast_plan(&stale_env_plan, Vm::GLOBAL_ENV),
+            "stale enclosing_env generation rejected by can_enter_fast_plan",
+        )?;
+    }
+    let mislabeled_ineligible_cl = Rc::new(ClosureVal {
+        id: 776,
+        params: vec![],
+        body: eval_body,
+        env_id: Vm::GLOBAL_ENV,
+        purity_tier: ClosurePurityTier::EligibleFastPlan,
+        fast_plan: None,
+        attrs: RAttrs::default(),
+    });
+    ensure(
+        fresh_s
+            .vm
+            .resolve_or_recompile_fast_plan(&mislabeled_ineligible_cl)
+            .is_none(),
+        "ineligible body returns None in resolve_or_recompile_fast_plan",
+    )?;
+
+    let mut bad_env_cl = Rc::new(ClosureVal {
+        id: 777,
+        params: vec![],
+        body: RVal::scalar_int(RInteger::ONE),
+        env_id: 999_999,
+        purity_tier: ClosurePurityTier::EligibleFastPlan,
+        fast_plan: None,
+        attrs: RAttrs::default(),
+    });
+    ensure(
+        s.vm.resolve_or_recompile_fast_plan(&bad_env_cl).is_none()
+            && s.vm
+                .upgrade_closure_fast_plan_in_place(&mut bad_env_cl)
+                .is_none(),
+        "invalid env_id closure returns None",
+    )?;
+    let mut valid_cl = Rc::new(ClosureVal::new_with_upvalues(
+        778,
+        vec![],
+        RVal::scalar_int(RInteger::ONE),
+        EnvGenId::new(Vm::GLOBAL_ENV, 0),
+        s.vm.base_guard_epoch(),
+        &[],
+    ));
+    ensure(
+        s.vm.upgrade_closure_fast_plan_in_place(&mut valid_cl)
+            .is_some(),
+        "valid fast_plan returned directly by upgrade_closure_fast_plan_in_place",
+    )?;
+    let mut stale_cl = valid_cl.clone();
+    Rc::make_mut(&mut stale_cl).fast_plan = None;
+    ensure(
+        s.vm.upgrade_closure_fast_plan_in_place(&mut stale_cl)
+            .is_some()
+            && stale_cl.fast_plan.is_some(),
+        "missing fast_plan compiled and stored in place",
+    )?;
+
+    // Synthetic out-of-bounds UpvalueIdx, BASE/EMPTY/stale StoreUpvalue, and out-of-bounds PicSlotIdx
+    let r0 = RegIdx::from_raw(0);
+    let syn_plan_bad_load = Rc::new(CompiledClosurePlan {
+        compiled_epoch: s.vm.base_guard_epoch(),
+        enclosing_env: EnvGenId::new(Vm::GLOBAL_ENV, 0),
+        self_name: None,
+        slot_names: vec![],
+        upvalues: vec![],
+        guarded_syms: vec![],
+        pics: PicTable::default(),
+        param_count: 0,
+        reg_count: 1,
+        f64_reg_count: 0,
+        i32_reg_count: 0,
+        bool_reg_count: 0,
+        small_vec_count: 0,
+        entry_f64_formals: vec![],
+        slot_unboxed_sync: vec![],
+        unboxed_self_prog: None,
+        consts: vec![],
+        symbols: vec![],
+        ops: vec![
+            FastRegOp::LoadUpvalue {
+                dst: r0,
+                upval: UpvalueIdx::from_raw(99),
+            },
+            FastRegOp::Return { src: r0 },
+        ],
+    });
+    let syn_cl = Rc::new(ClosureVal {
+        id: 779,
+        params: vec![],
+        body: RVal::Null,
+        env_id: Vm::GLOBAL_ENV,
+        purity_tier: ClosurePurityTier::EligibleFastPlan,
+        fast_plan: Some(syn_plan_bad_load.clone()),
+        attrs: RAttrs::default(),
+    });
+    ensure(
+        s.vm.exec_fast_plan(&syn_cl, &syn_plan_bad_load, vec![], Vm::GLOBAL_ENV, None)
+            .is_err(),
+        "out-of-bounds LoadUpvalue raises clean error",
+    )?;
+
+    let syn_plan_stores = Rc::new(CompiledClosurePlan {
+        compiled_epoch: s.vm.base_guard_epoch(),
+        enclosing_env: EnvGenId::new(Vm::GLOBAL_ENV, 0),
+        self_name: None,
+        slot_names: vec![],
+        upvalues: vec![
+            UpvalueSlot {
+                env_gen: EnvGenId::new(Vm::BASE_ENV, 0),
+                sym_idx: 0,
+            },
+            UpvalueSlot {
+                env_gen: EnvGenId::new(Vm::EMPTY_ENV, 0),
+                sym_idx: 0,
+            },
+            UpvalueSlot {
+                env_gen: EnvGenId::new(child_env, 999),
+                sym_idx: 0,
+            },
+            UpvalueSlot {
+                env_gen: EnvGenId::new(child_env, 999),
+                sym_idx: 1,
+            },
+        ],
+        guarded_syms: vec![],
+        pics: PicTable::default(),
+        param_count: 0,
+        reg_count: 1,
+        f64_reg_count: 0,
+        i32_reg_count: 0,
+        bool_reg_count: 0,
+        small_vec_count: 0,
+        entry_f64_formals: vec![],
+        slot_unboxed_sync: vec![],
+        unboxed_self_prog: None,
+        consts: vec![RVal::scalar_int(RInteger::ONE)],
+        symbols: vec!["syn_up".to_owned(), "abs".to_owned()],
+        ops: vec![
+            FastRegOp::LoadUpvalue {
+                dst: r0,
+                upval: UpvalueIdx::from_raw(3),
+            },
+            FastRegOp::LoadConst {
+                dst: r0,
+                const_idx: 0,
+                visible: true,
+            },
+            FastRegOp::StoreUpvalue {
+                upval: UpvalueIdx::from_raw(99),
+                src: r0,
+                dst: Some(r0),
+            },
+            FastRegOp::StoreUpvalue {
+                upval: UpvalueIdx::from_raw(0),
+                src: r0,
+                dst: Some(r0),
+            },
+            FastRegOp::StoreUpvalue {
+                upval: UpvalueIdx::from_raw(1),
+                src: r0,
+                dst: Some(r0),
+            },
+            FastRegOp::StoreUpvalue {
+                upval: UpvalueIdx::from_raw(2),
+                src: r0,
+                dst: Some(r0),
+            },
+            FastRegOp::CallGeneric {
+                dst: r0,
+                pic: PicSlotIdx::from_raw(99),
+                sym_idx: 1,
+                raw_args: Box::from([(None, RVal::scalar_int(RInteger::from_raw_abi(-5)))]),
+            },
+            FastRegOp::Return { src: r0 },
+        ],
+    });
+    let syn_res =
+        s.vm.exec_fast_plan(&syn_cl, &syn_plan_stores, vec![], Vm::GLOBAL_ENV, None);
+    ensure(
+        syn_res.is_ok_and(|o| o.value == RVal::scalar_int(RInteger::from_raw_abi(5))),
+        "synthetic StoreUpvalue and CallGeneric fallback paths succeed",
+    )?;
+
+    // End-to-end 4-way S3/S4 CallGeneric PIC loops & all try_eval_generic_receiver_expr branches
+    let mut pic_session = RSession::default();
+    let pic_script = r#"
+        g <- function(x) UseMethod("g")
+        g.c1 <- function(x) 9L + 1L
+        g.c2 <- function(x) 20L
+        g.c3 <- function(x) 30L
+        g.c4 <- function(x) 40L
+        g.c5 <- function(x) 50L
+        g.matrix <- function(x) 60L
+        g.array <- function(x) 70L
+        g.default <- function(x) 80L
+
+        items <- list(
+            structure(1.0, class = "c1"),
+            structure(1.0, class = "c2"),
+            structure(1.0, class = "c3"),
+            structure(1.0, class = "c4"),
+            structure(1.0, class = "c5"),
+            matrix(1.0, 2L, 2L),
+            array(1.0, c(2L, 2L, 2L)),
+            99.0,
+            structure(1.0, class = c("c1", "c2"))
+        )
+        run_s3_pic <- function(lst, n) {
+            acc <- 0L
+            for (r in 1L:2L) {
+                for (i in 1L:n) {
+                    acc <- acc + g(lst[[i]])
+                }
+            }
+            acc
+        }
+        print(run_s3_pic(items, 4L) == 200L)
+        print(run_s3_pic(items, 9L) == 740L)
+
+        # Single-bracket receiver `g(v[i])` and receiver fallback guards inside FastPlan!
+        id_fn <- function(z) z
+        run_recv_guards <- function(v, cl_v, lst, init_flag) {
+            if (init_flag) {
+                maybe_local <- 1.0
+            }
+            a1 <- g((v[1L]))
+            a2 <- g(maybe_local)
+            a3 <- g(id_fn(v))
+            a5 <- g(id_fn(lst)[[1L]])
+            a6 <- g(cl_v[1L])
+            a7 <- g(v[id_fn(1L)])
+            loc_g <- g
+            a9 <- loc_g(v)
+            a1 + a2 + a3 + a5 + a6 + a7 + a9
+        }
+        v_arg <- c(1.0, 2.0)
+        cl_vec <- structure(v_arg, class = "c1")
+        print(run_recv_guards(v_arg, cl_vec, items, TRUE) > 0L)
+        uninit_recv_fn <- function(flag) {
+            if (flag) {
+                u <- 1.0
+            }
+            g(u)
+        }
+
+        # Out-of-bounds `[[` and invalid `[` inside generic argument propagate R subscript errors cleanly
+        bad_sub_fn <- function(lst) g(lst[[99L]])
+        bad_single_sub_fn <- function(v) g(v[1.0 + 2.0i])
+
+        # S3 generic resolving to 2-param method or builtin falls back to full UseMethod
+        g_multi <- function(x) UseMethod("g_multi")
+        g_multi.default <- function(x, extra = 5L) x + extra
+        call_g_multi <- function(v) g_multi(v)
+        print(call_g_multi(10L) == 15L)
+
+        # S4 standardGeneric 4-way PIC hit + setMethod epoch invalidation
+        setClass("S4BoxA", slots = c(v = "numeric"))
+        setClass("S4BoxB", slots = c(v = "numeric"))
+        setGeneric("s4_pic_fn", function(x) standardGeneric("s4_pic_fn"))
+        setMethod("s4_pic_fn", "S4BoxA", function(x) x@v * 2.0)
+        setMethod("s4_pic_fn", "S4BoxB", function(x) x@v + 10.0)
+        s4_list <- list(new("S4BoxA", v = 3.0), new("S4BoxB", v = 4.0))
+        run_s4_pic <- function(lst) {
+            s <- 0.0
+            for (k in 1L:3L) {
+                s <- s + s4_pic_fn(lst[[1L]]) + s4_pic_fn(lst[[2L]])
+            }
+            s
+        }
+        print(run_s4_pic(s4_list) == 60.0)
+        setMethod("s4_pic_fn", "S4BoxA", function(x) x@v * 10.0)
+        print(run_s4_pic(s4_list) == 132.0)
+    "#;
+    let _ = pic_session.eval_source(FileId::MIN, pic_script)?;
+    let pic_out = pic_session.take_stdout();
+    ensure(
+        !pic_out.contains("FALSE"),
+        "4-way S3/S4 CallGeneric PIC and receiver guards pass",
+    )?;
+    // Synthetic CallGeneric on `g` at INITIAL epoch with 3-arg `[` (`drop = FALSE`) exercising `try_eval_generic_receiver_expr` arity/tag guard
+    let syn_sub3_plan = Rc::new(CompiledClosurePlan {
+        compiled_epoch: pic_session.vm.base_guard_epoch(),
+        enclosing_env: EnvGenId::new(Vm::GLOBAL_ENV, 0),
+        self_name: None,
+        slot_names: vec![],
+        upvalues: vec![],
+        guarded_syms: vec![],
+        pics: PicTable::with_count(1),
+        param_count: 0,
+        reg_count: 1,
+        f64_reg_count: 0,
+        i32_reg_count: 0,
+        bool_reg_count: 0,
+        small_vec_count: 0,
+        entry_f64_formals: vec![],
+        slot_unboxed_sync: vec![],
+        unboxed_self_prog: None,
+        consts: vec![],
+        symbols: vec!["g".to_owned()],
+        ops: vec![
+            FastRegOp::CallGeneric {
+                dst: r0,
+                pic: PicSlotIdx::from_raw(0),
+                sym_idx: 0,
+                raw_args: Box::from([(
+                    None,
+                    RVal::make_call(
+                        RVal::Symbol("[".to_owned()),
+                        vec![
+                            (None, RVal::dbl_vec(vec![RDouble::ONE])),
+                            (None, RVal::scalar_int(RInteger::ONE)),
+                            (Some("drop".to_owned()), RVal::scalar_bool(false)),
+                        ],
+                    ),
+                )]),
+            },
+            FastRegOp::Return { src: r0 },
+        ],
+    });
+    let syn_sub3_res =
+        pic_session
+            .vm
+            .exec_fast_plan(&syn_cl, &syn_sub3_plan, vec![], Vm::GLOBAL_ENV, None);
+    ensure(
+        syn_sub3_res.is_ok_and(|o| o.value == RVal::scalar_int(RInteger::from_raw_abi(80))),
+        "3-arg `[` receiver falls back to dynamic generic call cleanly",
+    )?;
+    ensure(
+        pic_session
+            .eval_source(FileId::MIN, "bad_sub_fn(items)\n")
+            .is_err()
+            && pic_session
+                .eval_source(FileId::MIN, "bad_single_sub_fn(v_arg)\n")
+                .is_err()
+            && pic_session
+                .eval_source(FileId::MIN, "uninit_recv_fn(FALSE)\n")
+                .is_err(),
+        "out-of-bounds [[, invalid [, and uninitialized symbol receiver propagate errors",
+    )?;
+
+    // Direct warm-PIC deoptimization check: warm `plan.pics[0]` at epoch 0, shadow `+`, then re-enter `plan`!
+    let call_c1_out = pic_session.eval_source(FileId::MIN, "function(o) g(o)\n")?;
+    let c1_val = pic_session
+        .eval_source(FileId::MIN, "structure(1.0, class = 'c1')\n")?
+        .value;
+    if let RVal::Closure(cl_warm) = call_c1_out.value
+        && let Some(ref plan_warm) = cl_warm.fast_plan
+    {
+        let r1 = pic_session.vm.exec_fast_plan(
+            &cl_warm,
+            plan_warm,
+            vec![c1_val.clone()],
+            Vm::GLOBAL_ENV,
+            None,
+        );
+        ensure(
+            r1.is_ok_and(|o| o.value == RVal::scalar_int(RInteger::from_raw_abi(10))),
+            "warm PIC initial call returns 10L",
+        )?;
+        let _ = pic_session.eval_source(FileId::MIN, "`+` <- function(a, b) a - b\n")?;
+        let r2 =
+            pic_session
+                .vm
+                .exec_fast_plan(&cl_warm, plan_warm, vec![c1_val], Vm::GLOBAL_ENV, None);
+        ensure(
+            r2.is_ok_and(|o| o.value == RVal::scalar_int(RInteger::from_raw_abi(8))),
+            "warm PIC hit with shadowed `+` deoptimizes target method to 8L",
+        )?;
+        let _ = pic_session.eval_source(FileId::MIN, "rm('+')\n")?;
+    }
+
+    // Mid-loop `<<-` primitive shadowing and non-initial base_guard_epoch receiver guard
+    let deopt_pic_script = r#"
+        c1_obj <- structure(1.0, class = "c1")
+        shadow_plus_on_1 <- function(step) {
+            if (step == 1L) {
+                `+` <<- function(a, b) a - b
+            }
+            0L
+        }
+        loop_deopt_pic <- function(o) {
+            last_v <- 0L
+            for (k in 1L:2L) {
+                last_v <- g(o)
+                ign <- shadow_plus_on_1(k)
+            }
+            last_v
+        }
+        print(loop_deopt_pic(c1_obj) == 8L)
+        run_epoch_sub <- function(v) g(v[1L])
+        print(run_epoch_sub(v_arg) == 80L)
+        rm("+")
+    "#;
+    let _ = pic_session.eval_source(FileId::MIN, deopt_pic_script)?;
+    ensure(
+        !pic_session.take_stdout().contains("FALSE"),
+        "mid-loop PIC deopt and non-initial epoch receiver guard pass",
+    )
+}
+
+/// Verifies R 4.6 `Map`, `Reduce`, and `Filter` builtins plus once-per-call `FastPlan` compilation
+/// for R 4.1+ `\(x) ...` lambdas across `lapply`, `vapply`, `sapply`, and `apply`.
+#[test]
+fn phase2_higher_order_map_reduce_filter_and_inline_lambdas_cover_all_branches() -> RookResult<()> {
+    let mut s = RSession::default();
+    let script = r#"
+        # Inline lambdas in lapply / vapply / sapply / apply + default-arg / dynamic / builtin callees
+        print(sum(unlist(lapply(1L:4L, \(x) x * x))) == 30L)
+        print(sum(vapply(1L:4L, \(x) x + 1L, 0L)) == 14L)
+        print(sum(sapply(1L:3L, \(x, bonus = 10L) x + bonus)) == 36L)
+        print(sum(sapply(1L:3L, \(x) eval(quote(x)))) == 6L)
+        print(sum(sapply(c(-1L, -2L, 3L), "abs")) == 6L)
+        m <- matrix(as.numeric(1L:4L), 2L, 2L)
+        print(sum(apply(m, 1L, \(row) sum(row))) == 10.0)
+
+        # Map: named f=, 0 data args, empty data arg, recycling, and matching/non-matching first names
+        print(length(Map(\() 1L)) == 0L)
+        print(length(Map(\(a, b) a + b, integer(0), 1L:3L)) == 0L)
+        m_named <- Map(f = \(a, b) a + b, c(u = 10L, v = 20L), 5L)
+        print(names(m_named)[1L] == "u" && m_named[[2L]] == 25L)
+        m_tag_first <- Map(x = c(1L, 2L), f = \(a) a + 10L)
+        print(m_tag_first[[1L]] == 11L && m_tag_first[[2L]] == 12L)
+        m_recycled <- Map(\(a, b) a * b, c(only = 2L), c(3L, 4L))
+        print(is.null(names(m_recycled)) && m_recycled[[1L]] == 6L && m_recycled[[2L]] == 8L)
+
+        # Reduce: empty (with/without init), singleton (with/without init), left/right, accumulate
+        print(is.null(Reduce(`+`, integer(0))))
+        print(Reduce(`+`, integer(0), init = 99L) == 99L)
+        print(Reduce(`+`, 42L) == 42L)
+        print(Reduce(\(a, b) a + b, 42L, init = 8L) == 50L)
+        print(Reduce(\(a, b) a * 10L + b, c(1L, 2L, 3L)) == 123L)
+        acc_l <- Reduce(\(a, b) a + b, c(1L, 2L, 3L), accumulate = TRUE)
+        print(length(acc_l) == 3L && acc_l[[3L]] == 6L)
+        print(Reduce(\(el, acc) el - acc, c(1L, 2L, 3L), right = TRUE) == 2L)
+        print(Reduce(\(el, acc) el + acc, c(1L, 2L), init = 10L, right = TRUE) == 13L)
+        acc_r <- Reduce(\(el, acc) el + acc, c(1L, 2L, 3L), right = TRUE, accumulate = TRUE)
+        print(length(acc_r) == 3L && acc_r[[1L]] == 6L && acc_r[[3L]] == 3L)
+
+        # Filter: atomic vector, list, and NA-dropping predicate
+        evens <- Filter(\(x) (x %% 2L) == 0L, 1L:6L)
+        print(length(evens) == 3L && evens[3L] == 6L)
+        na_filt <- Filter(\(x) if (x == 2L) NA else x > 1L, c(1L, 2L, 3L))
+        print(length(na_filt) == 1L && na_filt[1L] == 3L)
+
+        # Shadowed primitive disables fast-plan entry in invoke_higher_order_positional cleanly
+        `+` <- function(a, b) a - b
+        uses_plus_lambda <- \(x) x + 1L
+        print(Filter(\(x) x > 0L, unlist(Map(uses_plus_lambda, c(1L, 5L)))) == 4L)
+    "#;
+    let _ = s.eval_source(FileId::MIN, script)?;
+    let out = s.take_stdout();
+    ensure(
+        !out.contains("FALSE"),
+        "Map, Reduce, Filter, and lambda checks pass",
+    )?;
+
+    let astro_seq = RVal::CompactSeq(
+        CompactSeqDesc::colon(1, 5_000_000_000)?,
+        CompactSeqMode::Double,
+        Rc::new(RAttrs::default()),
+    );
+    s.vm.set_var(Vm::GLOBAL_ENV, "astro_seq".to_owned(), astro_seq);
+
+    for err_call in [
+        "Map()\n",
+        "Map('no_such_fn', 1L:2L)\n",
+        "Map(\\(x) x, astro_seq)\n",
+        "Map(\\(x) x + 'bad', 1L:2L)\n",
+        "Map(\\(x) stop('dyn_boom'), 1L:2L)\n",
+        "Reduce()\n",
+        "Reduce('no_such_fn', 1L:2L)\n",
+        "Reduce(`+`, astro_seq)\n",
+        "Reduce(\\(a, b) a + 'bad', 1L:2L)\n",
+        "Reduce(\\(a, b) a + 'bad', 1L:2L, right = TRUE)\n",
+        "Reduce(`+`, 1L:3L, right = NA)\n",
+        "Reduce(`+`, 1L:3L, accumulate = NA)\n",
+        "Filter()\n",
+        "Filter('no_such_fn', 1L:2L)\n",
+        "Filter(\\(x) TRUE, astro_seq)\n",
+        "Filter(\\(x) x + 'bad', 1L:2L)\n",
+        "Filter(\\(x) .GlobalEnv, 1L:2L)\n",
+    ] {
+        ensure(
+            s.eval_source(FileId::MIN, err_call).is_err(),
+            "missing f or NA flag in Map/Reduce/Filter errors cleanly",
+        )?;
+    }
     Ok(())
 }

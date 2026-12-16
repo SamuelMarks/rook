@@ -15,8 +15,10 @@ use crate::abi::{
     ClosureId, DecodedSexp, RefCountWord, S4ObjId, SeqId, Sexp, SexpTag, VecElemKind, VecHeader,
     VecId,
 };
+use crate::altrep::AltRepRegistry;
 use crate::env::EnvArena;
 use crate::promise::{PromiseArena, PromiseState};
+use crate::regex_engine::RegexCache;
 use crate::seq::CompactSeqDesc;
 use rook_core::{
     EnvId, InternedStr, PromiseId, RComplex, RDouble, RInteger, RLogical, RRaw, ReleaseOutcome,
@@ -259,6 +261,10 @@ pub struct RtHeap {
     pub scratch_f64_pool: Vec<Vec<f64>>,
     /// Reusable `Vec<u64>` radix-sort / histogram scratch buffers.
     pub scratch_u64_pool: Vec<Vec<u64>>,
+    /// Per-heap LRU compiled regular-expression pattern cache (`grep*`, `*sub`, `*regexpr`, `*regexec`, `strsplit`).
+    pub regex_cache: RegexCache,
+    /// Per-heap extensible `AltRep` class descriptor and instance registry.
+    pub altrep_registry: AltRepRegistry,
 }
 
 impl RtHeap {

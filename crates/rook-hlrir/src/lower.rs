@@ -896,6 +896,12 @@ impl<'m, 'a> FuncLowerCtx<'m, 'a> {
         if matches!(op, BinaryOp::LogicAnd | BinaryOp::LogicOr) {
             return self.lower_short_circuit_logic(op, lhs, rhs, lat, sp);
         }
+        if let BinaryOp::Special(sym) = op
+            && self.ml.resolve_sym(sym) == "%|%"
+            && self.is_unshadowed(rook_sema::GuardedPrimitive::NullCoalesce)
+        {
+            return self.lower_null_coalesce(lhs, rhs, lat, sp);
+        }
         let (lv, lty) = self.lower_expr(lhs);
         let (rv, rty) = self.lower_expr(rhs);
         let out_ty = HlType::Tensor(lat.clone());
@@ -1106,6 +1112,68 @@ impl<'m, 'a> FuncLowerCtx<'m, 'a> {
             out_ty.clone(),
             HlOp::ScfIf {
                 cond: lv,
+                then_region,
+                else_region,
+            },
+            sp,
+        );
+        (res, out_ty)
+    }
+
+    /// Lowers R 4.4-4.6 null-coalescing `lhs %|% rhs` to `is.null(lhs)` + `hlrir.scf.if`,
+    /// evaluating `lhs` once and lazily evaluating `rhs` only when `is.null(lhs)` is `TRUE`.
+    ///
+    /// # Arguments
+    /// * `lhs` - Left-hand [`ExprId`].
+    /// * `rhs` - Lazily evaluated fallback [`ExprId`].
+    /// * `lat` - Result [`RTypeLattice`].
+    /// * `sp` - Optional [`Span`].
+    ///
+    /// # Returns
+    /// `(ValId, HlType)`.
+    fn lower_null_coalesce(
+        &mut self,
+        lhs: ExprId,
+        rhs: ExprId,
+        lat: RTypeLattice,
+        sp: Option<Span>,
+    ) -> (ValId, HlType) {
+        let (lv, _) = self.lower_expr(lhs);
+        let is_null_sym = self.ml.intern("is.null");
+        let cond_ty = HlType::scalar_tensor(RDataType::Logical, NaState::GuaranteedNoNa);
+        let cond_v = self.emit_one(
+            cond_ty,
+            HlOp::Call {
+                callee: HlCallee::Builtin(is_null_sym),
+                args: vec![lv],
+            },
+            sp,
+        );
+
+        let out_ty = HlType::Tensor(lat);
+        let saved_bb = self.cur_bb;
+
+        let then_bb = self.ml.module.alloc_block(Vec::new());
+        self.cur_bb = then_bb;
+        let rhs_v = self.lower_expr(rhs).0;
+        self.emit_no_result(
+            HlOp::Yield {
+                values: vec![rhs_v],
+            },
+            sp,
+        );
+        let then_region = self.ml.module.alloc_region(vec![then_bb]);
+
+        let else_bb = self.ml.module.alloc_block(Vec::new());
+        self.cur_bb = else_bb;
+        self.emit_no_result(HlOp::Yield { values: vec![lv] }, sp);
+        let else_region = self.ml.module.alloc_region(vec![else_bb]);
+
+        self.cur_bb = saved_bb;
+        let res = self.emit_one(
+            out_ty.clone(),
+            HlOp::ScfIf {
+                cond: cond_v,
                 then_region,
                 else_region,
             },
@@ -1801,6 +1869,42 @@ impl<'m, 'a> FuncLowerCtx<'m, 'a> {
         (v, out_ty)
     }
 
+    /// Resolves `target_eid` to a known [`LambdaPlan`] of matching `arity` for `Tailcall(FUN, ...)`.
+    ///
+    /// # Arguments
+    /// * `target_eid` - First argument [`ExprId`] of `Tailcall`.
+    /// * `arity` - Number of forwarded arguments following `target_eid`.
+    ///
+    /// # Returns
+    /// `Some(LambdaPlan)` when `target_eid` names the enclosing self-function or a statically known lambda.
+    fn resolve_direct_tailcall_plan(
+        &mut self,
+        target_eid: ExprId,
+        arity: usize,
+    ) -> Option<LambdaPlan> {
+        let res = self.ml.sema.symbol_resolutions.get(&target_eid)?;
+        match res {
+            SymbolResolution::UnboundDynamic(sym) => self
+                .ml
+                .lambdas_by_scope
+                .get(&self.frame_scope)
+                .filter(|p| p.self_sym == Some(*sym) && p.params.len() == arity)
+                .cloned(),
+            SymbolResolution::Exact(bid)
+            | SymbolResolution::CallableAfterSkipping { callable: bid, .. }
+            | SymbolResolution::DynamicCallableWithFallback {
+                dynamic_candidate: bid,
+                ..
+            } => self
+                .ml
+                .binding_meta(*bid)
+                .2
+                .and_then(|fn_scope| self.ml.lambdas_by_scope.get(&fn_scope))
+                .filter(|p| p.params.len() == arity)
+                .cloned(),
+        }
+    }
+
     /// Emits `hlrir.promise.create` for a lazy formal parameter slot.
     ///
     /// # Arguments
@@ -1860,6 +1964,18 @@ impl<'m, 'a> FuncLowerCtx<'m, 'a> {
         sp: Option<Span>,
     ) -> (ValId, HlType) {
         let out_ty = HlType::Tensor(lat.clone());
+
+        if name == "declare" {
+            return self.lower_scalar_lit(HlScalar::Null, sp);
+        }
+
+        if name == "Tailcall"
+            && let Some((&first_aid, tail_args)) = args.split_first()
+            && let Some(target_eid) = self.ml.arg_node(first_aid).value
+            && let Some(plan) = self.resolve_direct_tailcall_plan(target_eid, tail_args.len())
+        {
+            return self.lower_direct_lambda_call(&plan, tail_args, lat.clone(), sp);
+        }
 
         if name == "c"
             && let Some(const_op) = self.try_build_const_vec(args, lat)

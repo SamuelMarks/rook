@@ -8,12 +8,418 @@ use crate::fast_plan::BaseGuardEpoch;
 use crate::format::format_rval_for_print;
 use crate::value::{
     AtomicStorage, ClosureVal, CompactSeqMode, EvalOutput, FlowResult, ListBox, RAttrs, RVal,
-    S4Box, VecBox, rt_err,
+    VecBox, rt_err,
 };
 use crate::vm::{S3ActiveContext, VarSlot, Vm};
 use rook_core::RInteger;
+use std::cell::{Ref, RefCell, RefMut};
 use std::collections::{BTreeMap, VecDeque};
+use std::num::NonZeroU32;
 use std::rc::Rc;
+
+/// Monotonic epoch incremented whenever `setClass`, `setGeneric`, or `setMethod` mutates
+/// the S4 class or generic dispatch tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub struct S4DispatchEpoch(
+    /// Raw monotonic 64-bit S4 dispatch cache epoch counter.
+    u64,
+);
+
+impl S4DispatchEpoch {
+    /// Initial unmutated S4 dispatch epoch (`0`).
+    pub const INITIAL: Self = Self(0);
+
+    /// Wraps a raw `u64` epoch value.
+    ///
+    /// # Arguments
+    /// * `raw` - Raw epoch counter.
+    ///
+    /// # Returns
+    /// Typed [`S4DispatchEpoch`].
+    #[must_use]
+    pub const fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    /// Returns the raw `u64` epoch value.
+    ///
+    /// # Returns
+    /// Raw epoch counter.
+    #[must_use]
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+
+    /// Increments this epoch saturatingly by `1` to invalidate cached S4 method resolutions.
+    pub const fn bump(&mut self) {
+        self.0 = self.0.saturating_add(1);
+    }
+}
+
+/// Non-zero 32-bit receiver class signature identifier used in 4-way [`S3CallSitePic`] slots.
+///
+/// IDs `1..=16` represent unclassed built-in implicit R classes (`NULL`, `logical`, `integer`,
+/// `numeric`, `complex`, `character`, `raw`, `list`, `pairlist`, `expression`, `call`, `name`,
+/// `function`, `environment`, `matrix`, `array`), while `17..=u32::MAX` hash single explicit S3
+/// or S4 class names with zero heap allocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(transparent)]
+pub struct ClassSignatureId(
+    /// Underlying non-zero 32-bit signature digest.
+    NonZeroU32,
+);
+
+impl ClassSignatureId {
+    /// Constructs a [`ClassSignatureId`] from a `u32`, clamping `0` to `1`.
+    ///
+    /// # Arguments
+    /// * `raw` - Raw 32-bit identifier (`0` is normalized to `1`).
+    ///
+    /// # Returns
+    /// Non-zero [`ClassSignatureId`].
+    #[must_use]
+    pub const fn from_raw_clamped(raw: u32) -> Self {
+        match NonZeroU32::new(raw) {
+            Some(nz) => Self(nz),
+            None => Self(NonZeroU32::MIN),
+        }
+    }
+
+    /// Returns the raw `u32` signature value.
+    ///
+    /// # Returns
+    /// Non-zero `u32` identifier.
+    #[must_use]
+    pub const fn raw(self) -> u32 {
+        self.0.get()
+    }
+
+    /// Computes a deterministic non-zero FNV-1a signature in `17..=u32::MAX` for an explicit
+    /// single-class S3 or S4 receiver with zero string allocation.
+    ///
+    /// # Arguments
+    /// * `class_name` - Explicit S3 or S4 class name.
+    /// * `is_s4` - `true` when `val` is an [`RVal::S4`] formal object.
+    ///
+    /// # Returns
+    /// Hashed [`ClassSignatureId`] (`>= 17`).
+    #[must_use]
+    pub fn for_explicit_class(class_name: &str, is_s4: bool) -> Self {
+        let mut h: u32 = if is_s4 { 0x9e37_79b9 } else { 0x811c_9dc5 };
+        for &b in class_name.as_bytes() {
+            h = (h ^ u32::from(b)).wrapping_mul(0x0100_0193);
+        }
+        let shifted = h.max(17);
+        Self::from_raw_clamped(shifted)
+    }
+
+    /// Classifies `val` into `(ClassSignatureId, Option<explicit_class_str>)` with **zero heap
+    /// allocations**, returning `None` only for multi-class S3 hierarchies (`class = c("a", "b")`).
+    ///
+    /// # Arguments
+    /// * `val` - Receiver [`RVal`] at a generic call site.
+    ///
+    /// # Returns
+    /// `Some((sig_id, explicit_class))` for unclassed, `matrix`/`array`, single-class S3, or S4 objects.
+    #[must_use]
+    pub fn classify(val: &RVal) -> Option<(Self, Option<&str>)> {
+        if let Some(attrs) = val.attrs() {
+            if let Some(cls_vec) = attrs.class.as_deref()
+                && !cls_vec.is_empty()
+            {
+                let [only] = cls_vec else {
+                    return None;
+                };
+                return Some((Self::for_explicit_class(only, false), Some(only.as_str())));
+            }
+            if let Some(dims) = attrs.dim.as_deref() {
+                let code = if dims.len() == 2 { 15 } else { 16 };
+                return Some((Self::from_raw_clamped(code), None));
+            }
+        }
+        let code: u32 = match val {
+            RVal::S4(s4) => {
+                return Some((
+                    Self::for_explicit_class(&s4.class_name, true),
+                    Some(s4.class_name.as_str()),
+                ));
+            }
+            RVal::Null => 1,
+            RVal::Atomic(vb) => match &vb.storage {
+                AtomicStorage::Logical(_) => 2,
+                AtomicStorage::Integer(_) => 3,
+                AtomicStorage::Double(_) => 4,
+                AtomicStorage::Complex(_) => 5,
+                AtomicStorage::Character(_) => 6,
+                AtomicStorage::Raw(_) => 7,
+            },
+            RVal::CompactSeq(_, CompactSeqMode::Integer, _) => 3,
+            RVal::CompactSeq(_, CompactSeqMode::Double, _) => 4,
+            RVal::AltRep(ab) => match ab.vec.elem_kind() {
+                rook_rt::VecElemKind::Logical => 2,
+                rook_rt::VecElemKind::Int => 3,
+                rook_rt::VecElemKind::Double => 4,
+                rook_rt::VecElemKind::Complex => 5,
+                rook_rt::VecElemKind::Character => 6,
+                rook_rt::VecElemKind::Raw => 7,
+                rook_rt::VecElemKind::List => 8,
+            },
+            RVal::List(lb) => {
+                if lb.is_expr_vec {
+                    10
+                } else if lb.is_pairlist {
+                    9
+                } else {
+                    8
+                }
+            }
+            RVal::Call(_) => 11,
+            RVal::Symbol(_) | RVal::MissingArg => 12,
+            RVal::Closure(_) | RVal::Builtin(_) => 13,
+            RVal::Env(_) => 14,
+            RVal::ExternalPtr(_) => 17,
+            RVal::WeakRef(_) => 18,
+        };
+        Some((Self::from_raw_clamped(code), None))
+    }
+}
+
+/// Number of polymorphic inline cache lanes per [`S3CallSitePic`].
+pub const PIC_WAYS: usize = 4;
+
+/// Cached classification of the resolved callee closure at a [`S3CallSitePic`] call site.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum PicGenericKind {
+    /// Callee has not yet been inspected or its closure identity changed.
+    #[default]
+    Unknown,
+    /// Callee is a regular closure (not a 1-arg `UseMethod` or `standardGeneric` dispatcher).
+    NotGeneric,
+    /// Callee is a 1-parameter S3 `UseMethod("<generic>")` closure.
+    S3UseMethod(
+        /// Shared generic name string.
+        Rc<str>,
+    ),
+    /// Callee is a 1-parameter S4 `standardGeneric("<generic>")` closure.
+    S4StandardGeneric(
+        /// Shared generic name string.
+        Rc<str>,
+    ),
+}
+
+/// Single lane inside a 4-way [`S3CallSitePic`].
+#[derive(Debug, Clone)]
+pub struct S3PicEntry {
+    /// `S3DispatchEpoch` captured when this lane was populated.
+    pub s3_epoch: S3DispatchEpoch,
+    /// `S4DispatchEpoch` captured when this lane was populated.
+    pub s4_epoch: S4DispatchEpoch,
+    /// Receiver [`ClassSignatureId`].
+    pub sig_id: ClassSignatureId,
+    /// Exact explicit class name (`None` for built-in implicit classes `1..=16`).
+    pub explicit_class: Option<Rc<str>>,
+    /// Resolved target method [`ClosureVal`] (`params.len() == 1`, eligible for `FastPlan`).
+    pub target_method: Rc<ClosureVal>,
+}
+
+/// 4-way Polymorphic Inline Cache (`PIC`) attached to a `FastRegOp::CallGeneric` call site.
+///
+/// Dispatches monomorphic, bimorphic, and up-to-4-way polymorphic S3/S4 loops directly into
+/// target method [`crate::fast_plan::CompiledClosurePlan`]s with zero heap allocations.
+#[derive(Debug, Clone, Default)]
+pub struct S3CallSitePic {
+    /// `ClosureVal::id` of the last observed generic callee at this call site.
+    pub cached_callee_id: u32,
+    /// Cached [`PicGenericKind`] for `cached_callee_id`.
+    pub cached_kind: PicGenericKind,
+    /// Fixed 4-way inline cache lanes.
+    entries: [Option<S3PicEntry>; PIC_WAYS],
+    /// Next round-robin replacement index in `0..PIC_WAYS`.
+    next_way: u8,
+    /// Total fast-path PIC lane hits recorded at this call site.
+    pub hits: u64,
+    /// Total PIC misses recorded at this call site.
+    pub misses: u64,
+}
+
+impl S3CallSitePic {
+    /// Creates an empty 4-way [`S3CallSitePic`].
+    ///
+    /// # Returns
+    /// Empty [`S3CallSitePic`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Updates (or reuses when `cl.id == self.cached_callee_id`) the cached [`PicGenericKind`]
+    /// for `cl`, flushing cached lanes if the callee closure binding changed.
+    ///
+    /// # Arguments
+    /// * `cl` - Resolved callee [`ClosureVal`].
+    ///
+    /// # Returns
+    /// Cloned [`PicGenericKind`] classification.
+    pub fn classify_callee(&mut self, cl: &ClosureVal) -> PicGenericKind {
+        if self.cached_callee_id == cl.id && self.cached_kind != PicGenericKind::Unknown {
+            return self.cached_kind.clone();
+        }
+        self.cached_callee_id = cl.id;
+        self.entries = [None, None, None, None];
+        self.next_way = 0;
+        let kind = extract_any_s3_generic_name(cl).map_or_else(
+            || {
+                extract_s4_generic_name(cl).map_or(PicGenericKind::NotGeneric, |g| {
+                    PicGenericKind::S4StandardGeneric(Rc::from(g))
+                })
+            },
+            |g| PicGenericKind::S3UseMethod(Rc::from(g)),
+        );
+        self.cached_kind = kind.clone();
+        kind
+    }
+
+    /// Probes all 4 ways for `(s3_epoch, s4_epoch, sig_id, explicit_cls)` with zero heap allocations.
+    ///
+    /// # Arguments
+    /// * `s3_epoch` - Current [`S3DispatchEpoch`].
+    /// * `s4_epoch` - Current [`S4DispatchEpoch`].
+    /// * `sig_id` - Receiver [`ClassSignatureId`].
+    /// * `explicit_cls` - Optional explicit single class slice.
+    ///
+    /// # Returns
+    /// `Some(Rc<ClosureVal>)` on PIC hit (incrementing `self.hits`), or `None` on miss.
+    pub fn probe(
+        &mut self,
+        s3_epoch: S3DispatchEpoch,
+        s4_epoch: S4DispatchEpoch,
+        sig_id: ClassSignatureId,
+        explicit_cls: Option<&str>,
+    ) -> Option<Rc<ClosureVal>> {
+        for slot in self.entries.iter().flatten() {
+            if slot.sig_id == sig_id
+                && slot.s3_epoch == s3_epoch
+                && slot.s4_epoch == s4_epoch
+                && slot.explicit_class.as_deref() == explicit_cls
+            {
+                self.hits = self.hits.saturating_add(1);
+                return Some(slot.target_method.clone());
+            }
+        }
+        None
+    }
+
+    /// Records a resolved target method into the next round-robin lane (`0..4`) and increments `self.misses`.
+    ///
+    /// # Arguments
+    /// * `entry` - Newly resolved [`S3PicEntry`].
+    pub fn insert(&mut self, entry: S3PicEntry) {
+        self.misses = self.misses.saturating_add(1);
+        let [e0, e1, e2, e3] = &mut self.entries;
+        match self.next_way {
+            0 => {
+                *e0 = Some(entry);
+                self.next_way = 1;
+            }
+            1 => {
+                *e1 = Some(entry);
+                self.next_way = 2;
+            }
+            2 => {
+                *e2 = Some(entry);
+                self.next_way = 3;
+            }
+            _ => {
+                *e3 = Some(entry);
+                self.next_way = 0;
+            }
+        }
+    }
+}
+
+/// Interior-mutable per-plan table of [`S3CallSitePic`] slots preserving structural `PartialEq`
+/// across `ROOKAOT\x02` bundle serialization round-trips.
+#[derive(Debug, Default)]
+pub struct PicTable(
+    /// Underlying `RefCell`-wrapped PIC vector indexed by [`crate::fast_plan::PicSlotIdx`].
+    RefCell<Vec<S3CallSitePic>>,
+);
+
+impl Clone for PicTable {
+    /// Clones a fresh unpopulated [`PicTable`] with identical slot count.
+    ///
+    /// # Returns
+    /// Fresh [`PicTable`] of length `self.len()`.
+    fn clone(&self) -> Self {
+        Self::with_count(self.len())
+    }
+}
+
+impl PartialEq for PicTable {
+    /// Compares two [`PicTable`] instances by structural call-site count.
+    ///
+    /// # Arguments
+    /// * `other` - Right-hand [`PicTable`].
+    ///
+    /// # Returns
+    /// `true` when both tables have equal call-site slot counts.
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len()
+    }
+}
+
+impl Eq for PicTable {}
+
+impl PicTable {
+    /// Creates a [`PicTable`] pre-populated with `count` empty [`S3CallSitePic`] slots.
+    ///
+    /// # Arguments
+    /// * `count` - Number of `CallGeneric` PIC call sites in the plan.
+    ///
+    /// # Returns
+    /// Initialized [`PicTable`].
+    #[must_use]
+    pub fn with_count(count: usize) -> Self {
+        Self(RefCell::new(
+            (0..count).map(|_| S3CallSitePic::new()).collect(),
+        ))
+    }
+
+    /// Returns the number of PIC slots in this table.
+    ///
+    /// # Returns
+    /// Slot count.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.borrow().len()
+    }
+
+    /// Returns `true` when this table contains zero PIC slots.
+    ///
+    /// # Returns
+    /// `true` iff `self.len() == 0`.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.borrow().is_empty()
+    }
+
+    /// Borrows the PIC slot slice immutably for inspection and metrics verification.
+    ///
+    /// # Returns
+    /// [`Ref`] guard over `Vec<S3CallSitePic>`.
+    #[must_use]
+    pub fn borrow(&self) -> Ref<'_, Vec<S3CallSitePic>> {
+        self.0.borrow()
+    }
+
+    /// Borrows the PIC slot vector mutably during `CallGeneric` dispatch.
+    ///
+    /// # Returns
+    /// [`RefMut`] guard over `Vec<S3CallSitePic>`.
+    pub fn borrow_mut(&self) -> RefMut<'_, Vec<S3CallSitePic>> {
+        self.0.borrow_mut()
+    }
+}
 
 /// Monotonic epoch incremented whenever `registerS3method` is called or a dotted binding
 /// (`<generic>.<class>`) is defined, mutated, or removed in `.GlobalEnv` or an active frame.
@@ -269,6 +675,15 @@ pub fn implicit_unclassed_s3_class(val: &RVal) -> Option<&'static str> {
         },
         RVal::CompactSeq(_, CompactSeqMode::Integer, _) => Some("integer"),
         RVal::CompactSeq(_, CompactSeqMode::Double, _) => Some("numeric"),
+        RVal::AltRep(ab) => Some(match ab.vec.elem_kind() {
+            rook_rt::VecElemKind::Double => "numeric",
+            rook_rt::VecElemKind::Raw => "raw",
+            rook_rt::VecElemKind::Logical => "logical",
+            rook_rt::VecElemKind::Int => "integer",
+            rook_rt::VecElemKind::Complex => "complex",
+            rook_rt::VecElemKind::Character => "character",
+            rook_rt::VecElemKind::List => "list",
+        }),
         RVal::List(lb) => {
             if lb.is_expr_vec {
                 Some("expression")
@@ -282,6 +697,8 @@ pub fn implicit_unclassed_s3_class(val: &RVal) -> Option<&'static str> {
         RVal::Symbol(_) | RVal::MissingArg => Some("name"),
         RVal::Closure(_) | RVal::Builtin(_) => Some("function"),
         RVal::Env(_) => Some("environment"),
+        RVal::ExternalPtr(_) => Some("externalptr"),
+        RVal::WeakRef(_) => Some("weakref"),
         RVal::S4(_) => None,
     }
 }
@@ -304,25 +721,33 @@ pub fn single_explicit_s3_class(val: &RVal) -> Option<&str> {
     Some(only.as_str())
 }
 
-/// Extracts the generic name when `cl` is a 1-parameter `.GlobalEnv` S3 generic `function(x) UseMethod("<generic>")`.
+/// Extracts the generic name when `cl` is a 1-parameter S3 generic `function(x) UseMethod("<generic>")`
+/// in any lexical scope.
 ///
 /// # Arguments
 /// * `cl` - Candidate [`ClosureVal`].
 ///
 /// # Returns
-/// `Some(generic_name)` when `cl` is a standard 1-parameter `UseMethod` generic, else `None`.
+/// `Some(generic_name)` when `cl` is a 1-parameter `UseMethod` generic, else `None`.
 #[must_use]
-pub fn extract_simple_s3_generic_name(cl: &ClosureVal) -> Option<&str> {
-    if cl.env_id != Vm::GLOBAL_ENV {
-        return None;
-    }
+pub fn extract_any_s3_generic_name(cl: &ClosureVal) -> Option<&str> {
     let [p0] = cl.params.as_slice() else {
         return None;
     };
     if p0.is_dots || p0.default_expr.is_some() {
         return None;
     }
-    let RVal::Call(lc) = &cl.body else {
+    let body = if let RVal::Call(outer) = &cl.body
+        && matches!(&outer.head, RVal::Symbol(s) if s == "{")
+    {
+        let [(_, only)] = outer.args.as_slice() else {
+            return None;
+        };
+        only
+    } else {
+        &cl.body
+    };
+    let RVal::Call(lc) = body else {
         return None;
     };
     if !matches!(&lc.head, RVal::Symbol(s) if s == "UseMethod") {
@@ -340,15 +765,85 @@ pub fn extract_simple_s3_generic_name(cl: &ClosureVal) -> Option<&str> {
     Some(gen_name.as_str())
 }
 
-/// Registered S4 formal class schema (`setClass`).
+/// Extracts the generic name when `cl` is a 1-parameter `.GlobalEnv` S3 generic `function(x) UseMethod("<generic>")`.
+///
+/// # Arguments
+/// * `cl` - Candidate [`ClosureVal`].
+///
+/// # Returns
+/// `Some(generic_name)` when `cl` is a standard `.GlobalEnv` 1-parameter `UseMethod` generic, else `None`.
+#[must_use]
+pub fn extract_simple_s3_generic_name(cl: &ClosureVal) -> Option<&str> {
+    if cl.env_id != Vm::GLOBAL_ENV {
+        return None;
+    }
+    extract_any_s3_generic_name(cl)
+}
+
+/// Extracts the generic name when `cl` is a 1-parameter S4 generic `function(x) standardGeneric("<generic>")`.
+///
+/// # Arguments
+/// * `cl` - Candidate [`ClosureVal`].
+///
+/// # Returns
+/// `Some(generic_name)` when `cl` is a 1-parameter `standardGeneric` dispatcher, else `None`.
+#[must_use]
+pub fn extract_s4_generic_name(cl: &ClosureVal) -> Option<&str> {
+    let [p0] = cl.params.as_slice() else {
+        return None;
+    };
+    if p0.is_dots || p0.default_expr.is_some() {
+        return None;
+    }
+    let body = if let RVal::Call(outer) = &cl.body
+        && matches!(&outer.head, RVal::Symbol(s) if s == "{")
+    {
+        let [(_, only)] = outer.args.as_slice() else {
+            return None;
+        };
+        only
+    } else {
+        &cl.body
+    };
+    let RVal::Call(lc) = body else {
+        return None;
+    };
+    if !matches!(&lc.head, RVal::Symbol(s) if s == "standardGeneric") {
+        return None;
+    }
+    let [(None, RVal::Atomic(vb))] = lc.args.as_slice() else {
+        return None;
+    };
+    let AtomicStorage::Character(chrs) = &vb.storage else {
+        return None;
+    };
+    let [Some(gen_name)] = chrs.as_slice() else {
+        return None;
+    };
+    Some(gen_name.as_str())
+}
+
+/// Registered S4 formal class schema (`setClass`, `setClassUnion`, `setOldClass`).
 #[derive(Debug, Clone)]
 pub struct S4ClassDef {
     /// Class name.
     pub name: String,
     /// Declared direct slot `(slot_name, expected_class)` map.
     pub slots: BTreeMap<String, String>,
-    /// Ordered direct superclasses (`contains`).
+    /// Ordered direct superclasses (`contains`, excluding `"VIRTUAL"`).
     pub contains: Vec<String>,
+    /// Whether this class is virtual (`contains = "VIRTUAL"`, `setClassUnion`, or empty abstract `setClass`).
+    pub is_virtual: bool,
+    /// Explicit class-union member class names (`setClassUnion(name, members)`).
+    pub union_members: Vec<String>,
+    /// Direct prototype `(slot_name -> default_rval)` map (`prototype(...)`).
+    pub prototype: BTreeMap<String, RVal>,
+    /// Optional validity checker closure (`setValidity(Class, method)`).
+    pub validity: Option<RVal>,
+    /// Whether redefinition via `setClass` is forbidden (`sealed = TRUE`).
+    pub sealed: bool,
+    /// Whether registered via `setOldClass` bridging an S3 class hierarchy into S4.
+    pub is_old_class: bool,
 }
 
 /// Registered S4 method entry (`setMethod`).
@@ -367,6 +862,8 @@ pub struct S4GenericDef {
     pub param_names: Vec<String>,
     /// Registered methods for this generic.
     pub methods: Vec<S4MethodDef>,
+    /// Optional fallback default callable when promoting an existing closure or builtin to an S4 generic.
+    pub default_fn: Option<RVal>,
 }
 
 impl Vm {
@@ -379,12 +876,12 @@ impl Vm {
     /// Non-empty class hierarchy vector.
     #[must_use]
     pub fn class_of(&self, val: &RVal) -> Vec<String> {
-        if let Some(cls) = val.attrs().and_then(|a| a.class.as_ref())
+        if let Some(cls) = self.val_attrs(val).and_then(|a| a.class.as_ref())
             && !cls.is_empty()
         {
             return cls.clone();
         }
-        if let Some(dims) = val.attrs().and_then(|a| a.dim.as_ref()) {
+        if let Some(dims) = self.val_attrs(val).and_then(|a| a.dim.as_ref()) {
             if dims.len() == 2 {
                 return vec!["matrix".to_owned(), "array".to_owned()];
             }
@@ -402,6 +899,15 @@ impl Vm {
             },
             RVal::CompactSeq(_, CompactSeqMode::Integer, _) => vec!["integer".to_owned()],
             RVal::CompactSeq(_, CompactSeqMode::Double, _) => vec!["numeric".to_owned()],
+            RVal::AltRep(ab) => vec![match ab.vec.elem_kind() {
+                rook_rt::VecElemKind::Double => "numeric".to_owned(),
+                rook_rt::VecElemKind::Raw
+                | rook_rt::VecElemKind::Logical
+                | rook_rt::VecElemKind::Int
+                | rook_rt::VecElemKind::Complex
+                | rook_rt::VecElemKind::Character
+                | rook_rt::VecElemKind::List => ab.vec.typeof_str().to_owned(),
+            }],
             RVal::List(lb) => {
                 if lb.is_expr_vec {
                     vec!["expression".to_owned()]
@@ -415,6 +921,8 @@ impl Vm {
             RVal::Symbol(_) | RVal::MissingArg => vec!["name".to_owned()],
             RVal::Closure(_) | RVal::Builtin(_) => vec!["function".to_owned()],
             RVal::Env(_) => vec!["environment".to_owned()],
+            RVal::ExternalPtr(_) => vec!["externalptr".to_owned()],
+            RVal::WeakRef(_) => vec!["weakref".to_owned()],
             RVal::S4(s4) => vec![s4.class_name.clone()],
         }
     }
@@ -462,8 +970,8 @@ impl Vm {
         RVal::scalar_bool(matched)
     }
 
-    /// Computes S4 inheritance distance (`0` for exact class or compatible built-in `"ANY"`,
-    /// `1+` along `contains` breadth-first search, `None` when incompatible).
+    /// Computes S4 inheritance distance (`0` for exact class, `S4_ANY_DISTANCE` for `"ANY"`,
+    /// `1+` along `contains` / class-union / built-in `vector` / `oldClass` breadth-first search).
     ///
     /// # Arguments
     /// * `actual_cls` - Concrete or implicit class name of argument.
@@ -477,21 +985,42 @@ impl Vm {
             return Some(0);
         }
         if formal_cls == "ANY" {
-            return Some(100);
+            return Some(crate::s4_mop::S4_ANY_DISTANCE);
         }
-        if formal_cls == "numeric" && actual_cls == "integer" {
-            return Some(1);
-        }
+        let mut visited = std::collections::BTreeSet::new();
         let mut queue = VecDeque::new();
         queue.push_back((actual_cls.to_owned(), 0_usize));
         while let Some((cur, dist)) = queue.pop_front() {
+            if !visited.insert(cur.clone()) {
+                continue;
+            }
+            let next_d = dist.saturating_add(1);
+            if cur == "integer" {
+                if formal_cls == "numeric" || formal_cls == "vector" {
+                    return Some(next_d);
+                }
+                queue.push_back(("numeric".to_owned(), next_d));
+                queue.push_back(("vector".to_owned(), next_d));
+            } else if crate::s4_mop::is_base_data_slot_class(&cur) {
+                if formal_cls == "vector" {
+                    return Some(next_d);
+                }
+                queue.push_back(("vector".to_owned(), next_d));
+            }
             if let Some(def) = self.s4_classes.get(&cur) {
                 for sup in &def.contains {
-                    let next_d = dist.saturating_add(1);
                     if sup == formal_cls {
                         return Some(next_d);
                     }
                     queue.push_back((sup.clone(), next_d));
+                }
+            }
+            for (uname, udef) in &self.s4_classes {
+                if !udef.union_members.is_empty() && udef.union_members.iter().any(|m| m == &cur) {
+                    if uname == formal_cls {
+                        return Some(next_d);
+                    }
+                    queue.push_back((uname.clone(), next_d));
                 }
             }
         }
@@ -510,7 +1039,9 @@ impl Vm {
         let def = self.s4_classes.get(class_name)?;
         let mut combined = BTreeMap::new();
         for sup in &def.contains {
-            if let Some(parent_slots) = self.s4_all_slots(sup) {
+            if crate::s4_mop::is_base_data_slot_class(sup) {
+                combined.insert(".Data".to_owned(), sup.clone());
+            } else if let Some(parent_slots) = self.s4_all_slots(sup) {
                 combined.extend(parent_slots);
             }
         }
@@ -536,111 +1067,39 @@ impl Vm {
             .any(|c| self.s4_inheritance_distance(c, expected_cls).is_some())
     }
 
-    /// Instantiates `new(Class, ...)` for a registered S4 class.
+    /// Resolves the best-matching S4 method callable for a 1-parameter `standardGeneric` without
+    /// allocating a transient generic call frame.
     ///
     /// # Arguments
-    /// * `class_name` - S4 class name.
-    /// * `named_slots` - Supplied `(slot_name, value)` pairs.
+    /// * `generic_name` - Registered S4 generic name.
+    /// * `recv` - Evaluated single argument [`RVal`].
     ///
     /// # Returns
-    /// Initialized [`RVal::S4`].
-    ///
-    /// # Errors
-    /// Returns [`crate::value::EvalFlow::Error`] if `class_name` is unknown, a slot is undeclared, or a slot type mismatches.
-    pub fn instantiate_s4(
-        &self,
-        class_name: &str,
-        named_slots: Vec<(String, RVal)>,
-    ) -> FlowResult<RVal> {
-        let Some(schema) = self.s4_all_slots(class_name) else {
-            return Err(rt_err(format!("'{class_name}' is not a defined class")).into());
-        };
-        let mut slots = BTreeMap::new();
-        for (sname, expected_cls) in &schema {
-            let default_v = match expected_cls.as_str() {
-                "numeric" | "double" => RVal::dbl_vec(Vec::new()),
-                "integer" => RVal::int_vec(Vec::new()),
-                "logical" => RVal::lgl_vec(Vec::new()),
-                "character" => RVal::chr_vec(Vec::new()),
-                _ => RVal::Null,
-            };
-            slots.insert(sname.clone(), default_v);
+    /// `Some(method_fn)` when `generic_name` is a 1-parameter S4 generic with a matching method.
+    #[must_use]
+    pub fn resolve_single_arg_s4_method(&self, generic_name: &str, recv: &RVal) -> Option<RVal> {
+        let gen_def = self.s4_generics.get(generic_name)?;
+        if gen_def.param_names.len() != 1 {
+            return None;
         }
-        for (k, v) in named_slots {
-            let Some(expected) = schema.get(&k) else {
-                return Err(rt_err(format!("invalid slot '{k}' for class '{class_name}'")).into());
-            };
-            if !self.s4_value_matches_class(&v, expected) {
-                return Err(rt_err(format!(
-                    "assignment of an object of class '{}' is not valid for slot '{k}'",
-                    self.class_of(&v).first().map_or("unknown", String::as_str)
-                ))
-                .into());
-            }
-            slots.insert(k, v);
-        }
-        Ok(RVal::S4(Rc::new(S4Box {
-            class_name: class_name.to_owned(),
-            slots,
-        })))
-    }
-
-    /// Dispatches an S4 generic `standardGeneric(name)` using multi-argument inheritance distance.
-    ///
-    /// # Arguments
-    /// * `generic_name` - S4 generic name.
-    /// * `call_env` - Active generic activation environment containing formal arguments.
-    ///
-    /// # Returns
-    /// Dispatched method [`EvalOutput`].
-    ///
-    /// # Errors
-    /// Returns [`crate::value::EvalFlow::Error`] if no matching S4 method exists.
-    pub fn dispatch_s4_standard_generic(
-        &mut self,
-        generic_name: &str,
-        call_env: u32,
-    ) -> FlowResult {
-        let Some(gen_def) = self.s4_generics.get(generic_name).cloned() else {
-            return Err(rt_err(format!("'{generic_name}' is not a registered S4 generic")).into());
-        };
-        let mut arg_vals = Vec::with_capacity(gen_def.param_names.len());
-        for pname in &gen_def.param_names {
-            let val = self.lookup_var(call_env, pname, false)?;
-            arg_vals.push((Some(pname.clone()), val));
-        }
-
+        let actual_classes = self.class_of(recv);
         let mut best_score: Option<usize> = None;
         let mut best_fn: Option<RVal> = None;
         for m in &gen_def.methods {
-            let mut total_dist: usize = 0;
-            let mut ok = true;
-            for (idx, req_cls) in m.signature.iter().enumerate() {
-                let actual_v = arg_vals.get(idx).map_or(&RVal::Null, |(_, v)| v);
-                let actual_classes = self.class_of(actual_v);
-                if let Some(d) = actual_classes
-                    .iter()
-                    .filter_map(|ac| self.s4_inheritance_distance(ac, req_cls))
-                    .min()
-                {
-                    total_dist = total_dist.saturating_add(d);
-                } else {
-                    ok = false;
-                    break;
-                }
-            }
-            if ok && best_score.is_none_or(|cur| total_dist < cur) {
-                best_score = Some(total_dist);
+            let [req_cls] = m.signature.as_slice() else {
+                continue;
+            };
+            if let Some(d) = actual_classes
+                .iter()
+                .filter_map(|ac| self.s4_inheritance_distance(ac, req_cls))
+                .min()
+                && best_score.is_none_or(|cur| d < cur)
+            {
+                best_score = Some(d);
                 best_fn = Some(m.method_fn.clone());
             }
         }
-        let Some(method_fn) = best_fn else {
-            return Err(rt_err(format!(
-                "unable to find an inherited method for function '{generic_name}'"
-            ))
-            .into());
-        };
-        self.invoke_evaluated_callable(method_fn, arg_vals, call_env)
+        best_fn
     }
 
     /// Normalizes `start_env` along its lexical parent chain by skipping transient activation frames
@@ -658,6 +1117,11 @@ impl Vm {
     pub fn effective_s3_search_env(&self, start_env: u32) -> u32 {
         let mut cur = start_env;
         while cur > Self::GLOBAL_ENV {
+            if Some(cur) == self.namespaces.base_ns_env_id
+                || self.namespaces.is_attached_search_env(cur)
+            {
+                break;
+            }
             let Some(env) = usize::try_from(cur).ok().and_then(|i| self.envs.get(i)) else {
                 break;
             };
@@ -992,6 +1456,12 @@ impl Vm {
         method_fn: RVal,
         ctx: S3ActiveContext,
     ) -> FlowResult {
+        if let RVal::Builtin(bname) = method_fn {
+            self.builtin_s3_generic_stack.push(ctx.generic);
+            let res = self.call_builtin(&bname, ctx.forwarded_args, ctx.search_env);
+            let _ = self.builtin_s3_generic_stack.pop();
+            return res;
+        }
         let args = ctx.forwarded_args.clone();
         let caller_env = ctx.search_env;
         self.invoke_callable_with_s3(method_fn, args, caller_env, Some(ctx))
@@ -1016,10 +1486,20 @@ impl Vm {
         obj: &RVal,
         env: u32,
     ) -> Option<(String, RVal, Vec<String>)> {
-        if !obj.is_object() || matches!(obj, RVal::S4(_)) {
+        if !self.val_is_object(obj) || matches!(obj, RVal::S4(_)) {
             return None;
         }
-        if let Some(single_cls) = single_explicit_s3_class(obj) {
+        let single_cls_opt = self
+            .val_attrs(obj)
+            .and_then(|a| a.class.as_deref())
+            .and_then(|s| {
+                if let [one] = s {
+                    Some(one.clone())
+                } else {
+                    None
+                }
+            });
+        if let Some(ref single_cls) = single_cls_opt {
             let eff_env = self.effective_s3_search_env(env);
             let cur_epoch = self.s3_dispatch_epoch;
             if let S3OpCacheProbe::Hit(cached) = self
@@ -1030,11 +1510,11 @@ impl Vm {
             }
             let resolved = if let Some((mname, mfn)) = self.find_s3_method(op, single_cls, eff_env)
             {
-                Some((mname, mfn, vec![single_cls.to_owned()]))
+                Some((mname, mfn, vec![single_cls.clone()]))
             } else if let Some(grp) = group
                 && let Some((mname, mfn)) = self.find_s3_method(grp, single_cls, eff_env)
             {
-                Some((mname, mfn, vec![single_cls.to_owned()]))
+                Some((mname, mfn, vec![single_cls.clone()]))
             } else {
                 None
             };
@@ -1043,14 +1523,14 @@ impl Vm {
                 search_env: eff_env,
                 op: op.to_owned(),
                 group,
-                class_name: single_cls.to_owned(),
+                class_name: single_cls.clone(),
                 resolved: resolved.clone(),
             });
             return resolved;
         }
 
-        let classes = obj
-            .attrs()
+        let classes = self
+            .val_attrs(obj)
             .and_then(|a| a.class.clone())
             .unwrap_or_default();
         for (i, cls) in classes.iter().enumerate() {
@@ -1087,15 +1567,49 @@ impl Vm {
         rhs: &RVal,
         env: u32,
     ) -> FlowResult<Option<EvalOutput>> {
+        if (matches!(lhs, RVal::S4(_)) || matches!(rhs, RVal::S4(_)))
+            && let Some(out) = self.try_dispatch_s4_direct(
+                op,
+                &[lhs.clone(), rhs.clone()],
+                vec![(None, lhs.clone()), (None, rhs.clone())],
+                Some(RVal::Builtin(op.to_owned())),
+                env,
+            )?
+        {
+            return Ok(Some(out));
+        }
         let l_hit = self.find_s3_op_or_group(op, Some("Ops"), lhs, env);
         let r_hit = self.find_s3_op_or_group(op, Some("Ops"), rhs, env);
         let chosen = match (l_hit, r_hit) {
-            (None, None) => return Ok(None),
+            (None, None) => {
+                if !matches!(lhs, RVal::S4(_))
+                    && !matches!(rhs, RVal::S4(_))
+                    && let Some(out) = self.try_dispatch_s4_direct(
+                        op,
+                        &[lhs.clone(), rhs.clone()],
+                        vec![(None, lhs.clone()), (None, rhs.clone())],
+                        Some(RVal::Builtin(op.to_owned())),
+                        env,
+                    )?
+                {
+                    return Ok(Some(out));
+                }
+                return Ok(None);
+            }
             (Some(l), None) => l,
             (None, Some(r)) => r,
             (Some(l), Some(r)) => {
-                if l.0 == r.0 {
+                if l.0 == r.0
+                    || (matches!(op, "+" | "-")
+                        && matches!(l.0.as_str(), "Ops.Date" | "Ops.POSIXt")
+                        && r.0 == "Ops.difftime")
+                {
                     l
+                } else if matches!(op, "+" | "-")
+                    && l.0 == "Ops.difftime"
+                    && matches!(r.0.as_str(), "Ops.Date" | "Ops.POSIXt")
+                {
+                    r
                 } else {
                     self.signal_warning(
                         &format!(
@@ -1131,7 +1645,48 @@ impl Vm {
     /// # Errors
     /// Propagates errors from custom S3 `print.<cls>` methods.
     pub fn eval_print(&mut self, val: RVal, env: u32) -> FlowResult {
-        if val.is_object()
+        let single_arg = vec![(None, val.clone())];
+        self.eval_print_with_args(val, single_arg, env)
+    }
+
+    /// Renders `print(val, ...)` forwarding additional evaluated arguments (such as `row.names = FALSE`)
+    /// to S3 `print.<cls>` methods.
+    ///
+    /// # Arguments
+    /// * `val` - Primary value to print.
+    /// * `forwarded_args` - Evaluated `(optional_tag, RVal)` call arguments.
+    /// * `env` - Active environment id.
+    ///
+    /// # Returns
+    /// Invisible `val` (`EvalOutput::invis(val)`).
+    ///
+    /// # Errors
+    /// Propagates errors from custom S3 `print.<cls>` methods.
+    pub fn eval_print_with_args(
+        &mut self,
+        val: RVal,
+        forwarded_args: Vec<(Option<String>, RVal)>,
+        env: u32,
+    ) -> FlowResult {
+        if let RVal::S4(ref s4) = val {
+            if let Some(out) = self.try_dispatch_s4_direct(
+                "show",
+                core::slice::from_ref(&val),
+                vec![(Some("object".to_owned()), val.clone())],
+                Some(RVal::Builtin("show".to_owned())),
+                env,
+            )? {
+                let _ = out;
+                return Ok(EvalOutput::invis(val));
+            }
+            if self.ref_classes.contains_key(&s4.class_name) {
+                return self
+                    .eval_ref_class_dollar(&val, "show")
+                    .and_then(|o| self.invoke_evaluated_callable(o.value, Vec::new(), env))
+                    .map(|_| EvalOutput::invis(val));
+            }
+        }
+        if self.val_is_object(&val)
             && !matches!(val, RVal::S4(_))
             && let Some((mname, mfn, rem)) = self.find_s3_op_or_group("print", None, &val, env)
         {
@@ -1139,15 +1694,14 @@ impl Vm {
                 generic: "print".to_owned(),
                 method_name: mname,
                 remaining_classes: rem,
-                forwarded_args: vec![(None, val.clone())],
+                forwarded_args,
                 search_env: env,
             };
             let _ = self.invoke_s3_method_with_ctx(mfn, ctx)?;
             return Ok(EvalOutput::invis(val));
         }
         let text = format_rval_for_print(&val);
-        self.stdout.push_str(&text);
-        self.stdout.push('\n');
+        self.emit_stdout_str(&format!("{text}\n"));
         Ok(EvalOutput::invis(val))
     }
 
@@ -1176,9 +1730,12 @@ impl Vm {
             | RVal::Symbol(_)
             | RVal::Atomic(_)
             | RVal::CompactSeq(..)
+            | RVal::AltRep(_)
             | RVal::Call(_)
             | RVal::Env(_)
-            | RVal::S4(_) => {
+            | RVal::S4(_)
+            | RVal::ExternalPtr(_)
+            | RVal::WeakRef(_) => {
                 let s = format_rval_for_print(val);
                 RVal::scalar_str(s)
             }

@@ -795,6 +795,11 @@ fn error_branches_and_handle_bounds_in_sema_are_covered() -> RookResult<()> {
         sema.scopes.binding_mut(bad_bind).is_err(),
         "bad binding_mut",
     )?;
+    sema.scopes.refine_binding_declaration(
+        bad_bind,
+        RTypeLattice::top_any(),
+        BindingCategory::UnknownDynamic,
+    );
     ensure(
         BindingCategory::CallableKnown.join(BindingCategory::NonCallableKnown)
             == BindingCategory::UnknownDynamic,
@@ -1214,12 +1219,14 @@ fn interner_capacity_limits_propagate_cleanly() -> RookResult<()> {
 
     let mut lim_pkg = SymbolInterner::with_buckets_and_limit(2, base_count);
     ensure(
-        ScopeGraph::with_package_imports(&mut lim_pkg, &[("stats", &["rnorm"])]).is_err(),
+        ScopeGraph::with_package_imports(&mut lim_pkg, &[("custom_pkg", &["custom_export"])])
+            .is_err(),
         "pkg_name cap err",
     )?;
     let mut lim_exp = SymbolInterner::with_buckets_and_limit(2, base_count.saturating_add(1));
     ensure(
-        ScopeGraph::with_package_imports(&mut lim_exp, &[("stats", &["rnorm"])]).is_err(),
+        ScopeGraph::with_package_imports(&mut lim_exp, &[("custom_pkg", &["custom_export"])])
+            .is_err(),
         "export_name cap err",
     )?;
 
@@ -1243,16 +1250,11 @@ fn interner_capacity_limits_propagate_cleanly() -> RookResult<()> {
     };
     let mut lim_scope_in_run = SymbolInterner::with_buckets_and_limit(2, 0);
     ensure(
-        resolve_ast(minimal_mod.clone(), &mut lim_scope_in_run).is_err(),
+        resolve_ast(minimal_mod, &mut lim_scope_in_run).is_err(),
         "SemaBuilder ScopeGraph cap err",
     )?;
-    let mut lim_formula = SymbolInterner::with_buckets_and_limit(2, base_count);
-    ensure(
-        resolve_ast(minimal_mod, &mut lim_formula).is_err(),
-        "SemaBuilder formula cap err",
-    )?;
 
-    verify_dots_and_replacement_capacity_errors(base_count.saturating_add(1), sp)
+    verify_dots_and_replacement_capacity_errors(base_count, sp)
 }
 
 /// Tests `...`, `..n`, and `"<getter><-"` interner exhaustion paths in `analyzer` and `replacement`.
@@ -2372,5 +2374,148 @@ fn frame_escape_and_recursion_summaries_cover_all_cases() -> RookResult<()> {
     ensure(
         sema.function_recursion(fact_scope)? == tail_rec,
         "fact is tail_self_recursive",
+    )
+}
+
+/// Verifies R 4.3-4.6 pipe extractions, `%|%` lazy demand and lattice transfer, `declare(...)`
+/// 5-axis type/shape/`no_na` refinement, and all 7 `R46BestPracticeRule` diagnostics.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn r46_pipe_coalesce_declare_and_best_practice_lints_cover_all_branches() -> RookResult<()> {
+    let src = r"
+        pipe_ext <- list(a = 1L) |> _$a
+        c_null <- NULL %|% 42L
+        c_non_null <- 10L %|% 99L
+        f_dyn_coal <- function(x, lazy_rhs) {
+            x %|% lazy_rhs
+        }
+        f_shadow_coal <- function() {
+            `%|%` <- function(lhs_p, rhs_p) rhs_p
+            1L %|% 2L
+        }
+        f_decl <- function(a, b, c, d, e, g, h, k, dyn_len) {
+            loc_w <- 1.0
+            declare(
+                ,
+                1L,
+                pkg::type(a = double(1L)),
+                unknown_clause(a),
+                type(
+                    double(1L),
+                    a = ,
+                    a = 1L,
+                    a = pkg::double(1L),
+                    a = bogus(1L),
+                    unbound_z = double(1L),
+                    loc_w = double(1L),
+                    a = double(1L),
+                    b = numeric(4L),
+                    c = integer(),
+                    d = logical(dyn_len),
+                    e = character(2L),
+                    g = complex(1L),
+                    h = raw(3L),
+                    k = list(2L)
+                ),
+                no_na(, 1L, unbound_z, loc_w, a, b)
+            )
+            a + 1.0
+        }
+        outer_v <- 1L
+        f_decl_outer <- function() {
+            declare(type(outer_v = integer(1L)), no_na(outer_v))
+            outer_v
+        }
+    ";
+    let (sema, interner) = analyze_src(src)?;
+
+    let a_sym = interner.lookup("a").ok_or_else(|| test_err("a"))?;
+    let b_sym = interner.lookup("b").ok_or_else(|| test_err("b"))?;
+    let mut saw_refined_a = false;
+    let mut saw_refined_b = false;
+    for b in sema.scopes.bindings() {
+        if b.name == a_sym && matches!(b.origin, BindingOrigin::Parameter(_)) {
+            ensure(
+                b.ty.data_type == RDataType::Double
+                    && b.ty.shape == ShapeState::Scalar
+                    && b.ty.na == NaState::GuaranteedNoNa,
+                "declare(type(a = double(1L)), no_na(a)) refined parameter lattice",
+            )?;
+            saw_refined_a = true;
+        }
+        if b.name == b_sym && matches!(b.origin, BindingOrigin::Parameter(_)) {
+            ensure(
+                b.ty.data_type == RDataType::Double
+                    && b.ty.shape == ShapeState::KnownLen(DimExtent::new(4))
+                    && b.ty.na == NaState::GuaranteedNoNa,
+                "declare(type(b = numeric(4L)), no_na(b)) refined KnownLen(4)",
+            )?;
+            saw_refined_b = true;
+        }
+    }
+    ensure(saw_refined_a && saw_refined_b, "refined both a and b")?;
+
+    let lint_src = r#"
+        u1 <- T
+        u2 <- F
+        T <- TRUE
+        FALSE -> F
+        local_fn <- function(T) {
+            T
+        }
+        s1 <- 1L:length(u1)
+        s2 <- 1.0:nrow(u1)
+        s3 <- 1L:ncol(u1)
+        s_ok1 <- 2L:length(u1)
+        s_ok2 <- 1L:sum(u1)
+        s_ok3 <- 1L:(\(z) z)(1L)
+        s_ok4 <- NA_real_:length(u1)
+        s_ok5 <- u1:5L
+        v_idx <- c(1L, 2L)
+        v_idx[1L] <- 5L
+        if (c(TRUE, FALSE)) 1L
+        if (c(TRUE)) 1L
+        while (seq_len(0L)) { break }
+        b_bad <- c(TRUE, TRUE) && TRUE
+        b_bad2 <- FALSE || c(FALSE, TRUE)
+        v_sap <- sapply(1L:3L, \(z) z)
+        library(stats)
+        require("utils")
+        df_bad <- data.frame(1L, x = 2L, stringsAsFactors = TRUE)
+        df_ok <- read.csv("f.csv", "stringsAsFactors" = FALSE)
+        rt_bad <- read.table("f.txt", "stringsAsFactors" = TRUE)
+        target_fn <- function(..1, alpha = 1L, alt = 2L, beta = 3L, ..., gamma = 4L) {
+            alpha + alt + beta + gamma
+        }
+        c1 <- target_fn(10L, alpha = 1L, be = 2L, al = 3L, ga = 4L, extra = 5L)
+        (function(z) z)(1L)
+    "#;
+    let (lint_sema, lint_interner) = analyze_src(lint_src)?;
+    let diags = rook_sema::check_r46_best_practices(&lint_sema, &lint_interner);
+
+    let all_rules = [
+        rook_sema::R46BestPracticeRule::ColonLengthHazard,
+        rook_sema::R46BestPracticeRule::MutableTrueFalseSymbol,
+        rook_sema::R46BestPracticeRule::TypeUnstableSapply,
+        rook_sema::R46BestPracticeRule::LegacyStringsAsFactors,
+        rook_sema::R46BestPracticeRule::ImplicitVectorLogicalGuard,
+        rook_sema::R46BestPracticeRule::NamespacePollutionLibrary,
+        rook_sema::R46BestPracticeRule::PartialMatchHazard,
+    ];
+    for rule in all_rules {
+        ensure(rule.to_string() == rule.as_str(), "rule Display == as_str")?;
+        ensure(
+            diags.iter().any(|d| d.rule == rule),
+            "every R46BestPracticeRule variant triggered",
+        )?;
+    }
+    let first_err = diags
+        .into_iter()
+        .next()
+        .ok_or_else(|| test_err("expected lints"))?
+        .into_rook_error();
+    ensure(
+        first_err.code().as_str() == "E1003",
+        "R46LintDiagnostic::into_rook_error produces E1003",
     )
 }

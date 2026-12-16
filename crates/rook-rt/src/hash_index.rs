@@ -724,6 +724,23 @@ pub fn dbl_any_duplicated(items: &[RDouble]) -> i32 {
     0
 }
 
+/// Computes deterministic 64-bit FNV-1a hash over an arbitrary byte slice.
+///
+/// # Arguments
+/// * `bytes` - Input byte slice.
+///
+/// # Returns
+/// 64-bit FNV-1a hash.
+#[inline]
+fn hash_bytes_fnv1a(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
 /// Computes deterministic 64-bit FNV-1a hash over UTF-8 string bytes.
 ///
 /// # Arguments
@@ -733,12 +750,7 @@ pub fn dbl_any_duplicated(items: &[RDouble]) -> i32 {
 /// 64-bit FNV-1a hash.
 #[inline]
 fn hash_str_fnv1a(s: &str) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in s.as_bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h
+    hash_bytes_fnv1a(s.as_bytes())
 }
 
 /// Borrowed open-addressed first-position table for `Character` (`&[Option<String>]`) slices.
@@ -982,5 +994,230 @@ pub fn tabulate_int(bins: &[RInteger], nbins: Option<usize>) -> Vec<RInteger> {
     counts
         .into_iter()
         .map(|c| RInteger::from_finite_i32(c).unwrap_or(RInteger::NA))
+        .collect()
+}
+
+/// Single-pass open-addressed group-index partitioner and `O(1)` hash-join index over canonical byte keys.
+///
+/// Powers `split`, `tapply`, `by`, `aggregate`, `ave`, and relational `merge` joins in `O(N + M)` average time.
+#[derive(Debug)]
+pub struct ByteKeyGroupTable<'a> {
+    /// Borrowed per-row canonical byte-key slice.
+    keys: &'a [Vec<u8>],
+    /// Open-addressed `1-based` group id slots (`0` denotes empty; `g + 1` denotes group `g`).
+    slots: Vec<usize>,
+    /// Power-of-two capacity bitmask (`slots.len() - 1`).
+    mask: usize,
+    /// Fibonacci right-shift (`64 - log2(cap)`).
+    shift: u32,
+    /// 0-based index of the first representative row for each discovered group `0..group_count()`.
+    pub first_rep_indices: Vec<usize>,
+    /// 0-based group id assigned to each input row `0..keys.len()`.
+    pub group_of_row: Vec<usize>,
+    /// Contiguous 0-based row-index buckets for each group `0..group_count()` in encounter order.
+    pub buckets: Vec<Vec<usize>>,
+}
+
+impl<'a> ByteKeyGroupTable<'a> {
+    /// Partitions `keys` into distinct equivalence groups in a single `O(N)` open-addressed pass.
+    ///
+    /// # Arguments
+    /// * `keys` - Per-row canonical byte-key slice.
+    ///
+    /// # Returns
+    /// Populated [`ByteKeyGroupTable`] with `first_rep_indices`, `group_of_row`, and `buckets`.
+    #[must_use]
+    pub fn partition(keys: &'a [Vec<u8>]) -> Self {
+        if keys.is_empty() {
+            return Self {
+                keys,
+                slots: Vec::new(),
+                mask: 0,
+                shift: 63,
+                first_rep_indices: Vec::new(),
+                group_of_row: Vec::new(),
+                buckets: Vec::new(),
+            };
+        }
+        let (cap, mask, shift) = open_table_geometry(keys.len());
+        let mut out = Self {
+            keys,
+            slots: vec![0; cap],
+            mask,
+            shift,
+            first_rep_indices: Vec::new(),
+            group_of_row: Vec::with_capacity(keys.len()),
+            buckets: Vec::new(),
+        };
+        for (row_idx, key) in keys.iter().enumerate() {
+            let h = hash_bytes_fnv1a(key);
+            let mut idx =
+                usize::try_from(h.wrapping_mul(FIBONACCI_MULT) >> shift).unwrap_or(0) & mask;
+            loop {
+                let gid1 = out.slots.get(idx).copied().unwrap_or(0);
+                if gid1 == 0 {
+                    let new_gid = out.buckets.len();
+                    let _ = out
+                        .slots
+                        .get_mut(idx)
+                        .map(|slot| *slot = new_gid.saturating_add(1));
+                    out.first_rep_indices.push(row_idx);
+                    out.group_of_row.push(new_gid);
+                    out.buckets.push(vec![row_idx]);
+                    break;
+                }
+                let gid0 = gid1.saturating_sub(1);
+                let is_match = out
+                    .first_rep_indices
+                    .get(gid0)
+                    .and_then(|&rep| keys.get(rep))
+                    .is_some_and(|rk| rk.as_slice() == key.as_slice());
+                if is_match {
+                    out.group_of_row.push(gid0);
+                    let _ = out.buckets.get_mut(gid0).map(|b| b.push(row_idx));
+                    break;
+                }
+                idx = idx.wrapping_add(1) & mask;
+            }
+        }
+        out
+    }
+
+    /// Returns the number of distinct groups discovered in `self`.
+    ///
+    /// # Returns
+    /// Group cardinality (`0` when `keys` was empty).
+    #[must_use]
+    pub const fn group_count(&self) -> usize {
+        self.buckets.len()
+    }
+
+    /// Probes the open-addressed table for `query`, returning its 0-based group id if present.
+    ///
+    /// # Arguments
+    /// * `query` - Probe byte-key slice.
+    ///
+    /// # Returns
+    /// `Some(group_id)` when matched, or `None` when absent.
+    #[must_use]
+    pub fn lookup_group(&self, query: &[u8]) -> Option<usize> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let h = hash_bytes_fnv1a(query);
+        let mut idx =
+            usize::try_from(h.wrapping_mul(FIBONACCI_MULT) >> self.shift).unwrap_or(0) & self.mask;
+        loop {
+            let gid1 = self.slots.get(idx).copied().unwrap_or(0);
+            if gid1 == 0 {
+                return None;
+            }
+            let gid0 = gid1.saturating_sub(1);
+            let is_match = self
+                .first_rep_indices
+                .get(gid0)
+                .and_then(|&rep| self.keys.get(rep))
+                .is_some_and(|rk| rk.as_slice() == query);
+            if is_match {
+                return Some(gid0);
+            }
+            idx = idx.wrapping_add(1) & self.mask;
+        }
+    }
+}
+
+/// Strongly-typed interval endpoint and clamping flags for R's `findInterval`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct IntervalSearchFlags {
+    /// When `true`, closes the outermost boundary (`[vec[m-1], vec[m]]` or `[vec[0], vec[1]]` under `left_open`).
+    pub rightmost_closed: bool,
+    /// When `true`, clamps indices `0 -> 1` and `m -> m - 1` (`1` when `m == 1`).
+    pub all_inside: bool,
+    /// When `true`, intervals are `(a, b]` (left-open, right-closed) instead of `[a, b)`.
+    pub left_open: bool,
+}
+
+/// Verifies that `breakpoints` contains no `NA`/`NaN` values and is sorted non-decreasingly.
+///
+/// # Arguments
+/// * `breakpoints` - Candidate breakpoint [`RDouble`] slice.
+///
+/// # Returns
+/// `true` iff every element is non-`NaN` and `breakpoints[i] <= breakpoints[i + 1]`.
+#[must_use]
+pub fn validate_non_decreasing_no_na(breakpoints: &[RDouble]) -> bool {
+    let mut prev: Option<f64> = None;
+    for &d in breakpoints {
+        if d.is_na_or_nan() {
+            return false;
+        }
+        let v = d.to_f64();
+        if let Some(p) = prev
+            && p > v
+        {
+            return false;
+        }
+        prev = Some(v);
+    }
+    true
+}
+
+/// Evaluates binary-search `findInterval(x, vec, rightmost.closed, all.inside, left.open)` in `O(|x| log |vec|)`.
+///
+/// # Arguments
+/// * `x` - Query [`RDouble`] slice (`NA`/`NaN` elements produce `RInteger::NA`).
+/// * `breakpoints` - Validated non-decreasing non-`NA` [`RDouble`] slice.
+/// * `flags` - [`IntervalSearchFlags`] controlling boundary closure and interior clamping.
+///
+/// # Returns
+/// Interval indices (`Vec<RInteger>`, `0..=breakpoints.len()`).
+#[must_use]
+pub fn find_interval_f64(
+    x: &[RDouble],
+    breakpoints: &[RDouble],
+    flags: IntervalSearchFlags,
+) -> Vec<RInteger> {
+    let m = breakpoints.len();
+    if m == 0 {
+        return x
+            .iter()
+            .map(|&d| {
+                if d.is_na_or_nan() {
+                    RInteger::NA
+                } else {
+                    RInteger::ZERO
+                }
+            })
+            .collect();
+    }
+    x.iter()
+        .map(|&d| {
+            if d.is_na_or_nan() {
+                return RInteger::NA;
+            }
+            let xv = d.to_f64();
+            let mut idx = if flags.left_open {
+                breakpoints.partition_point(|b| b.to_f64() < xv)
+            } else {
+                breakpoints.partition_point(|b| b.to_f64() <= xv)
+            };
+            if flags.rightmost_closed {
+                if flags.left_open {
+                    if idx == 0 && breakpoints.first().is_some_and(|b0| xv >= b0.to_f64()) {
+                        idx = 1;
+                    }
+                } else if idx == m && breakpoints.last().is_some_and(|bm| xv <= bm.to_f64()) {
+                    idx = m.saturating_sub(1);
+                }
+            }
+            if flags.all_inside {
+                if idx == 0 {
+                    idx = 1;
+                } else if idx == m && m >= 2 {
+                    idx = m.saturating_sub(1);
+                }
+            }
+            RInteger::from_finite_i32(i32::try_from(idx).unwrap_or(0)).unwrap_or(RInteger::NA)
+        })
         .collect()
 }

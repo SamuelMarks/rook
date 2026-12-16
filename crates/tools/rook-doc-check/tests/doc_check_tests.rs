@@ -595,3 +595,196 @@ fn wit_wat_mjs_and_dts_verifiers_cover_all_branches() -> RookResult<()> {
         "all .mjs and .d.ts violation branches covered",
     )
 }
+
+/// Exercises 100% of branches across `.h` (`CHeaderAstDoc`) and `share/library/*.R` (`RStdlibDoc`) verifiers.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn c_header_and_r_stdlib_verifiers_cover_all_branches() -> RookResult<()> {
+    ensure(
+        classify_path(Path::new("share/include/rook_ext.h")) == FileCheckKind::CHeaderAstDoc,
+        ".h classified as CHeaderAstDoc",
+    )?;
+    ensure(
+        classify_path(Path::new("share/library/stats/lm.R")) == FileCheckKind::RStdlibDoc,
+        "library/*.R classified as RStdlibDoc",
+    )?;
+
+    let valid_h = [
+        "/* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */",
+        "/** @file rook_ext.h Clean-room C23 extension header. */",
+        "#ifndef ROOK_EXT_H",
+        "#define ROOK_EXT_H",
+        "",
+        "extern \"C\" {",
+        "/** Opaque handle word. */",
+        "typedef unsigned long long rook_u64_t;",
+        "/**",
+        " * Generational FFI handle.",
+        " */",
+        "typedef struct rook_handle_t {",
+        "  /// 1-based arena slot.",
+        "  unsigned int slot;",
+        "  /** Generation counter. */",
+        "  unsigned int generation;",
+        "} rook_handle_t;",
+        "/** Status code. */",
+        "enum rook_status_t {",
+        "  /// Success.",
+        "  ROOK_OK = 0",
+        "};",
+        "/**",
+        " * Returns ABI version.",
+        " * @return ABI integer.",
+        " */",
+        "unsigned int rook_abi_version(void);",
+        "/**",
+        " * Resets context.",
+        " * @param ctx Context pointer.",
+        " */",
+        "void rook_ctx_reset(void *ctx);",
+        "/**",
+        " * Evaluates length.",
+        " * @param ctx Context pointer.",
+        " * @param val Value handle.",
+        " * @return Element count.",
+        " */",
+        "rook_u64_t rook_val_len(const void *ctx, rook_handle_t val);",
+        "int ROOK_GLOBAL_TAG;",
+        "}",
+        "#endif",
+    ]
+    .join("\n");
+    let mut h_ok = Vec::new();
+    check_file_content(
+        "rook_ext.h",
+        FileCheckKind::CHeaderAstDoc,
+        &valid_h,
+        &mut h_ok,
+    );
+    ensure(h_ok.is_empty(), "valid .h produces zero violations")?;
+
+    let invalid_h = [
+        "typedef int undoc_t;",
+        "struct BadStruct {",
+        "  int undoc_field;",
+        "};",
+        "int undoc_fn(int a);",
+        "/** Missing param & return tags. */",
+        "int partial_fn(int a, const char *b);",
+        "/** Void with no arg. */",
+        "void ok_empty_fn();",
+        "int unclosed_sig(",
+    ]
+    .join("\n");
+    let mut h_bad = Vec::new();
+    check_file_content(
+        "bad.h",
+        FileCheckKind::CHeaderAstDoc,
+        &invalid_h,
+        &mut h_bad,
+    );
+    ensure(h_bad.len() >= 7, "all .h violation branches covered")?;
+
+    let valid_r = [
+        "# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception",
+        "#' @module stats_core Clean-room R 4.6 statistical helpers.",
+        "# Internal helper comment",
+        "",
+        "PACKAGE_EPOCH <- 1L",
+        "#' Null-safe default helper.",
+        "#' @param x Candidate value.",
+        "#' @param fallback Fallback value.",
+        "#' @returns Non-null result.",
+        "coalesce_val <- function(x, fallback = 0L) {",
+        "  if (is.null(x)) fallback else x",
+        "}",
+        "#' Zero-arg version helper.",
+        "#' @returns Version string.",
+        "stdlib_ver <- function() {",
+        "  \"4.6.0\"",
+        "}",
+        "#' Formal S4 model class.",
+        "setClass(\"CleanModel\", slots = c(coef = \"numeric\"))",
+        "#' Formal S4 generic.",
+        "setGeneric(\"fitModel\", function(x) standardGeneric(\"fitModel\"))",
+        "#' Formal S4 method.",
+        "setMethod(\"fitModel\", \"CleanModel\", function(x) x)",
+    ]
+    .join("\n");
+    let mut r_ok = Vec::new();
+    check_file_content(
+        "share/library/stats.R",
+        FileCheckKind::RStdlibDoc,
+        &valid_r,
+        &mut r_ok,
+    );
+    ensure(r_ok.is_empty(), "valid stdlib .R produces zero violations")?;
+
+    let invalid_r = [
+        "undoc_fn <- function(a) {",
+        "  a",
+        "}",
+        "#' Missing param and returns tags.",
+        "bad_tags <- function(a, b = 1L) {",
+        "  a + b",
+        "}",
+        "setClass(\"UndocClass\", slots = c(x = \"numeric\"))",
+        "setGeneric(\"undocGen\", function(x) standardGeneric(\"undocGen\"))",
+        "setMethod(\"undocGen\", \"UndocClass\", function(x) x)",
+        "multi_fn <- function(",
+    ]
+    .join("\n");
+    let mut r_bad = Vec::new();
+    check_file_content(
+        "share/library/bad.R",
+        FileCheckKind::RStdlibDoc,
+        &invalid_r,
+        &mut r_bad,
+    );
+    ensure(r_bad.len() >= 7, "all stdlib .R violation branches covered")?;
+
+    // `.Rd` manual page verifier (`classify_path` + valid + missing tags + unbalanced braces)
+    ensure(
+        classify_path(Path::new("man/sum.Rd")) == FileCheckKind::RdDoc,
+        "Rd classify_path",
+    )?;
+    let valid_rd = concat!(
+        "% SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n",
+        "% extra comment {ignored}\n",
+        "\\name{demo}\n",
+        "\\title{Demo \\{escaped\\}}\n",
+        "\\description{Clean-room 100\\% verified.}\n",
+    );
+    let mut rd_clean_out = Vec::new();
+    check_file_content(
+        "man/demo.Rd",
+        FileCheckKind::RdDoc,
+        valid_rd,
+        &mut rd_clean_out,
+    );
+    ensure(
+        rd_clean_out.is_empty(),
+        "valid .Rd produces zero violations",
+    )?;
+
+    let mut rd_bad_underflow = Vec::new();
+    check_file_content(
+        "man/bad1.Rd",
+        FileCheckKind::RdDoc,
+        "} stray close",
+        &mut rd_bad_underflow,
+    );
+    ensure(
+        rd_bad_underflow.len() == 5,
+        "missing SPDX + 3 tags + brace underflow",
+    )?;
+
+    let mut rd_bad_unclosed = Vec::new();
+    check_file_content(
+        "man/bad2.Rd",
+        FileCheckKind::RdDoc,
+        "% SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n\\name{x}\n\\title{t}\n\\description{unclosed",
+        &mut rd_bad_unclosed,
+    );
+    ensure(rd_bad_unclosed.len() == 1, "unclosed brace in .Rd")
+}

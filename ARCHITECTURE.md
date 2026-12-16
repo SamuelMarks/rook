@@ -1,8 +1,9 @@
+<!-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception -->
 # Rook Compiler & Toolchain Architecture
 
-This document provides the comprehensive architectural blueprint for **Rook** (`rook`): its multi-stage compilation philosophy, 23-crate workspace dependency graph, foundational data structures, clean-room R scalar domains, frontend prescanner/parser/unparser internals, static semantic analyzer (including static frame-escape & self-recursion analysis), High-Level R IR (`HLRIR`) and optimization passes (including small-vector SROA), mid-level bufferized `RIR`, clean-room `rook-rt` runtime (radix `sort`/`order`, open-addressed hash `match`, `LapackBackend` + blocked `WY` factorizations, WebAssembly `SIMD128` `v128` microkernels, and `.RookCall` foreign C-ABI), `rook-eval` register VM (`FastExecStack`, unboxed `f64`/`i32` registers, `EnvArena`/`PromiseArena` mark-sweep GC, and portable `ROOKAOT\x02` `.rookb` bytecode bundles), MLIR/LLVM/WASM `rook-codegen` (`wasm_emit`, `wasm_lower`, `wasm_toolchain`, and `@ROOK_NATIVE_KERNELS` AOT dispatch), `rook-wasm` zero-copy browser/ESM C-ABI bridge, and `rook-driver` CLIs.
+This document provides the comprehensive architectural blueprint for **Rook** (`rook`): its multi-stage compilation philosophy, 24-crate workspace dependency graph, foundational data structures, clean-room R 4.6 scalar and temporal/encoding/probability domains, frontend prescanner/parser/unparser internals, static semantic analyzer (including `declare()` contracts, `--strict-r46` static lints, and static frame-escape & self-recursion analysis), High-Level R IR (`HLRIR`) and optimization passes (including small-vector SROA and loop accumulator promotion), mid-level bufferized `RIR`, clean-room `rook-rt` runtime (radix `sort`/`order`, open-addressed hash `match`, `LapackBackend` + complex/pivoted/sparse `dgCMatrix` factorizations, WebAssembly `SIMD128` `v128` microkernels, `ALTREP`, connections/CSV/RDS v3, headless `SVG`/`PDF`/`PNG`/`WasmCanvas` graphics devices, and `rook_ext.h` / `.RookCall` generational handle FFI), safe `rook-ext-sdk` Rust/C23 extension SDK, `rook-eval` register VM (`FastExecStack`, unboxed `f64`/`i32` registers, `EnvArena`/`PromiseArena` mark-sweep GC with weakrefs & finalizers, 11 bundled R 4.6 standard packages, complete S4 MOP & `ReferenceClasses`, `browser()` debugger, `Rprof` profiler, `.Rd` help engine, and portable `ROOKAOT\x02` `.rookb` bytecode bundles), MLIR/LLVM/WASM `rook-codegen` (`wasm_emit`, `wasm_lower`, `wasm_toolchain`, and `@ROOK_NATIVE_KERNELS` AOT dispatch), `rook-wasm` zero-copy browser/ESM C-ABI bridge, and `rook-driver` CLIs (`rook` & `rook-fc1`).
 
-Rook is a clean-room **R 4.x AOT/JIT compiler, static analyzer, high-level optimizer, register VM, and runtime** written in Rust (Edition 2024) under the **`Apache-2.0 WITH LLVM-exception`** license, taking direct architectural inspiration from [LLVM Flang (`f18`)](https://flang.llvm.org/).
+Rook is a clean-room **R 4.6 AOT/JIT compiler, static analyzer, high-level optimizer, register VM, runtime, package manager, and language server** written in Rust (Edition 2024) under the **`Apache-2.0 WITH LLVM-exception`** license, taking direct architectural inspiration from [LLVM Flang (`f18`)](https://flang.llvm.org/).
 
 ---
 
@@ -12,7 +13,7 @@ Rook is a clean-room **R 4.x AOT/JIT compiler, static analyzer, high-level optim
 2. [End-to-End Compilation Pipeline](#2-end-to-end-compilation-pipeline)
 3. [Workspace Crate Dependency Graph](#3-workspace-crate-dependency-graph)
 4. [Foundational Layer (`rook-error`, `rook-source`, `rook-core`)](#4-foundational-layer-rook-error-rook-source-rook-core)
-   - [4.1 `rook-error`: Unified Error Enum (`E0001`–`E0702`) & Multi-Span Renderer](#41-rook-error-unified-error-enum-e0001e0702--multi-span-renderer)
+   - [4.1 `rook-error`: Unified Error Enum (`E0001`–`E1604`) & Multi-Span Renderer](#41-rook-error-unified-error-enum-e0001e1604--multi-span-renderer)
    - [4.2 `rook-source`: Deterministic FNV-1a Interning & `O(log N)` Line Indexing](#42-rook-source-deterministic-fnv-1a-interning--olog-n-line-indexing)
    - [4.3 `rook-core`: Typed IDs, Clean-Room R Scalars, Pipeline Typestates, & COW `RefState`](#43-rook-core-typed-ids-clean-room-r-scalars-pipeline-typestates--cow-refstate)
 5. [Frontend Layer (`rook-lexer`, `rook-ast`, `rook-parser`, `rook-unparser`)](#5-frontend-layer-rook-lexer-rook-ast-rook-parser-rook-unparser)
@@ -23,7 +24,7 @@ Rook is a clean-room **R 4.x AOT/JIT compiler, static analyzer, high-level optim
 6. [Flat Arena Object Model Across Compiler Stages](#6-flat-arena-object-model-across-compiler-stages)
 7. [Semantic Analysis Layer (`rook-sema`)](#7-semantic-analysis-layer-rook-sema)
    - [7.1 `ScopeGraph` & R's Dual Variable/Callable Lookup](#71-scopegraph--rs-dual-variablecallable-lookup)
-   - [7.2 `ScopePurity` Classification & 12 `GuardedPrimitive`s](#72-scopepurity-classification--12-guardedprimitives)
+   - [7.2 `ScopePurity` Classification & 13 `GuardedPrimitive`s](#72-scopepurity-classification--13-guardedprimitives)
    - [7.3 Promise Strictness Analysis & `decide_promise_eval` Matrix](#73-promise-strictness-analysis--decide_promise_eval-matrix)
    - [7.4 5-Axis Monotone `RTypeLattice` & Alias-Sensitive COW Tracking](#74-5-axis-monotone-rtypelattice--alias-sensitive-cow-tracking)
    - [7.5 Zero-Leak `%rtmpN` Replacement Canonicalization](#75-zero-leak-rtmpn-replacement-canonicalization)
@@ -34,7 +35,7 @@ Rook is a clean-room **R 4.x AOT/JIT compiler, static analyzer, high-level optim
    - [8.4 High-Level Optimization Pipeline (`optimize_hlrir`) & Transformation Mechanics](#84-high-level-optimization-pipeline-optimize_hlrir--transformation-mechanics)
    - [8.5 Deterministic `.hlrir` Textual Assembly & Two-Pass Parser](#85-deterministic-hlrir-textual-assembly--two-pass-parser)
 9. [Clean-Room Verification & Quality Tooling (`crates/tools/*`)](#9-clean-room-verification--quality-tooling-cratestools)
-10. [Downstream Architecture: Bufferization, Runtime, Codegen, & Driver (Phases 7–10)](#10-downstream-architecture-bufferization-runtime-codegen--driver-phases-710)
+10. [Backend, Runtime, FFI Extension SDK, WASM, & Driver Architecture (Phases 7–14)](#10-backend-runtime-ffi-extension-sdk-wasm--driver-architecture-phases-714)
 11. [Cross-Cutting Invariants & Safety Guarantees](#11-cross-cutting-invariants--safety-guarantees)
 
 ---
@@ -48,37 +49,37 @@ Attempting to lower R ASTs directly into low-level LLVM IR mixes high-level sema
 | LLVM Flang (`f18`) Component | Rook Equivalent | Purpose & Key Design in Rook | Current Status |
 | :--- | :--- | :--- | :--- |
 | `AllSources` + `Prescanner` | [`rook-source`](crates/rook-source) + [`rook-lexer`](crates/rook-lexer) | Virtual/disk `SourceMap`, `O(log N)` `LineIndex`, deterministic FNV-1a interner, delimiter-stack context-sensitive scanner, lossless trivia | **Implemented (Workspace)** |
-| `Parser` + Parse Tree | [`rook-ast`](crates/rook-ast) + [`rook-parser`](crates/rook-parser) | Flat `AstArena` (zero recursive `Box<Expr>`), 18-tier Pratt parser, `brace_depth` dangling-`else`, R 4.1+ `\|>`/`_` & replacement validators, statement recovery | **Implemented (Workspace)** |
+| `Parser` + Parse Tree | [`rook-ast`](crates/rook-ast) + [`rook-parser`](crates/rook-parser) | Flat `AstArena` (zero recursive `Box<Expr>`), 18-tier Pratt parser, `brace_depth` dangling-`else`, R 4.1–4.6 `\|>`/`_` (`_$col`, `_@prop`, `_[i]`, `_[[i]]`) & replacement validators, statement recovery | **Implemented (Workspace)** |
 | `Unparser` (`unparse.cpp`) | [`rook-unparser`](crates/rook-unparser) | Byte-exact lossless reconstruction & minimal-parenthesis canonical formatter proving `parse(unparse(ast)) == ast` | **Implemented (Workspace)** |
-| `Semantics` | [`rook-sema`](crates/rook-sema) | `ScopeGraph`, dual `Variable`/`Callable` lookup, `ScopePurity`, `FrameEscapeClass` & `RecursionSummary`, 12 primitive guards, `DemandWalker` strictness, 5-axis `RTypeLattice`, `%rtmpN` replacement desugaring | **Implemented (Workspace)** |
-| `HLFIR` (High-Level FIR) | [`rook-hlrir`](crates/rook-hlrir) | Value-typed whole-vector SSA IR (29 ops), typestate `HlVerifier`, `.hlrir` round-trip assembly, elemental fusion, promise unboxing, small-vector SROA, COW elision, constant/fact folding | **Implemented (Workspace)** |
+| `Semantics` | [`rook-sema`](crates/rook-sema) | `ScopeGraph` (`908` `DEFAULT_BASE_SYMBOLS`), dual `Variable`/`Callable` lookup, `ScopePurity`, `FrameEscapeClass` & `RecursionSummary`, 13 primitive guards, `DemandWalker` strictness, `declare()` contracts, `--strict-r46` static analyzer, 5-axis `RTypeLattice`, `%rtmpN` replacement desugaring | **Implemented (Workspace)** |
+| `HLFIR` (High-Level FIR) | [`rook-hlrir`](crates/rook-hlrir) | Value-typed whole-vector SSA IR (29 ops), typestate `HlVerifier`, `.hlrir` round-trip assembly, elemental fusion, promise unboxing, loop accumulator promotion, small-vector SROA, COW elision, constant/fact folding | **Implemented (Workspace)** |
 | `FIR` (Fortran IR) | [`rook-rir`](crates/rook-rir) | Explicit `!rir.vec_box` / `!rir.sexp` / `!rir.seq_box` descriptors, bufferization, fast/slow loop versioning, retain/release elision | **Implemented (Workspace)** |
-| `flang-rt` | [`rook-rt`](crates/rook-rt) + [`rook-eval`](crates/rook-eval) | `#[repr(C)]` COW runtime, `FastExecStack` + unboxed `f64`/`i32` `FastRegOp` SROA, `EnvArena` mark-sweep GC (`EnvGenId`/`PromiseGenId`), IEEE-754 `u64` radix `sort`/`order`, open-addressed hash `match`, `LapackBackend` + blocked `WY` panels, `.RookCall` C-ABI | **Implemented (Workspace)** |
-| MLIR + LLVM Lowering | [`rook-codegen`](crates/rook-codegen) | Safe MLIR lowering (`linalg`, `scf`, `arith`, `math`, `vector`, `llvm`), `@ROOK_NATIVE_KERNELS` AOT `@rook_fn_*` SIMD dispatch, compact `c"..."` `@ROOK_BUNDLE` emission | **Implemented (Workspace)** |
-| `flang` / `flang -fc1` | [`rook-driver`](crates/rook-driver) | User-facing `rook` CLI (`build`, `build --portable` `.rookb`, `run`, `exec-bundle`, `check`, `fmt`, `repl`) and developer `rook-fc1` stage emitter | **Implemented (Workspace)** |
+| `flang-rt` + FFI SDK | [`rook-rt`](crates/rook-rt) + [`rook-ext-sdk`](crates/rook-ext-sdk) + [`rook-eval`](crates/rook-eval) | `#[repr(C)]` COW runtime, `FastExecStack` + unboxed `f64`/`i32` `FastRegOp` SROA, `EnvArena` mark-sweep GC (`EnvGenId`/`PromiseGenId`, weakrefs & finalizers), 11 bundled R 4.6 stdlib packages (`1,191` callables + `41` special forms), complete S4 MOP & `ReferenceClasses`, `ALTREP`, connections/CSV/RDS v3, `LapackBackend` + sparse `dgCMatrix`, `SVG`/`PDF`/`PNG`/`WasmCanvas` devices, `browser()`/`Rprof`/`.Rd` help, and `rook_ext.h` / `ExtContext` generational handle FFI | **Implemented (Workspace)** |
+| MLIR + LLVM + WASM Lowering | [`rook-codegen`](crates/rook-codegen) + [`rook-wasm`](crates/rook-wasm) | Safe MLIR lowering (`linalg`, `scf`, `arith`, `math`, `vector`, `llvm`), `@ROOK_NATIVE_KERNELS` AOT `@rook_fn_*` SIMD dispatch, compact `c"..."` `@ROOK_BUNDLE` emission, pure-Rust `.wasm`/`.wat` `SIMD128` + `Tail-Call` emitter, and zero-copy `Float64Array`/`Int32Array` browser/Node.js handle bridge | **Implemented (Workspace)** |
+| `flang` / `flang -fc1` | [`rook-driver`](crates/rook-driver) | User-facing `rook` CLI (`build`, `build --portable` `.rookb`, `run`, `exec-bundle`, `check [--strict-r46]`, `fmt`, `repl`, `pkg`, `build-shlib`, `lsp`, `doc`) and developer `rook-fc1` stage emitter | **Implemented (Workspace)** |
 | `lit` + `FileCheck` | [`rook-lit`](crates/tools/rook-lit) | Pure-Rust directive parser, `[[VAR:regex]]` capture engine, and `rayon` parallel sandboxed runner | **Implemented (Workspace)** |
 
-> **Workspace Boundary Note:** Root [`Cargo.toml`](Cargo.toml) defines **23 active workspace members** (15 compiler, runtime, evaluator, codegen, WebAssembly bridge, and driver crates under `crates/`, plus 8 verification, conformance, and differential benchmarking crates under `crates/tools/`).
+> **Workspace Boundary Note:** Root [`Cargo.toml`](Cargo.toml) defines **24 active workspace members** (16 compiler, runtime, FFI extension SDK, evaluator, codegen, WebAssembly bridge, and driver crates under `crates/`, plus 8 verification, conformance, and differential benchmarking crates under `crates/tools/`).
 
 ---
 
 ## 2. End-to-End Compilation Pipeline
 
-The diagram below traces R 4.x UTF-8 source text from ingestion through the implemented frontend, semantic analyzer, and high-level SSA optimizer (Phases 1–6), and onward into the downstream bufferization, codegen, and runtime stages (Phases 7–10).
+The diagram below traces R 4.6 UTF-8 source text from ingestion through the frontend, semantic analyzer, and high-level SSA optimizer (Phases 1–6), and onward into bufferization, native/WebAssembly codegen, runtime/FFI execution, and CLI/LSP tooling (Phases 7–14).
 
 ```mermaid
 flowchart TD
-    SourceInput["R 4.x UTF-8 Source Text"] --> SourceLayer
+    SourceInput["R 4.6 UTF-8 Source Text"] --> SourceLayer
 
-    subgraph ImplementedFrontend["Implemented Frontend & High-Level Optimizer (Phases 1-6)"]
+    subgraph ImplementedFrontend["Frontend, Semantic Analysis & High-Level Optimizer (Phases 1-6)"]
         SourceLayer["rook-source: SourceMap + O(log N) LineIndex + FNV-1a SymbolInterner"]
         LexerLayer["rook-lexer: Context-Sensitive Scanner + Delimiter Stack + Lossless Trivia"]
-        ParserLayer["rook-parser: 18-Tier Pratt Parser + Pipe/Target Validators + Recovery"]
+        ParserLayer["rook-parser: 18-Tier Pratt Parser + R 4.6 Pipe/Target Validators + Recovery"]
         AstLayer["rook-ast: Flat AstArena (28 ExprKinds, NonZeroU32 IDs)"]
         UnparserLayer["rook-unparser: Lossless & Minimal-Paren Canonical Unparser"]
-        SemaLayer["rook-sema: ScopeGraph + ScopePurity + DemandWalker + 5-Axis RTypeLattice"]
+        SemaLayer["rook-sema: ScopeGraph (908 Base Syms) + 13 Guards + declare() + --strict-r46 + 5-Axis Lattice"]
         HlrirLower["rook-hlrir::lower: Resolved SemaModule -> Unverified HlModule -> HlVerifier"]
-        HlrirOpt["rook-hlrir::passes: Fold -> Promise Inline -> Elemental Fusion -> Fold -> COW Elision"]
+        HlrirOpt["rook-hlrir::passes: Fold -> Promise Inline -> Elemental Fusion -> Accum/SROA -> COW Elision"]
         HlrirAsm["rook-hlrir::{printer, parser}: Deterministic .hlrir Textual Round-Trip"]
 
         SourceLayer --> LexerLayer
@@ -92,47 +93,51 @@ flowchart TD
         HlrirOpt <--> HlrirAsm
     end
 
-    ErrorCore["rook-error: Unified RookError (24 Variants, E0001-E0702) + Multi-Span Renderer"]
-    CoreTypes["rook-core: 14 Typed IDs + Clean-Room R Scalars + StageTagged + COW RefState"]
+    ErrorCore["rook-error: Unified RookError (78 DiagnosticCodes, E0001-E1604) + Multi-Span Renderer"]
+    CoreTypes["rook-core: 30 Typed & Generational IDs + R 4.6 Scalars/Temporal/Encoding + COW RefState"]
 
-    ErrorCore -.->|"Uniform RookResult across all stages"| ImplementedFrontend
-    CoreTypes -.->|"Shared domain types across all stages"| ImplementedFrontend
+    ErrorCore -.->|"Uniform RookResult across all 24 crates"| ImplementedFrontend
+    CoreTypes -.->|"Shared domain types across all 24 crates"| ImplementedFrontend
 
-    subgraph DownstreamBackend["Downstream Backend, Runtime & Driver (Phases 7-10)"]
-        RirLayer["rook-rir (Phase 7): Bufferization + !rir.vec_box + Fast/Slow Loop Versioning"]
-        CodegenLayer["rook-codegen (Phase 9): MLIR (linalg/scf/arith/math/vector/llvm) -> LLVM AOT & ORC JIT"]
-        RuntimeLayer["rook-rt (Phase 8): #[repr(C)] Sexp/VecHeader + COW Refcounting + Unwind-Safe Conditions + BLAS"]
-        DriverLayer["rook-driver (Phase 10): rook CLI (build/run/check/fmt/repl) & rook-fc1"]
+    subgraph DownstreamBackend["Backend, Runtime, Extension SDK, WASM & Driver (Phases 7-14)"]
+        RirLayer["rook-rir: Bufferization + !rir.vec_box + Fast/Slow Loop Versioning + COW Retain/Release"]
+        CodegenLayer["rook-codegen: MLIR/LLVM AOT (@ROOK_NATIVE_KERNELS) + MSVC PE/COFF + Pure-Rust .wasm/.wat"]
+        RuntimeLayer["rook-rt + rook-ext-sdk: #[repr(C)] Sexp/ALTREP + Radix/Hash + LAPACK/Sparse + Graphics + rook_ext.h"]
+        EvalWasmLayer["rook-eval + rook-wasm: FastExecStack VM + 11 R 4.6 Std Packages + S4 + Debugger/Profiler + Browser SDK"]
+        DriverLayer["rook-driver: rook CLI (build/run/check/fmt/repl/pkg/build-shlib/lsp/doc) & rook-fc1"]
 
         RirLayer --> CodegenLayer
         CodegenLayer --> RuntimeLayer
+        RuntimeLayer --> EvalWasmLayer
         DriverLayer -.->|"Orchestrates full pipeline"| RirLayer
+        DriverLayer -.->|"Drives VM, Package Manager & LSP"| EvalWasmLayer
     end
 
-    HlrirOpt -.->|"Phase 7 bufferization"| RirLayer
+    HlrirOpt -->|"Bufferization & SROA"| RirLayer
 ```
 
 ---
 
 ## 3. Workspace Crate Dependency Graph
 
-Rook maintains a minimal, strictly acyclic dependency graph audited by [`deny.toml`](deny.toml):
+Rook maintains a minimal, strictly acyclic dependency graph across all **24 workspace crates**, audited mechanically by [`deny.toml`](deny.toml):
 
-1. **Near-Zero External Footprint in Compiler Crates**: Across all 9 compiler crates (`rook-error` through `rook-hlrir`), the **only** external crate dependency is `derive_more` (with `default-features = false`, `features = ["std", "display", "error", "from"]`) inside `rook-error`. Every crate from `rook-source` upward relies strictly on lower workspace crates and Rust `std`.
-2. **Parser Decoupling for Middle-End Crates**: Neither `rook-sema` nor `rook-hlrir` depends on `rook-parser` in `[dependencies]`; both operate directly on `rook-ast` (`AstModule` / `AstArena`), allowing programmatic AST builders, deserializers, or alternative frontends to feed semantics and IR lowering directly. (`rook-parser` appears only in `[dev-dependencies]` for integration tests.)
-3. **Permissive-Only Tooling Dependencies**: Tooling crates use only audited permissive crates (`syn`, `serde_json`, `rayon`, `regex`)—all restricted to `default-features = false` with minimal feature sets.
+1. **Near-Zero External Footprint in Frontend & IR Crates**: Across all 10 frontend and IR crates (`rook-error` through `rook-rir`), the **only** external crate dependency is `derive_more` (with `default-features = false`, `features = ["std", "display", "error", "from"]`) inside `rook-error`. Runtime and backend crates add only audited permissive leaf crates (`itoa`, `zmij`, `rayon`, `regex`).
+2. **Parser Decoupling for Middle-End Crates**: Neither `rook-sema`, `rook-hlrir`, nor `rook-rir` depends on `rook-parser` in `[dependencies]`; they operate directly on `rook-ast` (`AstModule` / `AstArena`), allowing programmatic AST builders, deserializers, or alternative frontends to feed semantics and IR lowering directly. (`rook-parser` appears only in `[dev-dependencies]` for integration tests.)
+3. **Permissive-Only External Dependencies**: All external crates across runtime and tooling (`derive_more`, `itoa`, `zmij`, `syn`, `serde_json`, `rayon`, `regex`) are strictly permissive (`MIT` / `Apache-2.0`) and restricted to minimal feature sets.
 
 ```mermaid
 flowchart LR
     subgraph External["Permissive External Crates (deny.toml Allowlist)"]
         DeriveMore["derive_more (std, display, error, from)"]
+        ItoaZmij["itoa + zmij"]
         Syn["syn (full, parsing)"]
         SerdeJson["serde_json (std)"]
         Rayon["rayon"]
         Regex["regex (std, perf)"]
     end
 
-    subgraph Compiler["Workspace Compiler Crates (crates/)"]
+    subgraph Compiler["Compiler, Runtime, SDK, WASM & Driver Crates (crates/)"]
         RookError["rook-error"]
         RookSource["rook-source"]
         RookCore["rook-core"]
@@ -142,9 +147,16 @@ flowchart LR
         RookUnparser["rook-unparser"]
         RookSema["rook-sema"]
         RookHlrir["rook-hlrir"]
+        RookRir["rook-rir"]
+        RookRt["rook-rt"]
+        RookExtSdk["rook-ext-sdk"]
+        RookCodegen["rook-codegen"]
+        RookEval["rook-eval"]
+        RookWasm["rook-wasm"]
+        RookDriver["rook-driver (rook + rook-fc1)"]
     end
 
-    subgraph Tooling["Verification & Tooling Crates (crates/tools/)"]
+    subgraph Tooling["Verification & Benchmarking Crates (crates/tools/)"]
         DocCheck["rook-doc-check"]
         CovCheck["rook-cov-check"]
         Quality["rook-quality (bin + lib)"]
@@ -152,17 +164,27 @@ flowchart LR
         Harvest["rook-cran-harvest"]
         Oracle["rook-oracle"]
         SpecGen["rook-spec-gen"]
+        Bench["rook-bench (bin + lib)"]
     end
 
     DeriveMore --> RookError
-    RookError --> RookSource
-    RookSource --> RookCore
-    RookCore --> RookLexer
-    RookLexer --> RookAst
-    RookAst --> RookParser
-    RookParser --> RookUnparser
-    RookAst --> RookSema
-    RookSema --> RookHlrir
+    RookError --> RookSource --> RookCore --> RookLexer --> RookAst
+    RookAst --> RookParser --> RookUnparser
+    RookAst --> RookSema --> RookHlrir --> RookRir
+    RookCore --> RookRt
+    ItoaZmij --> RookRt
+    Rayon --> RookRt
+    Regex --> RookRt
+    RookRt --> RookExtSdk
+    RookRir --> RookCodegen
+    RookRt --> RookCodegen
+    RookRir --> RookEval
+    RookRt --> RookEval
+    RookEval --> RookWasm
+    RookCodegen --> RookWasm
+    RookCodegen --> RookDriver
+    RookEval --> RookDriver
+    RookExtSdk --> RookDriver
 
     RookError --> DocCheck
     Syn --> DocCheck
@@ -170,13 +192,14 @@ flowchart LR
     SerdeJson --> CovCheck
     DocCheck --> Quality
     CovCheck --> Quality
-    RookError --> Quality
     RookError --> Lit
     Rayon --> Lit
     Regex --> Lit
     RookError --> Harvest
     RookError --> Oracle
     RookError --> SpecGen
+    RookDriver --> Bench
+    Lit --> Bench
 ```
 
 *(Direct transitive edges to lower layers—such as `rook-hlrir` importing `rook-ast`, `rook-core`, `rook-source`, and `rook-error`—are omitted for diagram readability; all edges strictly point upward along the topological order.)*
@@ -185,9 +208,9 @@ flowchart LR
 
 ## 4. Foundational Layer (`rook-error`, `rook-source`, `rook-core`)
 
-### 4.1 `rook-error`: Unified Error Enum (`E0001`–`E0702`) & Multi-Span Renderer
+### 4.1 `rook-error`: Unified Error Enum (`E0001`–`E1604`) & Multi-Span Renderer
 
-Rook bans `anyhow`, `thiserror`, `eyre`, `color-eyre`, `snafu`, and `failure` workspace-wide in [`deny.toml`](deny.toml). Every library, tool, and test returns `pub type RookResult<T> = core::result::Result<T, RookError>;`.
+Rook bans `anyhow`, `thiserror`, `eyre`, `color-eyre`, `snafu`, and `failure` workspace-wide in [`deny.toml`](deny.toml). Every library, tool, and test across all 24 crates returns `pub type RookResult<T> = core::result::Result<T, RookError>;`.
 
 - **Coordinate Primitives (`crates/rook-error/src/span_types.rs`)**:
   - `FileId(NonZeroU32)`, `LineNumber(NonZeroU32)`, `ColumnNumber(NonZeroU32)` make `0` unrepresentable at the type level (1-based coordinates with 4-byte `Option<T>` niche optimization).
@@ -196,7 +219,7 @@ Rook bans `anyhow`, `thiserror`, `eyre`, `color-eyre`, `snafu`, and `failure` wo
   - `SpanLabel { span, message, is_primary }` encodes primary (`^`) and secondary (`~`) diagnostic underlines.
   - Housing coordinate primitives in `rook-error` (re-exported by `rook-source` and `rook-core`) eliminates circular dependencies between error payloads and `SourceMap`.
 
-- **Complete 24-Variant `RookError` & `DiagnosticCode` Taxonomy (`code.rs`, `lib.rs`)**:
+- **Complete 78-Variant `RookError` & `DiagnosticCode` Taxonomy (`code.rs`, `lib.rs`)**:
 
 | Code | `DiagnosticCode` | `RookError` Variant | Subsystem | Labels / Remediation Hint |
 | :---: | :--- | :--- | :--- | :--- |
@@ -220,15 +243,64 @@ Rook bans `anyhow`, `thiserror`, `eyre`, `color-eyre`, `snafu`, and `failure` wo
 | `E0300` | `SemaResolutionError` | `Sema { message, span }` | Semantics | Primary `"here"` |
 | `E0400` | `IrVerificationFailed` | `Ir { stage, message, span }` | IR (`HLRIR`/`RIR`) | Optional Primary `"originated here"` |
 | `E0500` | `CodegenError` | `Codegen { message }` | Codegen | — |
+| `E0501` | `AotBundleCorrupt` | `AotBundleCorrupt { reason }` | AOT `.rookb` Bundle | Magic / tag / FNV-1a64 integrity remediation |
+| `E0502` | `NativeKernelAbiMismatch` | `NativeKernelAbi { symbol, reason }` | AOT Native Kernels | `@rook_fn_*` signature validation |
 | `E0600` | `RuntimeError` | `Runtime { message, span }` | Runtime | Optional Primary `"originated here"` |
+| `E0601` | `RecursionDepthExceeded` | `RecursionDepthExceeded { limit, span }` | Runtime / VM | Optional Primary + `options(expressions=...)` hint |
+| `E0602` | `LapackBackendFailure` | `LapackBackend { routine, info, detail }` | Linear Algebra | Fortran `INFO` singular / convergence hint |
 | `E0700` | `ToolQualityGateFailed` | `ToolQualityGate { tool, message }` | Tooling | — |
 | `E0701` | `LitDirectiveError` | `LitDirective { path, line, message }` | `rook-lit` | — |
 | `E0702` | `LitCheckFailed` | `LitCheckFailure { path, message }` | `rook-lit` | — |
+| `E0703` | `BenchmarkCliUsage` | `BenchmarkCliUsage { message }` | `rook-bench` | CLI flag / Markdown marker hint |
+| `E0704` | `BenchmarkJsonParse` | `BenchmarkJsonParse { context, message }` | `rook-bench` | `hyperfine` JSON validation |
+| `E0705` | `BenchmarkProcessFailed` | `BenchmarkProcessFailed { binary, exit_code, stderr }` | `rook-bench` | Subprocess status diagnostic |
+| `E0706` | `BenchmarkParityMismatch` | `BenchmarkParityMismatch { workload_path, details }` | `rook-bench` | Differential `stdout` diff vs GNU R |
 | `E0801` | `MsvcToolchainNotFound` | `MsvcToolchainNotFound { searched_locations, reason }` | Windows / MSVC | Actionable VS Build Tools / `--clang-bin` hint |
 | `E0802` | `WindowsSdkIncomplete` | `WindowsSdkIncomplete { component, detail }` | Windows SDK / UCRT | Actionable Windows 10/11 SDK installer hint |
 | `E0803` | `UnsupportedTargetSpec` | `UnsupportedTargetSpec { flag, value, supported }` | Target / CLI | Lists supported triples, CPUs, and CRT modes |
 | `E0804` | `PeLinkerFailed` | `PeLinkerFailed { linker, exit_code, stderr }` | PE/COFF Linker | Actionable `lld-link` / `link.exe` remediation |
 | `E0805` | `PgoWorkflowFailed` | `PgoWorkflowFailed { stage, detail }` | LLVM PGO | `llvm-tools-preview` / `.profraw` hint |
+| `E0901` | `WasmToolchainNotFound` | `WasmToolchainNotFound { searched_locations, reason }` | WebAssembly | `WASI_SDK_PATH` / `ROOK_CLANG` / `--wasm-linker pure` hint |
+| `E0902` | `WasiSdkIncomplete` | `WasiSdkIncomplete { component, detail }` | WASI SDK | Sysroot `crt1` / `libc` remediation |
+| `E0903` | `WasmLinkerFailed` | `WasmLinkerFailed { linker, exit_code, stderr }` | WASM Linker | `wasm-ld` / `clang` diagnostic |
+| `E0904` | `WasmOptFailed` | `WasmOptFailed { binary, exit_code, stderr }` | Binaryen | `wasm-opt` flag / `--wasm-opt none` hint |
+| `E0905` | `WasmModuleInvalid` | `WasmModuleInvalid { section, reason }` | `wasm_emit` | Pure-Rust `.wasm` structural validator |
+| `E0906` | `WasmMemoryLimitExceeded` | `WasmMemoryLimitExceeded { requested_bytes, max_bytes }` | `rook-wasm` | 32-bit `<= 4 GiB` linear-memory cap |
+| `E0907` | `WasmInvalidHandle` | `WasmInvalidHandle { kind, raw_handle, reason }` | `rook-wasm` | Generational handle ABA / null detection |
+| `E0908` | `WasmUnsupportedOperation` | `WasmUnsupportedOperation { operation, detail }` | Freestanding WASM | Pure-Rust / `MemoryVfs` alternative hint |
+| `E0909` | `WasmRuntimeExecFailed` | `WasmRuntimeExecFailed { runtime, exit_code, stderr }` | WASM Host Runner | `wasmtime` / Node.js V8 trap diagnostic |
+| `E0910` | `WitContractViolation` | `WitContractViolation { artifact, message }` | WIT / TS SDK | `rook.wit` / `rook.d.ts` parity check |
+| `E1001` | `PipeExtractionInvalid` | `PipeExtractionInvalid { reason, span }` | R 4.6 Syntax | Primary `span` + `_$col`/`_@prop`/`_[i]`/`_[[i]]` hint |
+| `E1002` | `DeclareConstraintMismatch` | `DeclareConstraintMismatch { target, detail, span }` | R 4.6 `declare()` | Optional Primary `span` + contract mismatch |
+| `E1003` | `StrictR46AntiPattern` | `StrictR46AntiPattern { rule, message, span }` | `--strict-r46` Linter | Primary `span` + R 4.6 best-practice fix |
+| `E1004` | `TailcallNonCallable` | `TailcallNonCallable { actual_type, span }` | R 4.6 `Tailcall()` | Optional Primary `span` |
+| `E1101` | `DataFrameRowLengthMismatch` | `DataFrameRowLengthMismatch { expected_rows, column, actual_rows }` | `data.frame` | Column recycling / row-length hint |
+| `E1102` | `TemporalParseInvalid` | `TemporalParseInvalid { domain, input }` | `Date` / `POSIXt` | ISO-8601 / `format=` specifier hint |
+| `E1103` | `EncodingConversionFailed` | `EncodingConversionFailed { from_enc, to_enc, detail }` | Text / `iconv` | `sub=` replacement strategy hint |
+| `E1104` | `RegexPatternInvalid` | `RegexPatternInvalid { engine, pattern, reason }` | Regex (`ERE`/`PCRE`) | Pattern syntax / `fixed = TRUE` hint |
+| `E1201` | `InvalidRngSeedState` | `InvalidRngSeedState { reason }` | PRNG | `set.seed()` / `RNGkind()` remediation |
+| `E1202` | `DistributionDomainError` | `DistributionDomainError { distribution, detail }` | `stats` Distributions | Parameter domain constraint |
+| `E1203` | `OptimizerNonConvergence` | `OptimizerNonConvergence { method, iterations, detail }` | Numerical / `optim` | Iteration / tolerance control hint |
+| `E1204` | `SingularModelMatrix` | `SingularModelMatrix { model, rank, columns }` | `lm` / `glm` | Collinearity / `singular.ok` hint |
+| `E1301` | `ConnectionClosedOrInvalid` | `ConnectionClosedOrInvalid { raw_handle, reason }` | Connections I/O | Generational `ConnectionId` lifecycle hint |
+| `E1302` | `ConnectionModeViolation` | `ConnectionModeViolation { operation, mode }` | Connections I/O | Open mode (`"r"`, `"w"`, `"rb"`) hint |
+| `E1303` | `CsvMalformedRecord` | `CsvMalformedRecord { line, detail }` | Tabular / CSV | Quote / `fill = TRUE` remediation |
+| `E1304` | `RdsFormatCorrupt` | `RdsFormatCorrupt { offset, reason }` | `RDS` / `RData` | Stream integrity diagnostic |
+| `E1305` | `RdsUnsupportedVersion` | `RdsUnsupportedVersion { version }` | `RDS` / `RData` | Supported RDS versions (`2`, `3`) |
+| `E1401` | `PackageNotFound` | `PackageNotFound { package }` | Package Loader | `.libPaths()` / `rook pkg install` hint |
+| `E1402` | `NamespaceExportMissing` | `NamespaceExportMissing { package, symbol }` | `NAMESPACE` / `use()` | `getNamespaceExports()` hint |
+| `E1403` | `NamespaceCycleDetected` | `NamespaceCycleDetected { cycle_path }` | `NAMESPACE` | Import cycle chain |
+| `E1404` | `NamespaceSealedMutation` | `NamespaceSealedMutation { target }` | Sealed `NAMESPACE` | `lockEnvironment` / `lockBinding` rule |
+| `E1405` | `FfiStaleOrInvalidHandle` | `FfiStaleOrInvalidHandle { raw_handle, reason }` | `rook_ext.h` FFI | `FfiPinScopeId` lifetime remediation |
+| `E1406` | `DynLibLoadFailed` | `DynLibLoadFailed { library, detail }` | `dyn.load` / SHLIB | `rook build-shlib` / `Rook_init_<pkg>` hint |
+| `E1501` | `NoActiveGraphicsDevice` | `NoActiveGraphicsDevice { operation }` | Graphics Devices | `svg()` / `pdf()` / `png()` activation hint |
+| `E1502` | `GraphicsViewportInvalid` | `GraphicsViewportInvalid { detail }` | Base / `grid` Graphics | Finite coordinate / viewport bounds hint |
+| `E1503` | `SparseDimensionMismatch` | `SparseDimensionMismatch { detail }` | Sparse `dgCMatrix` | CSC `p`/`i`/`x`/`Dim` invariant |
+| `E1504` | `ParallelWorkerFault` | `ParallelWorkerFault { worker_id, message }` | `parallel` | Worker exception summary |
+| `E1601` | `DebuggerCommandInvalid` | `DebuggerCommandInvalid { command }` | `browser()` Debugger | Lists `n`, `s`, `f`, `c`, `Q`, `where` |
+| `E1602` | `ProfilerAlreadyActive` | `ProfilerAlreadyActive { detail }` | `Rprof` Profiler | `Rprof(NULL)` stop hint |
+| `E1603` | `RdSyntaxInvalid` | `RdSyntaxInvalid { source_name, line, reason }` | `.Rd` / `rook doc` | Macro brace balancing diagnostic |
+| `E1604` | `LspProtocolError` | `LspProtocolError { message }` | `rook lsp` | `Content-Length` / `JSON-RPC` 2.0 hint |
 
 - **Pure-Rust Multi-Span Renderer (`render.rs`)**: `RookError::render(&dyn SourceProvider)` formats `error[E0XXX]: <message>`, resolves every `SpanLabel` through `SourceProvider::resolve_line(file, start)`, computes UTF-8 character underline width clamped to the line end (`^` for primary, `~` for secondary, minimum width 1), appends `= help: <hint>` when present, and degrades cleanly to `--> file#<id>:start..end (<msg>)` when using `EmptySourceProvider`.
 - **Panic-Free Assertion Helper**: `rook_error::ensure(condition, message)` returns `Err(RookError::ToolQualityGate { tool: "ensure", .. })` when false, letting tests and invariants stay 100% panic-free.
@@ -241,14 +313,17 @@ Rook bans `anyhow`, `thiserror`, `eyre`, `color-eyre`, `snafu`, and `failure` wo
 
 ### 4.3 `rook-core`: Typed IDs, Clean-Room R Scalars, Pipeline Typestates, & COW `RefState`
 
-#### 14 Strongly-Typed Entity IDs & Array Geometry (`ids.rs`)
-Eliminating primitive obsession, `define_entity_id!` generates 14 distinct `NonZeroU32` newtypes with uniform `MIN`, `from_raw`, `from_zero_index`, `zero_index`, `raw`, and `Display`:
+#### 30 Strongly-Typed & Generational Entity IDs, Array Geometry, & R 4.6 Domain Wrappers (`ids.rs`)
+Eliminating primitive obsession, `define_entity_id!` and `define_generational_id!` generate **30 distinct strongly-typed handles** (`27` 1-based `NonZeroU32` entity newtypes + `3` ABA-immune `#[repr(C)]` `(slot: NonZeroU32, generation: NonZeroU32)` handles):
 
-- **AST Handles**: `ExprId` (`expr#N`), `StmtId` (`stmt#N`), `PatId` (`pat#N`), `ParamId` (`param#N`), `ArgId` (`arg#N`)
-- **Semantic Handles**: `ScopeId` (`scope#N`), `BindingId` (`bind#N`)
-- **IR Handles**: `SsaValId` (`val#N`), `InstId` (`inst#N`), `BlockId` (`bb#N`), `RegionId` (`reg#N`), `FuncId` (`fn#N`)
-- **Runtime Handles**: `EnvId` (`env#N`), `PromiseId` (`prom#N`)
-- **Array Dimensions**: `Rank(u8)` validated against `MAX_ARRAY_RANK = 64` (`SCALAR = 0`, `VECTOR = 1`, `MATRIX = 2`) and `DimExtent(u64)` supporting R's 64-bit long vectors with overflow-checked `checked_product`.
+- **AST Handles (`5`)**: `ExprId` (`expr#N`), `StmtId` (`stmt#N`), `PatId` (`pat#N`), `ParamId` (`param#N`), `ArgId` (`arg#N`)
+- **Semantic Handles (`2`)**: `ScopeId` (`scope#N`), `BindingId` (`bind#N`)
+- **IR Handles (`5`)**: `SsaValId` (`val#N`), `InstId` (`inst#N`), `BlockId` (`bb#N`), `RegionId` (`reg#N`), `FuncId` (`fn#N`)
+- **Runtime, Namespace & Package Handles (`5`)**: `EnvId` (`env#N`), `PromiseId` (`prom#N`), `NamespaceId` (`ns#N`), `PackageId` (`pkg#N`), `ExportTableId` (`exp#N`)
+- **`ALTREP`, Graphics & Introspection Handles (`10`)**: `AltRepClassId` (`altcls#N`), `AltRepInstanceId` (`altvec#N`), `GraphicsDeviceId` (`dev#N`), `DisplayListNodeId` (`grob#N`), `ActiveBindingId` (`actbind#N`), `WeakRefId` (`wref#N`), `FinalizerId` (`fin#N`), `SrcRefId` (`srcref#N`), `BreakpointId` (`bp#N`), `ProfileSampleId` (`prof#N`)
+- **Generational I/O & `rook_ext.h` FFI Handles (`3`)**: `ConnectionId` (`conn#S@G`, paired with phantom-typed `TypedConn<ReadOnly | WriteOnly | ReadWrite | Closed>`), `FfiHandleId` (`ffih#S@G`), and `FfiPinScopeId` (`ffiscope#S@G`)
+- **Array Dimensions & Target Width**: `Rank(u8)` validated against `MAX_ARRAY_RANK = 64` (`SCALAR = 0`, `VECTOR = 1`, `MATRIX = 2`), `DimExtent(u64)` supporting R's 64-bit long vectors (`> 2^31 - 1` elements) with overflow-checked `checked_product`, and `PointerWidth` (`Bits32` / `Bits64`) for `wasm32` vs 64-bit layout verification.
+- **R 4.6 Temporal, Encoding & Probability Wrappers**: `EncodingTag` (`Utf8`, `Latin1`, `Bytes`, `Native`), `EpochDays(f64)`, `EpochSeconds(f64)`, `TimeUnit` (`Secs`, `Mins`, `Hours`, `Days`, `Weeks`), `TimeZoneId`, `Probability`, `ProbScale` (`Linear` / `Log`), and `TailSide` (`Lower` / `Upper`).
 
 #### Clean-Room R Scalar Domains (`scalars.rs`)
 
@@ -385,7 +460,7 @@ Both `rook-parser` and `rook-unparser` share the single authoritative **18-tier 
 | **1** | unary `?`, binary `?` | Prefix / Binary Left | `2` | `3` | Help operator; propagates `allow_eq_assign` |
 
 - **Block-Aware Dangling-`else` Rule (`cursor.rs`, `expr.rs`)**: `parse_block_expr` tracks `brace_depth`. After parsing an `if` `then_branch`, `has_else_ahead()` accepts an immediate `else`, rejects across newlines when `brace_depth == 0` (matching R's top-level statement termination), and skips contiguous `TokenKind::Newline` tokens (never `;`) when `brace_depth > 0`.
-- **Native Pipe (`|>`) & `_` Placeholder Validation (`validate.rs`)**: `validate_pipe_rhs` enforces: (1) RHS is unparenthesized, (2) RHS is `ExprKind::Call`, (3) any `_` appears only as a direct argument with an `Ident` or `String` label (never unnamed `f(_)`), and (4) at most one `_` occurs per pipe RHS. Valid placeholder `ExprId`s are registered in `valid_placeholders`; after every statement, `check_unconsumed_placeholders` rejects any stray or nested `_` (e.g., `x |> f(a = _ + 1)`).
+- **Native Pipe (`|>`) & R 4.3–4.6 `_` Placeholder / Extraction Chain Validation (`validate.rs`)**: `validate_pipe_rhs` enforces: (1) RHS is unparenthesized; (2) RHS is either a call (`ExprKind::Call`, where at most one `_` appears as a direct argument—named `x |> f(a = _)` or positional) **or** an R 4.3–4.6 extraction chain rooted directly at `_` composed solely of `$`, `@`, `[`, and `[[` steps (`x |> _$col`, `x |> _@prop`, `x |> _[1L, ]`, `x |> _[[1L]]`, `x |> _$items[[1L]]`); and (3) invalid or unrooted chains raise `RookError::PipeExtractionInvalid` (`E1001`). Valid placeholder `ExprId`s are registered in `valid_placeholders`; after every statement, `check_unconsumed_placeholders` rejects any stray or nested arithmetic placeholder (e.g., `x |> f(a = _ + 1)`).
 - **Recursive Replacement Target Validation (`validate.rs`)**: Standard assignments verify `is_valid_replacement_target` recursively across `Ident`, `String`, `Namespace`, `Ellipsis`, `DotDotN`, `Member` (`$`/`@`), `Subset` (`[`/`[[`), and `Call` whose callee is in `{Ident, String, Namespace, Member}` and whose first argument is present and recursively a valid target (e.g., `names(x)[1] <- "a"`). `:=` bypasses target restriction for `data.table`/`rlang` NSE.
 - **Strict vs. Recovering Parse Modes (`lib.rs`, `cursor.rs`)**: `parse_source` returns the first `RookError`; `parse_source_recovering` records per-statement errors and calls `synchronize_top_level()` (advancing across balanced delimiters to the next depth-0 `;`, `Newline`, or `Eof` and resetting `brace_depth = 0`) to collect all diagnostics in `ParseOutcome { module, errors }`.
 
@@ -490,8 +565,8 @@ flowchart TD
     Unresolved["Unresolved AstModule"] --> Builder["SemaBuilder (rook-sema)"]
 
     subgraph ScopeAnalysis["1. Lexical Scope Graph & Dual Lookup"]
-        BasePkg["BasePackage Scope (164 base builtins)"]
-        PkgImports["PackageImport Scopes (optional imports)"]
+        BasePkg["BasePackage Scope (908 DEFAULT_BASE_SYMBOLS)"]
+        PkgImports["PackageImport Scopes (use() & NAMESPACE imports)"]
         GlobalEnv["GlobalEnv Scope"]
         FnBlock["Function / Block / ForLoop Scopes"]
         DualLookup["SymbolLookup::Variable vs SymbolLookup::Callable"]
@@ -502,9 +577,10 @@ flowchart TD
         FnBlock --> SuperAssign
     end
 
-    subgraph PurityAndGuards["2. Scope Purity & Primitive Shadowing Guards"]
+    subgraph PurityAndGuards["2. Scope Purity, 13 Guards & --strict-r46 Lints"]
         Purity["ScopePurity Lattice: ClosedWellBehaved -> ReadsFrameOnly -> DynamicNseEscape"]
-        Guards["12 GuardedPrimitives: ProvenUnshadowed / RequiresRuntimeEpochGuard / StaticallyShadowed"]
+        Guards["13 GuardedPrimitives (+ - * / [ [[ : for if c sum length %|%): ProvenUnshadowed / Epoch / Shadowed"]
+        StrictR46["check_r46_best_practices: R46BestPracticeRule (E1003)"]
     end
 
     subgraph Strictness["3. Promise Strictness & Effects"]
@@ -517,8 +593,8 @@ flowchart TD
         Purity --> PromiseDecision
     end
 
-    subgraph LatticeAndDesugar["4. 5-Axis Product Lattice & Replacement Canonicalizer"]
-        Lattice["RTypeLattice: (RDataType, ShapeState, NaState, ObjectState, CowState)"]
+    subgraph LatticeAndDesugar["4. 5-Axis Product Lattice, declare() & Replacement Canonicalizer"]
+        Lattice["RTypeLattice: (RDataType, ShapeState, NaState, ObjectState, CowState) + declare() Refinement"]
         AliasCow["Flow-Sensitive Alias Degradation (b <- a marks both MaybeShared)"]
         Replace["CanonicalReplacement: Nested LHS -> Ordered Getter/Setter Steps (%rtmpN)"]
     end
@@ -538,13 +614,13 @@ flowchart TD
 
 R uses **mode-aware lookup** in call position: after `c <- 42L`, calling `c(1L, 2L)` skips the non-function integer binding `c` and resolves `base::c`. `rook-sema::scope` models this natively:
 
-- **Scope Chain**: `BasePackage` (pre-populated with **164** `DEFAULT_BASE_SYMBOLS` as `BindingCategory::CallableKnown`) → optional `PackageImport { package }` scopes → `GlobalEnv` → `Function { expr }` / `Block { expr, frame_scope }` / `ForLoop { expr, frame_scope, loop_var }`. `Block` and `ForLoop` share variable storage with their `owning_frame` (`GlobalEnv` or enclosing `Function`), matching R's function-scoped variable semantics.
+- **Scope Chain**: `BasePackage` (pre-populated with **`908`** `DEFAULT_BASE_SYMBOLS` across bundled R 4.6 base/stdlib callables as `BindingCategory::CallableKnown`) → optional `PackageImport { package }` scopes (`library()` / R 4.4–4.6 `use(pkg, include.only = ...)`) → `GlobalEnv` → `Function { expr }` / `Block { expr, frame_scope }` / `ForLoop { expr, frame_scope, loop_var }`. `Block` and `ForLoop` share variable storage with their `owning_frame` (`GlobalEnv` or enclosing `Function`), matching R's function-scoped variable semantics.
 - **Dual Lookup (`resolve_symbol`)**:
   - `SymbolLookup::Variable`: stops at the first matching binding (`SymbolResolution::Exact(BindingId)`).
   - `SymbolLookup::Callable`: skips `BindingCategory::NonCallableKnown` bindings, returning `Exact`, `CallableAfterSkipping { callable, skipped_non_functions }`, `DynamicCallableWithFallback { dynamic_candidate, outer_callable, skipped_non_functions }`, or `UnboundDynamic(SymbolId)`.
 - **Closures & Super-Assignment (`<<-`, `->>`)**: Crossing `ScopeKind::Function` boundaries marks non-builtin bindings `is_captured = true` and populates `captured_upvalues`. `resolve_super_assign` starts at the parent of `owning_frame_of(from_scope)` (skipping `BasePackage`/`PackageImport`), mutating the nearest enclosing binding (`is_mutated_by_super_assign = true`, clearing `known_lambda_scope`) or creating a `GlobalVar` in `GlobalEnv` (`created_in_global = true`).
 
-### 7.2 `ScopePurity` Classification & 12 `GuardedPrimitive`s
+### 7.2 `ScopePurity` Classification & 13 `GuardedPrimitive`s
 
 Every scope is classified on the monotone 3-level `ScopePurity` lattice (`purity.rs`):
 
@@ -554,12 +630,14 @@ Every scope is classified on the monotone 3-level `ScopePurity` lattice (`purity
 | **`ReadsFrameOnly`** | `true` | Calls `FrameMetadataReader` (`match.call`, `missing`, `sys.call`, `sys.nframe`) or `substitute(formal_param)` on a single formal parameter of the enclosing function | Local bindings stay in SSA while preserving read-only `expr_hint` promise metadata. |
 | **`DynamicNseEscape`** | `false` | Calls `DynamicNse` builtins (`eval`, `evalq`, `assign`, `get`, `mget`, `rm`, `remove`, `attach`, `detach`, `environment`, `sys.frame`, `sys.frames`, `sys.parent`, `sys.function`, `parent.frame`, `local`, `do.call`, `bquote`), general `substitute(...)`, or unresolved/indirect dynamic calls (propagates outward from `Block`/`ForLoop` and direct calls to known lambdas) | Materializes a first-class heap `!hlrir.env` (`hlrir.env.alloc` / `load` / `store`). |
 
-In parallel, `FrameEscapeClass` (`StackDisciplined`, `CapturedByInnerClosure`, `EscapesViaNseOrEnvReflect`) and `RecursionSummary` (`has_direct_self_call`, `has_tail_self_call`) in `purity.rs` / `analyzer.rs` identify closures whose lexical frames never escape via inner closures, `<<-`, `environment()`/`sys.frame()` reflection, or unevaluated returned promises—enabling zero-`EnvSlot` stack allocation (`FastExecStack` + `FastRegOp::SelfCall` / `TailSelfCall`) and direct recursive `HlOp::Call { callee: HlCallee::Direct(func_id) }` lowering.
+In parallel, `FrameEscapeClass` (`StackDisciplined`, `CapturedByInnerClosure`, `EscapesViaNseOrEnvReflect`) and `RecursionSummary` (`has_direct_self_call`, `has_tail_self_call`) in `purity.rs` / `analyzer.rs` identify closures whose lexical frames never escape via inner closures, `<<-`, `environment()`/`sys.frame()` reflection, or unevaluated returned promises—enabling zero-`EnvSlot` stack allocation (`FastExecStack` + `FastRegOp::SelfCall` / `TailSelfCall`), explicit R 4.6 `Tailcall(fn, ...)` constant-stack lowering, and direct recursive `HlOp::Call { callee: HlCallee::Direct(func_id) }` lowering.
 
-`GuardedPrimitive::ALL` tracks **12 performance-critical base primitives** (`+`, `-`, `*`, `/`, `[`, `[[`, `:`, `for`, `if`, `c`, `sum`, `length`) with three guard states:
+`GuardedPrimitive::ALL` tracks **13 performance-critical base primitives** (`+`, `-`, `*`, `/`, `[`, `[[`, `:`, `for`, `if`, `c`, `sum`, `length`, and R 4.4–4.6 null-coalescing `%|%`) with three guard states:
 - `ProvenUnshadowed`: no callable/unknown shadowing binding and no enclosing `DynamicNseEscape` scope (non-callable bindings like `c <- 42L` are safely skipped!).
 - `RequiresRuntimeEpochGuard`: an `UnknownDynamic` binding (e.g., a formal parameter named `+`) or enclosing `DynamicNseEscape` scope exists.
 - `StaticallyShadowed(BindingId)`: shadowed by a statically known callable in a non-base scope.
+
+Additionally, `rook-sema` supports R 4.4–4.6 **`declare(...)` compiler contracts** (`type(...)`, `shape(...)`, `no_na(...)`, `pure()`) that refine `RTypeLattice` facts (`E1002` on static/runtime mismatch) and **`check_r46_best_practices`** (`rook check --strict-r46`, `E1003`) flagging `T`/`F` boolean aliases, `1:length(x)` empty-vector hazards, `sapply` without `vapply` return prototypes, `class(x) == "..."` string equality instead of `inherits()`, and non-scalar `&&`/`||` operands.
 
 ### 7.3 Promise Strictness Analysis & `decide_promise_eval` Matrix
 
@@ -759,6 +837,8 @@ flowchart LR
      - `Subassign`: if `base` is in `unique_vals` with `use_count == 1`, upgrades to `in_place = true` and marks result `UniqueOwned`.
      - `Elemental`: if `in_place_input` is `None` and an input `inputs[k]` is in `unique_vals` with zero uses outside the elemental, sets `in_place_input = Some(k)` (enabling in-place buffer reuse) and marks result `UniqueOwned`.
      - `ScfFor`: if `iter_args[i]` is `UniqueOwned` with `use_count == 1`, promotes body loop-carried block parameter `i + 1` to `UniqueOwned`, recurses into the loop body (turning inner `subassign` into `in_place = true`), and promotes `ScfFor` result `i` to `UniqueOwned` when the yielded value remains `UniqueOwned`.
+5. **Scalar Loop Accumulator Promotion & Small-Vector SROA (`promote_scalar_loop_accumulators`, `scalarize_small_vectors` / `scalarize_small_vectors_in_module`)** *(verified by [`tests/lit/hlrir/04_scalar_loop_accumulator_promotion.hlrir`](tests/lit/hlrir/04_scalar_loop_accumulator_promotion.hlrir))*:
+   - Refines scalar `iter_args` / `init_args` lattice facts across `ScfFor` and `ScfWhile` loops (`Scalar` + `GuaranteedNoNa` + `GuaranteedUnclassed`), and replaces non-escaping small constant-length `c(...)` vectors (`<= 8` elements) and constant-index `[` / `[<-` / unrolled `1:K` inner loops directly with unboxed scalar SSA values prior to `RIR` bufferization.
 
 ### 8.5 Deterministic `.hlrir` Textual Assembly & Two-Pass Parser
 
@@ -768,52 +848,53 @@ flowchart LR
 
 ## 9. Clean-Room Verification & Quality Tooling (`crates/tools/*`)
 
-Rook enforces clean-room legality, 100% AST documentation coverage, 100% branch coverage, and LLVM-style `FileCheck` conformance mechanically via 7 pure-Rust crates under `crates/tools/`:
+Rook enforces clean-room legality, 100% AST & source documentation coverage, 100.00% Rust & V8 branch coverage, differential GNU R 4.x benchmarking, and LLVM-style `FileCheck` conformance mechanically via **8 pure-Rust crates** under `crates/tools/`:
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant Dev as Developer / CI
     participant Qual as rook-quality (CLI)
-    participant Doc as rook-doc-check (syn AST)
+    participant Doc as rook-doc-check (syn AST + .h/.Rd/.R/.wit/.mjs)
     participant Cargo as Cargo (fmt / deny / clippy / doc)
     participant Cov as llvm-cov + rook-cov-check
     participant Lit as rook-lit (FileCheck + rayon)
     participant CleanRoom as Clean-Room Producers (cran-harvest / spec-gen / oracle)
 
     Note over CleanRoom,Lit: Offline Test Synthesis & Permissive Ingestion (Zero GPL)
-    CleanRoom->>Lit: Emit Apache-2.0 WITH LLVM-exception .R & .hlrir tests (+ third_party/NOTICE)
+    CleanRoom->>Lit: Emit Apache-2.0 WITH LLVM-exception .R & IR tests (37 .spec cards + third_party/NOTICE)
 
     Note over Dev,Cov: 6-Gate Local & CI Verification (cargo run -p rook-quality -- check-all)
     Dev->>Qual: Invoke check-all [workspace_root]
-    Qual->>Doc: Gate 1: Verify line-1 SPDX & 100% AST doc coverage
-    Doc-->>Qual: Checked file count (or ToolQualityGate violations)
+    Qual->>Doc: Gate 1: Verify line-1 SPDX & 100% doc coverage across 623 files
+    Doc-->>Qual: Checked file count (623 files, 0 violations)
     Qual->>Cargo: Gate 2: cargo fmt --all -- --check
     Qual->>Cargo: Gate 3: cargo deny check licenses bans sources
     Qual->>Cargo: Gate 4: cargo clippy --workspace --all-targets --all-features -- -D warnings
     Qual->>Cargo: Gate 5: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --quiet
-    Qual->>Cov: Gate 6: cargo +nightly llvm-cov --workspace --doctests --branch --json
-    Cov->>Lit: Execute 85 crate tests, 153 conformance suites, & 3 .hlrir FileCheck suites
+    Qual->>Cov: Gate 6: cargo +nightly llvm-cov --workspace --all-features --doctests --branch --json
+    Cov->>Lit: Execute 368 crate tests across 70 suites + 282 conformance & IR FileCheck suites
     Lit-->>Cov: All tests pass (100% offline, zero GNU R dependency)
-    Cov-->>Qual: Assert covered == count (100.00% fn / line / region / branch)
+    Cov-->>Qual: Assert covered == count (12,052/12,052 fns; 25,638/25,638 branches = 100.00%)
     Qual-->>Dev: Exit 0 (rook-quality ok) or fail-fast RookError (Exit 1)
 ```
 
 | Tool Crate | Targets | Internal Architecture & Guarantees |
 | :--- | :---: | :--- |
-| **`rook-quality`** | **Bin + Lib** | Fail-fast 6-gate runner using dependency-injected `StepExecutor` (`OsStepExecutor` in production, `StubExecutor` in tests), achieving 100% branch coverage even across `src/main.rs`. |
-| **`rook-doc-check`** | Lib | Sorted recursive directory walk via hexagonal `DocFs` (`StdDocFs`) skipping `.git`/`target`; rejects leading UTF-8 BOMs (`\u{FEFF}`) and enforces line-1 SPDX headers on `.rs`, `.toml`, `.R`, `.hlrir`, `.rir`, `.spec`; parses `.rs` via `syn::parse_file` requiring `//!`, `///` on all modules/types/variants/fields/traits/consts/statics/callables, `# Arguments` with backticked parameter names, and `# Returns` + `# Errors` on non-`#[test]` `Result`/`RookResult` callables. |
-| **`rook-cov-check`** | Lib | Parses `data[0].totals` from `cargo +nightly llvm-cov --workspace --all-features --doctests --branch --json`; rejects zero-function builds and enforces exact `covered == count` (`0` missed) on `functions`, `lines`, `regions`, and `branches`. |
+| **`rook-quality`** | **Bin + Lib** | Fail-fast 6-gate runner (`check-all [workspace_root]`) + Node/V8 JS coverage gate (`check-v8-cov <v8_cov_dir>`) using dependency-injected `StepExecutor` (`OsStepExecutor` in production, `StubExecutor` in tests), achieving 100% branch coverage including `src/main.rs`. |
+| **`rook-doc-check`** | Lib | Sorted recursive directory walk via hexagonal `DocFs` (`StdDocFs`) skipping `.git`/`target`; rejects leading UTF-8 BOMs (`\u{FEFF}`) and enforces line-1 SPDX headers across `.rs`, `.toml`, `.R`, `.Rd`, `.h`, `.hlrir`, `.rir`, `.spec`, `.wit`, `.wat`, `.mjs`, and `.d.ts` (`623` workspace files); parses `.rs` via `syn::parse_file` requiring `//!`, `///` on all items, `# Arguments` with backticked parameter names, and `# Returns` + `# Errors` on non-`#[test]` `Result`/`RookResult` callables, plus Doxygen `@param`/`@return` on C headers (`.h`), `\arguments`/`\value` on `.Rd` pages, and `#'` docblocks on bundled `.R` packages. |
+| **`rook-cov-check`** | Lib | Parses `data[0].totals` from `cargo +nightly llvm-cov --workspace --all-features --doctests --branch --json` **and** `NODE_V8_COVERAGE` JSON profiles (`verify_v8_coverage_dir`) for [`share/wasm/`](share/wasm) `.mjs` scripts; rejects zero-function builds and enforces exact `covered == count` (`0` missed) across every metric. |
 | **`rook-lit`** | Lib | Pure-Rust cross-platform `InternalCrossPlatform` runner (`&&` chaining, quoted Windows paths with spaces & backslashes, token-level `%rook_fc1`/`%rook`/`%s`/`%t` expansion, built-ins, CRLF->LF normalization) + `ExternalShell` mode, `[[VAR:regex]]` captures, and `rayon` parallel sandboxing across Linux, macOS, and Windows MSVC. |
-| **`rook-cran-harvest`** | Lib | Debian Control Format `DESCRIPTION` parser hard-blocking any license string containing `GPL` (including `LGPL`/`AGPL`), `GFDL`, or `\|` (dual-license expressions); accepts solely `MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `CC0-1.0`; extracts `tree-sitter-r` corpora & base-R `testthat` assertions (filtering out `.Call`/`.C`/`.External`/`::`/`library`); idempotently updates [`third_party/NOTICE`](third_party/NOTICE). |
+| **`rook-cran-harvest`** | Lib | Debian Control Format `DESCRIPTION` parser hard-blocking any license string containing `GPL` (including `LGPL`/`AGPL`), `GFDL`, or `\|` (dual-license expressions); accepts solely `MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `CC0-1.0`; extracts `tree-sitter-r` corpora & base-R `testthat` assertions; idempotently updates [`third_party/NOTICE`](third_party/NOTICE). |
 | **`rook-oracle`** | Lib | Deterministic `SplitMix64` R expression synthesizer + pluggable `OracleBackend` (`RscriptOracle` invokes `Rscript --vanilla -e ...` offline only during test authoring); freezes black-box `(typeof, dput)` or error observations into standalone `Apache-2.0 WITH LLVM-exception` `.R` `rook-lit` tests so CI never requires GNU R. |
-| **`rook-spec-gen`** | Lib | Validates Room-1 `.spec` cards (`id`, `domain` in `1..=12`, `title`, `contract`, `case = name \| expr => expected`, e.g. [`specs/domain_03/na_real_payload.spec`](specs/domain_03/na_real_payload.spec)) and synthesizes deterministic `rook-lit` `.R` test files. |
+| **`rook-spec-gen`** | Lib | Validates all **37** Room-1 `.spec` cards (`id`, `domain` in `1..=26`, `title`, `contract`, `case = name \| expr => expected`, e.g. [`specs/domain_03/na_real_payload.spec`](specs/domain_03/na_real_payload.spec) through [`specs/domain_26/`](specs/domain_26)) and synthesizes deterministic `rook-lit` `.R` conformance suites. |
+| **`rook-bench`** | **Bin + Lib** | Executes all **22** clean-room R benchmark workloads (`01`–`07` in [`benches/`](benches) + `08`–`22` in [`benches/sustained/`](benches/sustained)), verifies `-O0` vs `-O3` fusion/range/COW/SIMD invariants (`run-all`), runs differential `hyperfine` + Peak RSS parity benchmarks against GNU R `4.x` (`compare`), orchestrates LLVM PGO training (`pgo-train`), and aggregates 7-target GitHub Release matrices (`release-run`, `release-report`). |
 
 ---
 
-## 10. Downstream Architecture: Bufferization, Runtime, Codegen, & Driver (Phases 7–10)
+## 10. Backend, Runtime, FFI Extension SDK, WASM, & Driver Architecture (Phases 7–14)
 
-The diagram below depicts the downstream compilation and execution architecture extending `Verified<HlModule>` (`rook-hlrir`) through mid-level bufferization (`rook-rir`, Phase 7), clean-room runtime (`rook-rt`, Phase 8), MLIR/LLVM codegen (`rook-codegen`, Phase 9), and user/developer CLI drivers (`rook-driver`, Phase 10).
+The diagram below depicts the complete backend compilation and runtime architecture extending `Verified<HlModule>` (`rook-hlrir`) through mid-level bufferization (`rook-rir`), clean-room runtime & C23/Rust extension SDK (`rook-rt`, `rook-ext-sdk`), full R 4.6 register VM & standard library (`rook-eval`), MLIR/LLVM/WASM codegen (`rook-codegen`, `rook-wasm`), and user/developer CLI & LSP drivers (`rook-driver`).
 
 ```mermaid
 flowchart TD
@@ -869,7 +950,9 @@ flowchart TD
   - **Hexagonal `LapackBackend` & Blocked `WY` Factorizations (`rook-rt::linalg`, `rook-eval::arrays`)**: Binds Apple `Accelerate` `CLAPACK` (`dgetrf_`, `dgetrs_`, `dgecon_`, `dpotrf_`, `dgeqrf_`, `dorgqr_`, `dsyevd_`, `dgesdd_` with automatic `dgesvd_` convergence fallback) and configurable `ExternalLapackProvider` (`OpenBLAS` / `oneMKL`), backed by `NB = 64` `DGEMM`-accelerated pure-Rust blocked LU, Cholesky, Compact-`WY` Householder `QR`, and Golub-Kahan `SVD` panels plus lazy compact `"qr"` S3 objects (`qr` only computes `dgeqrf` until `qr.Q` is requested).
   - **Portable `ROOKAOT\x02` `.rookb` Bundles & Clean-Room `.RookCall` C-ABI (`bundle.rs`, `bundle_plan.rs`, `ffi_bridge.rs`)**: String-pool-deduplicated, `ULEB128`/`SLEB128`-compressed bytecode bundles (`1.1–4.0 KiB`, embedding pre-compiled `CompiledClosurePlan`s and FNV-1a64 integrity hashes) alongside a clean-room `#[repr(C)]` foreign extension bridge (`rook_ffi_len`, `rook_ffi_dbl_ptr`, `rook_ffi_int_ptr`, `rook_ffi_alloc_dbl`, `rook_ffi_alloc_int`, `rook_ffi_set_error` — zero C `longjmp`).
 - **Phase 9 (`rook-codegen`)** (`crates/rook-codegen/`): Lowers fast paths to MLIR (`linalg`/`scf`/`arith`/`math`/`vector`) and LLVM IR (`-O0`..`-O3`) with `no_na`-versioned `<4 x double>` / `<8 x double>` SIMD loops, compact `c"..."` `@ROOK_BUNDLE` string literals, and a `#[repr(C)]` `@ROOK_NATIVE_KERNELS` table (`NativeKernelDescriptor`, `KernelId`, `NativeKernelSig`) wired into `rook_driver_exec_bundle_with_kernels_c` so compiled `@rook_fn_*` machine-code kernels execute directly when `BaseGuardEpoch` and `S3DispatchEpoch` hold.
-- **Phase 10 (`rook-driver` & `rook-bench`)**: Exposes the user-facing `rook` CLI (`build`, `build --portable <in.R> -o <out.rookb>`, `run <in.R|in.rookb>`, `exec-bundle`, `check`, `fmt`, `repl`, `--target`, `--target-cpu`, `--msvc-crt`, `--version`), developer `rook-fc1` stage emitter, and `rook-bench compare` (with `--enforce-o3-monotonicity`, `--max-rss-mib`, and `--require-faster-than-r` regression gates).
+- **Phase 10–14 (`rook-driver`, `rook-ext-sdk`, `rook-eval` Full R 4.6 Toolchain, & `rook-bench`)**:
+  - **CLI & Developer Tooling (`rook-driver`)**: Exposes `rook build`, `rook build --portable` (`.rookb`), `rook run`, `rook exec-bundle`, `rook check [--strict-r46]`, `rook fmt`, parser-aware multi-line `rook repl` (`TtyLinePort`, `.Renviron`/`.Rprofile`/`.First`/`.Last`/`.Last.value`, persistent `.rook_history`, `Ctrl-R`, context-sensitive `Tab` completion), `rook pkg <build|install|check|lock>` (`.rookpkg` archives & `rook.lock`), `rook build-shlib` (`rook_ext.h` C23/C++/Fortran shared objects), `rook lsp [--strict-r46]` (`JSON-RPC` 2.0 Language Server over `stdio`), and `rook doc <pkg_or_file.R>` (`.Rd` + Markdown generator enforcing 100% `@param`/`@returns` coverage).
+  - **Expanded R 4.6 Runtime & Diagnostics (`rook-rt` & `rook-eval`)**: Provides COW `data.frame`s (`CompactAuto` row names) & hash/radix `merge`, proleptic Gregorian `Date`/`POSIXct`/`POSIXlt`/`difftime`, multi-engine regex (`fixed`, `PosixExtended`, `PCRE` lookaround/backreferences) + `EncodingTag`/`iconv`/UCA collation, deterministic PRNGs + all 20 `d/p/q/r` distributions + `fft`/`optim`/`lm`/`glm`/`htest`, connections/CSV/RDS v3, 11 bundled R 4.6 standard packages (`base`, `methods`, `stats`, `utils`, `grDevices`, `graphics`, `grid`, `datasets`, `parallel`, `tools`, `compiler`), `ALTREP`/active & locked bindings/weakrefs/64-bit long vectors, complete S4 MOP & `ReferenceClasses`, `mclapply`/`parLapply` with `L'Ecuyer-CMRG` streams, complex/pivoted `LAPACK` & sparse `dgCMatrix` Cholesky, headless `SVG`/`PDF`/`PNG`/`WasmCanvas` graphics devices, interactive step debugger (`browser`, `debug`, `trace`, `traceback`, `recover`), CPU/allocation/COW profiler (`Rprof`, `summaryRprof`, `Rprofmem`, `tracemem`), and pure-Rust `.Rd` help/example engine (`?`, `??`, `help`, `help.search`, `apropos`, `find`, `args`, `example`, `Rd2txt`, `Rd2HTML`).
 
 ### 10.1 Windows `MSVC` Backend, `CallingConvAbi` Matrix, Fused `rook_driver.dll` AOT, & Cache-Blocked `DGEMM`
 
@@ -917,5 +1000,5 @@ Rook treats WebAssembly as a first-class compilation and execution target across
 1. **Zero Panicking Paths**: Even internal compiler invariant violations return structured `RookError` values rather than panicking. Workspace lints in [`Cargo.toml`](Cargo.toml) deny `unwrap_used`, `expect_used`, `panic`, `panic_in_result_fn`, `unwrap_in_result`, `unreachable`, `todo`, `unimplemented`, `indexing_slicing`, `as_conversions`, lossy casts, `arithmetic_side_effects`, and `wildcard_enum_match_arm` across both library and test targets.
 2. **Bit-Exact Deterministic Compilation**: Fixed-seed FNV-1a interning (`rook-source`), sorted directory traversal (`rook-doc-check`, `rook-lit`), portable `SplitMix64` fuzzing (`rook-unparser`, `rook-oracle`), explicit IEEE-754 bit serialization (`rook-ast`, `rook-hlrir`), and cross-arch `NA_real_` precedence normalization (`rook-core`) ensure byte-identical compilation artifacts and diagnostics across operating systems and CPU architectures.
 3. **Bounded Memory & Stack Safety**: Configurable arena caps (`AstArena::with_max_nodes`, `SourceMap::with_limits`, `SymbolInterner::with_buckets_and_limit`) and explicit iterative worklists (e.g., `DemandWalker` in `rook-sema`) protect against hostile inputs and stack overflows.
-4. **Audited `unsafe` Surface**: Pure compiler frontend/IR/tooling crates (`rook-error` through `rook-rir` and `crates/tools/*`) contain **zero `unsafe` code**. Narrow, audited `unsafe` blocks are restricted exclusively to `#[repr(C)]` C-ABI / `CBLAS` / `LAPACK` / `@rook_fn_*` FFI boundaries in `rook-rt`, `rook-eval`, `rook-codegen`, and `rook-driver`, with mandatory `# Safety` docs, `// SAFETY:` comments, and `unsafe_op_in_unsafe_fn = "deny"`.
+4. **Audited `unsafe` Surface**: Pure compiler frontend/IR/tooling crates (`rook-error` through `rook-rir` and `crates/tools/*`) contain **zero `unsafe` code**. Narrow, audited `unsafe` blocks are restricted exclusively to `#[repr(C)]` C-ABI / `rook_ext.h` / `CBLAS` / `LAPACK` / `@rook_fn_*` / WebAssembly linear-memory FFI boundaries in `rook-rt`, `rook-ext-sdk`, `rook-eval`, `rook-codegen`, `rook-wasm`, and `rook-driver`, with mandatory `# Safety` docs, `// SAFETY:` comments, and `unsafe_op_in_unsafe_fn = "deny"`.
 5. **Mechanical Clean-Room & Operational Interlocks**: `deny.toml` enforces permissive-only dependencies and bans alternative error crates; `rook-doc-check` enforces line-1 SPDX headers and 100% AST documentation; `rook-cov-check` enforces exact 100.00% function/line/region/branch coverage; and `.git/hooks/pre-push` blocks accidental `git push` commands locally.

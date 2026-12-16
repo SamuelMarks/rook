@@ -585,11 +585,14 @@ fn check_definite_init(
         | RVal::MissingArg
         | RVal::Atomic(_)
         | RVal::CompactSeq(..)
+        | RVal::AltRep(_)
         | RVal::List(_)
         | RVal::Closure(_)
         | RVal::Builtin(_)
         | RVal::Env(_)
-        | RVal::S4(_) => {}
+        | RVal::S4(_)
+        | RVal::ExternalPtr(_)
+        | RVal::WeakRef(_) => {}
     }
 }
 

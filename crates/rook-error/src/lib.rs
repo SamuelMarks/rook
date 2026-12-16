@@ -513,6 +513,283 @@ pub enum RookError {
         /// Detailed violation summary.
         message: String,
     },
+
+    /// R 4.3-4.6 native pipe (`|>`) RHS extraction chain was malformed.
+    #[display("invalid R 4.6 pipe extraction chain: {reason}")]
+    PipeExtractionInvalid {
+        /// Explanation of why the RHS extraction chain is invalid.
+        reason: String,
+        /// Primary source span on the offending pipe RHS.
+        span: Span,
+    },
+
+    /// Static or runtime `declare(...)` constraint was violated.
+    #[display("declare() constraint violation on '{target}': {detail}")]
+    DeclareConstraintMismatch {
+        /// Bound symbol or declaration clause name.
+        target: String,
+        /// Detailed mismatch between declared and observed type/shape/`no_na` property.
+        detail: String,
+        /// Optional source span of the declaration or call site.
+        span: Option<Span>,
+    },
+
+    /// R 4.6 best-practice static analyzer (`rook check --strict-r46`) flagged an anti-pattern.
+    #[display("R 4.6 best-practice violation [{rule}]: {message}")]
+    StrictR46AntiPattern {
+        /// Canonical R 4.6 lint rule identifier.
+        rule: &'static str,
+        /// Actionable explanation of the detected anti-pattern.
+        message: String,
+        /// Primary source span of the offending construct.
+        span: Span,
+    },
+
+    /// `Tailcall(FUN, ...)` was invoked with a non-callable target.
+    #[display("Tailcall() target is not a function (got '{actual_type}')")]
+    TailcallNonCallable {
+        /// Observed R `typeof(FUN)` string.
+        actual_type: String,
+        /// Optional call-site span.
+        span: Option<Span>,
+    },
+
+    /// `data.frame` columns had incompatible row lengths (`!= 1` and `!= expected_rows`).
+    #[display(
+        "arguments imply differing number of rows: expected {expected_rows}, column '{column}' has {actual_rows}"
+    )]
+    DataFrameRowLengthMismatch {
+        /// Target row count established by preceding columns.
+        expected_rows: usize,
+        /// Name or index label of the mismatched column.
+        column: String,
+        /// Observed length of `column`.
+        actual_rows: usize,
+    },
+
+    /// `Date`, `POSIXct`, or `POSIXlt` string failed calendar/format parsing.
+    #[display("character string '{input}' is not in a standard unambiguous {domain} format")]
+    TemporalParseInvalid {
+        /// Temporal class domain (`"Date"`, `"POSIXct"`, or `"POSIXlt"`).
+        domain: &'static str,
+        /// Unparseable input string.
+        input: String,
+    },
+
+    /// Character encoding validation or `iconv` transcoding failed.
+    #[display("encoding conversion from '{from_enc}' to '{to_enc}' failed: {detail}")]
+    EncodingConversionFailed {
+        /// Source encoding label.
+        from_enc: String,
+        /// Target encoding label.
+        to_enc: String,
+        /// Byte offset or transcoding failure description.
+        detail: String,
+    },
+
+    /// Regular expression pattern failed syntax compilation or runtime limits.
+    #[display("invalid {engine} regular expression '{pattern}': {reason}")]
+    RegexPatternInvalid {
+        /// Active regex engine (`"fixed"`, `"POSIX-ERE"`, or `"PCRE"`).
+        engine: &'static str,
+        /// Offending pattern string.
+        pattern: String,
+        /// Detailed parser error message.
+        reason: String,
+    },
+
+    /// `.Random.seed` or `RNGkind` configuration was malformed.
+    #[display(".Random.seed / RNG state invalid: {reason}")]
+    InvalidRngSeedState {
+        /// Detailed validation failure reason.
+        reason: String,
+    },
+
+    /// Probability distribution parameter or evaluation point violated domain constraints.
+    #[display("distribution '{distribution}' domain error: {detail}")]
+    DistributionDomainError {
+        /// Distribution family name (e.g., `"norm"`, `"binom"`, `"gamma"`).
+        distribution: &'static str,
+        /// Parameter constraint violation detail.
+        detail: String,
+    },
+
+    /// Numerical optimizer, root-finder, or quadrature routine failed to converge.
+    #[display(
+        "numerical routine '{method}' failed to converge after {iterations} iterations: {detail}"
+    )]
+    OptimizerNonConvergence {
+        /// Numerical routine name (`"uniroot"`, `"integrate"`, `"optim:BFGS"`, etc.).
+        method: &'static str,
+        /// Number of iterations or subdivisions attempted.
+        iterations: u32,
+        /// Residual or bracket diagnostic summary.
+        detail: String,
+    },
+
+    /// Statistical model matrix was singular or rank-deficient when full rank was required.
+    #[display("singular model matrix in '{model}' (rank {rank} < {columns} columns)")]
+    SingularModelMatrix {
+        /// Model routine (`"lm.fit"`, `"glm.fit"`, etc.).
+        model: &'static str,
+        /// Detected numerical rank.
+        rank: usize,
+        /// Total design matrix column count.
+        columns: usize,
+    },
+
+    /// Referenced `ConnectionId` was closed, stale, or never opened.
+    #[display("invalid or closed connection #{raw_handle}: {reason}")]
+    ConnectionClosedOrInvalid {
+        /// Raw connection handle identifier.
+        raw_handle: u32,
+        /// Explanation (`"closed"`, `"generation mismatch"`, `"unregistered"`).
+        reason: &'static str,
+    },
+
+    /// Stream operation violated the connection's read/write/seek capabilities.
+    #[display("cannot perform '{operation}' on connection opened with mode '{mode}'")]
+    ConnectionModeViolation {
+        /// Attempted operation (`"read"`, `"write"`, `"seek"`).
+        operation: &'static str,
+        /// Active connection mode string (`"r"`, `"w"`, `"rb"`, etc.).
+        mode: String,
+    },
+
+    /// Delimited CSV/TSV parser encountered an unterminated quote or mismatched column count.
+    #[display("CSV parse error at line {line}: {detail}")]
+    CsvMalformedRecord {
+        /// One-based physical or logical record line number.
+        line: u64,
+        /// Detailed syntax or column-count diagnostic.
+        detail: String,
+    },
+
+    /// RDS / RData binary or ASCII serialized stream failed structural decoding.
+    #[display("corrupt RDS stream at byte offset {offset}: {reason}")]
+    RdsFormatCorrupt {
+        /// Zero-based stream byte offset where corruption was detected.
+        offset: u64,
+        /// Detailed tag, length, or checksum failure message.
+        reason: String,
+    },
+
+    /// RDS stream carried an unsupported format version number.
+    #[display("unsupported RDS format version {version} (supported: 2, 3)")]
+    RdsUnsupportedVersion {
+        /// Observed RDS format version header integer.
+        version: u32,
+    },
+
+    /// Requested package was not found in `.libPaths()` or built-in virtual namespaces.
+    #[display("there is no package called '{package}'")]
+    PackageNotFound {
+        /// Missing package identifier.
+        package: String,
+    },
+
+    /// Symbol requested via `pkg::sym` or `use(pkg, ...)` is not exported by `pkg`.
+    #[display("'{symbol}' is not an exported object from 'namespace:{package}'")]
+    NamespaceExportMissing {
+        /// Target package namespace name.
+        package: String,
+        /// Unexported symbol name.
+        symbol: String,
+    },
+
+    /// Circular `NAMESPACE` import cycle was detected while loading packages.
+    #[display("circular namespace dependency detected: {cycle_path}")]
+    NamespaceCycleDetected {
+        /// Formatted `"pkgA -> pkgB -> pkgA"` cycle chain.
+        cycle_path: String,
+    },
+
+    /// Attempted to modify or insert a binding inside a sealed namespace or locked environment.
+    #[display("cannot change value of locked binding or sealed environment ('{target}')")]
+    NamespaceSealedMutation {
+        /// Locked binding symbol or namespace name.
+        target: String,
+    },
+
+    /// Foreign C23/C++ extension supplied an invalid, zero, or out-of-scope `FfiHandleId`.
+    #[display("invalid or stale FFI handle #{raw_handle}: {reason}")]
+    FfiStaleOrInvalidHandle {
+        /// Raw handle integer supplied across the C-ABI boundary.
+        raw_handle: u64,
+        /// Rejection reason (`"zero"`, `"stale generation"`, `"scope popped"`).
+        reason: &'static str,
+    },
+
+    /// Shared library (`dyn.load`) or foreign symbol resolution failed.
+    #[display("unable to load shared object '{library}': {detail}")]
+    DynLibLoadFailed {
+        /// Shared object path or logical name.
+        library: String,
+        /// Host loader or symbol lookup diagnostic.
+        detail: String,
+    },
+
+    /// High-level plotting call required an active device when zero devices were open.
+    #[display("no active graphics device available for '{operation}'")]
+    NoActiveGraphicsDevice {
+        /// Plotting operation name.
+        operation: &'static str,
+    },
+
+    /// Graphics viewport or coordinate window had non-finite or degenerate bounds.
+    #[display("invalid graphics viewport or coordinate bounds: {detail}")]
+    GraphicsViewportInvalid {
+        /// Explanation of the invalid coordinate range or unit.
+        detail: String,
+    },
+
+    /// Compressed sparse column (`dgCMatrix`) dimensions, row indices, or column pointers were invalid.
+    #[display("invalid sparse matrix structure: {detail}")]
+    SparseDimensionMismatch {
+        /// Structural invariant or dimension mismatch explanation.
+        detail: String,
+    },
+
+    /// Parallel worker execution or task serialization failed.
+    #[display("parallel worker #{worker_id} faulted: {message}")]
+    ParallelWorkerFault {
+        /// Zero-based worker index.
+        worker_id: u32,
+        /// Worker failure summary.
+        message: String,
+    },
+
+    /// Interactive step debugger (`browser()`) received an invalid command.
+    #[display("unrecognized browser() command '{command}'")]
+    DebuggerCommandInvalid {
+        /// Raw command string entered at `Browse[n]>`.
+        command: String,
+    },
+
+    /// Sampling profiler (`Rprof`) lifecycle transition failed.
+    #[display("Rprof profiler state error: {detail}")]
+    ProfilerAlreadyActive {
+        /// Profiler state conflict detail.
+        detail: String,
+    },
+
+    /// `.Rd` documentation parser encountered malformed macro syntax or unbalanced braces.
+    #[display("malformed .Rd documentation in '{source_name}' at line {line}: {reason}")]
+    RdSyntaxInvalid {
+        /// `.Rd` file path or topic label.
+        source_name: String,
+        /// One-based line number.
+        line: u32,
+        /// Detailed syntax failure description.
+        reason: String,
+    },
+
+    /// Language Server Protocol (`rook lsp`) framing or JSON-RPC message failed validation.
+    #[display("LSP protocol error: {message}")]
+    LspProtocolError {
+        /// Framing or JSON-RPC failure explanation.
+        message: String,
+    },
 }
 
 impl From<std::io::Error> for RookError {
@@ -601,6 +878,37 @@ impl RookError {
             Self::WasmUnsupportedOperation { .. } => DiagnosticCode::WasmUnsupportedOperation,
             Self::WasmRuntimeExecFailed { .. } => DiagnosticCode::WasmRuntimeExecFailed,
             Self::WitContractViolation { .. } => DiagnosticCode::WitContractViolation,
+            Self::PipeExtractionInvalid { .. } => DiagnosticCode::PipeExtractionInvalid,
+            Self::DeclareConstraintMismatch { .. } => DiagnosticCode::DeclareConstraintMismatch,
+            Self::StrictR46AntiPattern { .. } => DiagnosticCode::StrictR46AntiPattern,
+            Self::TailcallNonCallable { .. } => DiagnosticCode::TailcallNonCallable,
+            Self::DataFrameRowLengthMismatch { .. } => DiagnosticCode::DataFrameRowLengthMismatch,
+            Self::TemporalParseInvalid { .. } => DiagnosticCode::TemporalParseInvalid,
+            Self::EncodingConversionFailed { .. } => DiagnosticCode::EncodingConversionFailed,
+            Self::RegexPatternInvalid { .. } => DiagnosticCode::RegexPatternInvalid,
+            Self::InvalidRngSeedState { .. } => DiagnosticCode::InvalidRngSeedState,
+            Self::DistributionDomainError { .. } => DiagnosticCode::DistributionDomainError,
+            Self::OptimizerNonConvergence { .. } => DiagnosticCode::OptimizerNonConvergence,
+            Self::SingularModelMatrix { .. } => DiagnosticCode::SingularModelMatrix,
+            Self::ConnectionClosedOrInvalid { .. } => DiagnosticCode::ConnectionClosedOrInvalid,
+            Self::ConnectionModeViolation { .. } => DiagnosticCode::ConnectionModeViolation,
+            Self::CsvMalformedRecord { .. } => DiagnosticCode::CsvMalformedRecord,
+            Self::RdsFormatCorrupt { .. } => DiagnosticCode::RdsFormatCorrupt,
+            Self::RdsUnsupportedVersion { .. } => DiagnosticCode::RdsUnsupportedVersion,
+            Self::PackageNotFound { .. } => DiagnosticCode::PackageNotFound,
+            Self::NamespaceExportMissing { .. } => DiagnosticCode::NamespaceExportMissing,
+            Self::NamespaceCycleDetected { .. } => DiagnosticCode::NamespaceCycleDetected,
+            Self::NamespaceSealedMutation { .. } => DiagnosticCode::NamespaceSealedMutation,
+            Self::FfiStaleOrInvalidHandle { .. } => DiagnosticCode::FfiStaleOrInvalidHandle,
+            Self::DynLibLoadFailed { .. } => DiagnosticCode::DynLibLoadFailed,
+            Self::NoActiveGraphicsDevice { .. } => DiagnosticCode::NoActiveGraphicsDevice,
+            Self::GraphicsViewportInvalid { .. } => DiagnosticCode::GraphicsViewportInvalid,
+            Self::SparseDimensionMismatch { .. } => DiagnosticCode::SparseDimensionMismatch,
+            Self::ParallelWorkerFault { .. } => DiagnosticCode::ParallelWorkerFault,
+            Self::DebuggerCommandInvalid { .. } => DiagnosticCode::DebuggerCommandInvalid,
+            Self::ProfilerAlreadyActive { .. } => DiagnosticCode::ProfilerAlreadyActive,
+            Self::RdSyntaxInvalid { .. } => DiagnosticCode::RdSyntaxInvalid,
+            Self::LspProtocolError { .. } => DiagnosticCode::LspProtocolError,
         }
     }
 
@@ -609,6 +917,7 @@ impl RookError {
     /// # Returns
     /// Vector of [`SpanLabel`] entries associated with this error (empty if non-spanned).
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn labels(&self) -> Vec<SpanLabel> {
         match self {
             Self::LexerUnexpectedCharacter { span, .. }
@@ -616,7 +925,9 @@ impl RookError {
             | Self::ParserUnexpectedToken { span, .. }
             | Self::ParserInvalidAssignmentTarget { span, .. }
             | Self::UnparserRoundTripMismatch { span, .. }
-            | Self::Sema { span, .. } => vec![SpanLabel::primary(*span, "here")],
+            | Self::Sema { span, .. }
+            | Self::PipeExtractionInvalid { span, .. }
+            | Self::StrictR46AntiPattern { span, .. } => vec![SpanLabel::primary(*span, "here")],
             Self::LexerUnterminatedLiteral { kind, span } => {
                 vec![SpanLabel::primary(
                     *span,
@@ -639,6 +950,12 @@ impl RookError {
                 span: Some(span), ..
             }
             | Self::RecursionDepthExceeded {
+                span: Some(span), ..
+            }
+            | Self::DeclareConstraintMismatch {
+                span: Some(span), ..
+            }
+            | Self::TailcallNonCallable {
                 span: Some(span), ..
             } => vec![SpanLabel::primary(*span, "originated here")],
             Self::InvalidSpanBounds { .. }
@@ -679,7 +996,36 @@ impl RookError {
             | Self::WasmInvalidHandle { .. }
             | Self::WasmUnsupportedOperation { .. }
             | Self::WasmRuntimeExecFailed { .. }
-            | Self::WitContractViolation { .. } => Vec::new(),
+            | Self::WitContractViolation { .. }
+            | Self::DeclareConstraintMismatch { span: None, .. }
+            | Self::TailcallNonCallable { span: None, .. }
+            | Self::DataFrameRowLengthMismatch { .. }
+            | Self::TemporalParseInvalid { .. }
+            | Self::EncodingConversionFailed { .. }
+            | Self::RegexPatternInvalid { .. }
+            | Self::InvalidRngSeedState { .. }
+            | Self::DistributionDomainError { .. }
+            | Self::OptimizerNonConvergence { .. }
+            | Self::SingularModelMatrix { .. }
+            | Self::ConnectionClosedOrInvalid { .. }
+            | Self::ConnectionModeViolation { .. }
+            | Self::CsvMalformedRecord { .. }
+            | Self::RdsFormatCorrupt { .. }
+            | Self::RdsUnsupportedVersion { .. }
+            | Self::PackageNotFound { .. }
+            | Self::NamespaceExportMissing { .. }
+            | Self::NamespaceCycleDetected { .. }
+            | Self::NamespaceSealedMutation { .. }
+            | Self::FfiStaleOrInvalidHandle { .. }
+            | Self::DynLibLoadFailed { .. }
+            | Self::NoActiveGraphicsDevice { .. }
+            | Self::GraphicsViewportInvalid { .. }
+            | Self::SparseDimensionMismatch { .. }
+            | Self::ParallelWorkerFault { .. }
+            | Self::DebuggerCommandInvalid { .. }
+            | Self::ProfilerAlreadyActive { .. }
+            | Self::RdSyntaxInvalid { .. }
+            | Self::LspProtocolError { .. } => Vec::new(),
         }
     }
 
@@ -688,6 +1034,7 @@ impl RookError {
     /// # Returns
     /// `Some(&'static str)` when a concrete fix suggestion applies, otherwise `None`.
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub const fn hint(&self) -> Option<&'static str> {
         match self {
             Self::LexerUnterminatedLiteral { .. } => {
@@ -732,6 +1079,12 @@ impl RookError {
             Self::WasmUnsupportedOperation { .. } => Some(
                 "use 'rook build --portable' (.rookb) or pure-Rust direct '.wasm' emission inside freestanding WASM sandboxes",
             ),
+            Self::PipeExtractionInvalid { .. } => Some(
+                "use an unparenthesized call (`x |> f(a = _)`) or an extraction chain rooted at `_` (`x |> _$col`, `x |> _[[1L]]`)",
+            ),
+            Self::StrictR46AntiPattern { .. } => Some(
+                "adopt R 4.6 best practices (`seq_along`/`seq_len`, `TRUE`/`FALSE`, `vapply`, `stringsAsFactors = FALSE`, `use()`)",
+            ),
             Self::InvalidSpanBounds { .. }
             | Self::SpanFileMismatch { .. }
             | Self::SourceOffsetOutOfBounds { .. }
@@ -764,7 +1117,36 @@ impl RookError {
             | Self::WasmModuleInvalid { .. }
             | Self::WasmInvalidHandle { .. }
             | Self::WasmRuntimeExecFailed { .. }
-            | Self::WitContractViolation { .. } => None,
+            | Self::WitContractViolation { .. }
+            | Self::DeclareConstraintMismatch { .. }
+            | Self::TailcallNonCallable { .. }
+            | Self::DataFrameRowLengthMismatch { .. }
+            | Self::TemporalParseInvalid { .. }
+            | Self::EncodingConversionFailed { .. }
+            | Self::RegexPatternInvalid { .. }
+            | Self::InvalidRngSeedState { .. }
+            | Self::DistributionDomainError { .. }
+            | Self::OptimizerNonConvergence { .. }
+            | Self::SingularModelMatrix { .. }
+            | Self::ConnectionClosedOrInvalid { .. }
+            | Self::ConnectionModeViolation { .. }
+            | Self::CsvMalformedRecord { .. }
+            | Self::RdsFormatCorrupt { .. }
+            | Self::RdsUnsupportedVersion { .. }
+            | Self::PackageNotFound { .. }
+            | Self::NamespaceExportMissing { .. }
+            | Self::NamespaceCycleDetected { .. }
+            | Self::NamespaceSealedMutation { .. }
+            | Self::FfiStaleOrInvalidHandle { .. }
+            | Self::DynLibLoadFailed { .. }
+            | Self::NoActiveGraphicsDevice { .. }
+            | Self::GraphicsViewportInvalid { .. }
+            | Self::SparseDimensionMismatch { .. }
+            | Self::ParallelWorkerFault { .. }
+            | Self::DebuggerCommandInvalid { .. }
+            | Self::ProfilerAlreadyActive { .. }
+            | Self::RdSyntaxInvalid { .. }
+            | Self::LspProtocolError { .. } => None,
         }
     }
 

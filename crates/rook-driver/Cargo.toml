@@ -33,6 +33,7 @@ rook-codegen = { workspace = true }
 rook-core = { workspace = true }
 rook-error = { workspace = true }
 rook-eval = { workspace = true }
+rook-ext-sdk = { workspace = true }
 rook-hlrir = { workspace = true }
 rook-lexer = { workspace = true }
 rook-parser = { workspace = true }
@@ -41,6 +42,7 @@ rook-rt = { workspace = true }
 rook-sema = { workspace = true }
 rook-source = { workspace = true }
 rook-unparser = { workspace = true }
+serde_json = { workspace = true }
 
 [dev-dependencies]
 rook-lit = { workspace = true }

@@ -13,9 +13,10 @@ use rook_wasm::{
     rook_wasm_last_error_code, rook_wasm_last_error_rendered, rook_wasm_session_free,
     rook_wasm_session_heap_bytes, rook_wasm_session_new, rook_wasm_session_reset,
     rook_wasm_session_trim_memory, rook_wasm_set_clock_micros, rook_wasm_set_max_arena_slots,
-    rook_wasm_take_stdout, rook_wasm_val_f64_ptr, rook_wasm_val_format_utf8, rook_wasm_val_free,
-    rook_wasm_val_i32_ptr, rook_wasm_val_len, rook_wasm_val_type_tag, rook_wasm_vfs_list,
-    rook_wasm_vfs_read, rook_wasm_vfs_remove, rook_wasm_vfs_write, unpack_handle,
+    rook_wasm_take_canvas_stream, rook_wasm_take_stdout, rook_wasm_val_f64_ptr,
+    rook_wasm_val_format_utf8, rook_wasm_val_free, rook_wasm_val_i32_ptr, rook_wasm_val_len,
+    rook_wasm_val_type_tag, rook_wasm_vfs_list, rook_wasm_vfs_read, rook_wasm_vfs_remove,
+    rook_wasm_vfs_write, unpack_handle,
 };
 
 /// Allocates a WASM linear-memory buffer initialized with `bytes` and returns its `u32` handle.
@@ -332,6 +333,11 @@ fn ffi_eval_compile_format_check_and_diagnostics_cover_all_branches() -> RookRes
             (&b"as.raw(7L)"[..], WasmValueTag::Raw),
             (&b"1+2i"[..], WasmValueTag::Complex),
             (&b"list(1L)"[..], WasmValueTag::Composite),
+            (&b".rook_constant_rep(1.0, 2L)"[..], WasmValueTag::Composite),
+            (
+                &b".rook_make_weakref(new.env())"[..],
+                WasmValueTag::Composite,
+            ),
         ] {
             let eb = alloc_filled_buf(expr, 1);
             ensure(
@@ -640,6 +646,30 @@ fn ffi_zero_copy_f64_and_i32_typed_array_bridge_covers_all_branches() -> RookRes
         "session arena out-of-range, stale ABA, and forged-freed errors",
     )?;
     let reused_sess = rook_wasm_session_new();
+    let canvas_src = alloc_filled_buf(
+        b"wasmCanvasDevice(width = 4, height = 3)\nplot(1:3, c(2, 5, 4))\ndev.off()",
+        1,
+    );
+    let mut canvas_val: u32 = 0;
+    let mut canvas_buf: u32 = 0;
+    // SAFETY: `canvas_val` and `canvas_buf` are valid aligned `u32` stack slots, and null/invalid cases are tested explicitly.
+    unsafe {
+        ensure(
+            rook_wasm_take_canvas_stream(reused_sess, core::ptr::null_mut())
+                == WasmStatusCode::InvalidHandle
+                && rook_wasm_take_canvas_stream(oor_sess, &raw mut canvas_buf)
+                    == WasmStatusCode::InvalidHandle
+                && rook_wasm_eval_utf8(reused_sess, canvas_src, &raw mut canvas_val)
+                    == WasmStatusCode::Ok
+                && rook_wasm_take_canvas_stream(reused_sess, &raw mut canvas_buf)
+                    == WasmStatusCode::Ok
+                && rook_wasm_buf_len(canvas_buf) > 29,
+            "rook_wasm_take_canvas_stream null, invalid handle, and RKCV stream drain",
+        )?;
+    }
+    let _ = rook_wasm_val_free(reused_sess, canvas_val);
+    let _ = rook_wasm_buf_free(canvas_buf);
+    let _ = rook_wasm_buf_free(canvas_src);
     ensure(
         reused_sess != 0 && rook_wasm_session_free(reused_sess) == WasmStatusCode::Ok,
         "session arena free-list reuse",

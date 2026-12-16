@@ -19,6 +19,8 @@ pub mod analyzer;
 pub mod lattice;
 /// `ScopePurity` (`ClosedWellBehaved`, `ReadsFrameOnly`, `DynamicNseEscape`) and primitive guards.
 pub mod purity;
+/// R 4.6 best-practice static analyzer (`rook check --strict-r46`).
+pub mod r46_lints;
 /// Complex LHS replacement target canonicalization (`f(g(x, i), j) <- rhs`).
 pub mod replacement;
 /// `ScopeGraph`, `Variable` vs `Callable` lookup, and `<<-`/`->>` upvalue resolution.
@@ -32,6 +34,7 @@ pub use purity::{
     BaseBuiltinClass, FrameEscapeClass, GuardedPrimitive, PrimitiveGuardStatus, RecursionSummary,
     ScopePurity,
 };
+pub use r46_lints::{R46BestPracticeRule, R46LintDiagnostic, check_r46_best_practices};
 pub use replacement::{
     CanonicalReplacement, ReplacementAccessor, ReplacementArg, ReplacementRequest, ReplacementStep,
     ReplacementTempGen, ReplacementTempId, canonicalize_replacement,

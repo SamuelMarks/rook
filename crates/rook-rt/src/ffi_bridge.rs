@@ -8,6 +8,7 @@
 //! `longjmp`-free error reporting (`rook_ffi_set_error`).
 
 use crate::abi::{DecodedSexp, Sexp, VecElemKind, VecId};
+use crate::ffi_handle::RookHandleKernelFn;
 use crate::heap::{RtHeap, VecData};
 use core::fmt;
 use rook_core::{PointerWidth, RDouble, RInteger};
@@ -59,10 +60,37 @@ pub enum RookFfiTypeTag {
     Raw = 5,
     /// Interned UTF-8 `character` scalar or vector.
     Character = 6,
-    /// Generic `list` vector of [`Sexp`] elements.
+    /// Generic `list` vector of [`Sexp`] / [`crate::ffi_handle::RookHandle`] elements.
     List = 7,
-    /// Non-vector runtime handle (`environment`, `closure`, `promise`, `S4`, or invalid).
+    /// Unclassified or stale runtime handle.
     Other = 8,
+    /// Lexical R `environment` handle.
+    Environment = 9,
+    /// R `closure` or built-in primitive callable handle.
+    Closure = 10,
+    /// Formal `S4` class instance handle.
+    S4 = 11,
+    /// Foreign `externalptr` handle with optional deterministic C finalizer.
+    ExternalPtr = 12,
+    /// Interned language `symbol` handle.
+    Symbol = 13,
+    /// Homoiconic `language` call expression handle.
+    Language = 14,
+}
+
+/// Foreign C-ABI entrypoint variant backing a [`ForeignCallable`].
+#[derive(Clone, Copy)]
+pub enum ForeignCallableTarget {
+    /// Zero-copy generational [`crate::ffi_handle::RookHandle`] entrypoint (`rook_ext.h`).
+    Handle(
+        /// Zero-copy handle-table kernel pointer.
+        RookHandleKernelFn,
+    ),
+    /// Standalone [`RookFfiContext`] [`Sexp`] entrypoint.
+    LegacySexp(
+        /// `Sexp`-marshaled kernel pointer.
+        ForeignCFn,
+    ),
 }
 
 /// C-ABI foreign kernel entrypoint signature invoked by `.RookCall("name", ...)`.
@@ -76,12 +104,12 @@ pub type ForeignCFn =
 /// Registered foreign C-ABI callable descriptor stored in an evaluation session.
 #[derive(Clone)]
 pub struct ForeignCallable {
-    /// Registered `.RookCall` symbol name.
+    /// Registered `.RookCall` / `.Call` symbol name.
     pub name: String,
     /// Expected argument count (`None` permits variadic argument lists).
     pub arity: Option<u16>,
-    /// Underlying `extern "C"` kernel function pointer.
-    pub func: ForeignCFn,
+    /// Underlying `extern "C"` kernel target (`Handle` or `LegacySexp`).
+    pub target: ForeignCallableTarget,
 }
 
 impl fmt::Debug for ForeignCallable {
@@ -96,20 +124,25 @@ impl fmt::Debug for ForeignCallable {
     /// # Errors
     /// Propagates formatter errors.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mode = match self.target {
+            ForeignCallableTarget::Handle(_) => "handle",
+            ForeignCallableTarget::LegacySexp(_) => "sexp",
+        };
         f.debug_struct("ForeignCallable")
             .field("name", &self.name)
             .field("arity", &self.arity)
-            .finish_non_exhaustive()
+            .field("abi", &mode)
+            .finish()
     }
 }
 
 impl ForeignCallable {
-    /// Constructs a new [`ForeignCallable`] descriptor.
+    /// Constructs a [`ForeignCallable`] backed by a [`ForeignCFn`] (`Sexp`) entrypoint.
     ///
     /// # Arguments
-    /// * `name` - Lookup name passed as the first argument to `.RookCall`.
+    /// * `name` - Lookup name passed as the first argument to `.RookCall` / `.Call`.
     /// * `arity` - Optional fixed parameter count (`None` for variadic).
-    /// * `func` - `extern "C"` kernel entrypoint.
+    /// * `func` - `extern "C"` [`Sexp`] kernel entrypoint.
     ///
     /// # Returns
     /// [`ForeignCallable`].
@@ -118,7 +151,29 @@ impl ForeignCallable {
         Self {
             name: name.into(),
             arity,
-            func,
+            target: ForeignCallableTarget::LegacySexp(func),
+        }
+    }
+
+    /// Constructs a zero-copy [`ForeignCallable`] backed by a C23 [`RookHandleKernelFn`] entrypoint.
+    ///
+    /// # Arguments
+    /// * `name` - Lookup name passed as the first argument to `.Call` or `.RookCall`.
+    /// * `arity` - Optional fixed parameter count (`None` for variadic).
+    /// * `func` - `extern "C"` zero-copy [`RookHandleKernelFn`] entrypoint.
+    ///
+    /// # Returns
+    /// Zero-copy [`ForeignCallable`].
+    #[must_use]
+    pub fn new_handle(
+        name: impl Into<String>,
+        arity: Option<u16>,
+        func: RookHandleKernelFn,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            arity,
+            target: ForeignCallableTarget::Handle(func),
         }
     }
 }

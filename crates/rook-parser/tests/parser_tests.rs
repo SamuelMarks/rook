@@ -326,7 +326,7 @@ fn verify_pipe_validator_dangling_errors(
     let mut a1 = AstArena::new();
     let callee = a1.alloc_expr(ExprNode {
         kind: ExprKind::Subset {
-            base: ExprId::MIN,
+            base: bad_expr,
             kind: SubsetKind::Single,
             args: Vec::new(),
         },
@@ -400,4 +400,37 @@ fn verify_pipe_validator_dangling_errors(
         .is_err(),
         "pipe arg bad val",
     )
+}
+
+/// Verifies R 4.3-4.6 native pipe `_` extraction chains (`_$col`, `_@prop`, `_[i]`, `_[[i]]`) and rejections.
+#[test]
+fn r46_pipe_extraction_chains_and_placeholder_rules() -> RookResult<()> {
+    for valid_pipe in [
+        "x |> _$col",
+        "x |> _@prop",
+        "x |> _[1L]",
+        "x |> _[[1L]]",
+        "x |> _$items[[2L]][1L]",
+        "x |> _$fn(10L, 20L)",
+        "x |> _[[1L]](y)",
+    ] {
+        let mut int = SymbolInterner::new();
+        let m = parse_source(FileId::MIN, valid_pipe, &mut int)?;
+        ensure(!m.top_stmts.is_empty(), "valid R 4.3-4.6 pipe extraction")?;
+    }
+
+    for invalid_pipe in [
+        "x |> _",
+        "x |> _(1L)",
+        "x |> (_$col)",
+        "x |> _$fn(a = _)",
+        "x |> _[_]",
+    ] {
+        let mut int = SymbolInterner::new();
+        ensure(
+            parse_source(FileId::MIN, invalid_pipe, &mut int).is_err(),
+            "rejected invalid R 4.3-4.6 pipe placeholder form",
+        )?;
+    }
+    Ok(())
 }

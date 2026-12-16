@@ -231,11 +231,13 @@ pub enum GuardedPrimitive {
     Sum,
     /// `length` cardinality inquiry primitive.
     Length,
+    /// `%|%` R 4.4-4.6 null-coalescing operator.
+    NullCoalesce,
 }
 
 impl GuardedPrimitive {
-    /// Ordered slice of all 12 tracked `base` primitives.
-    pub const ALL: [Self; 12] = [
+    /// Ordered slice of all 13 tracked `base` primitives.
+    pub const ALL: [Self; 13] = [
         Self::Add,
         Self::Sub,
         Self::Mul,
@@ -248,12 +250,13 @@ impl GuardedPrimitive {
         Self::Combine,
         Self::Sum,
         Self::Length,
+        Self::NullCoalesce,
     ];
 
     /// Returns the exact R symbol spelling of this primitive.
     ///
     /// # Returns
-    /// Static R symbol name (`"+"`, `"c"`, `"length"`, etc.).
+    /// Static R symbol name (`"+"`, `"c"`, `"length"`, `"%|%"`, etc.).
     #[must_use]
     pub const fn symbol_name(self) -> &'static str {
         match self {
@@ -269,6 +272,7 @@ impl GuardedPrimitive {
             Self::Combine => "c",
             Self::Sum => "sum",
             Self::Length => "length",
+            Self::NullCoalesce => "%|%",
         }
     }
 
@@ -278,7 +282,7 @@ impl GuardedPrimitive {
     /// * `name` - Candidate symbol name string.
     ///
     /// # Returns
-    /// `Some(GuardedPrimitive)` for the 12 tracked primitives, otherwise `None`.
+    /// `Some(GuardedPrimitive)` for the 13 tracked primitives, otherwise `None`.
     #[must_use]
     pub fn from_symbol_name(name: &str) -> Option<Self> {
         match name {
@@ -294,6 +298,7 @@ impl GuardedPrimitive {
             "c" => Some(Self::Combine),
             "sum" => Some(Self::Sum),
             "length" => Some(Self::Length),
+            "%|%" => Some(Self::NullCoalesce),
             _ => None,
         }
     }
@@ -396,9 +401,22 @@ pub fn classify_base_symbol(name: &str) -> Option<BaseBuiltinClass> {
         | "as.integer" | "as.logical" | "as.character" | "as.complex" | "as.raw" | "as.list"
         | "numeric" | "double" | "integer" | "logical" | "character" | "complex" | "raw"
         | "typeof" | "mode" | "storage.mode" | "nrow" | "ncol" | "rowSums" | "colSums"
-        | "rowMeans" | "colMeans" | "diag" | "crossprod" | "tcrossprod" | "outer" | "solve" => {
-            Some(BaseBuiltinClass::StrictPureOrWarn)
-        }
+        | "rowMeans" | "colMeans" | "diag" | "crossprod" | "tcrossprod" | "outer" | "solve"
+        | "%|%" | "declare" | "sort_by" | "data.frame" | "is.data.frame" | "as.data.frame"
+        | "row.names" | "row.names<-" | ".row_names_info" | "NROW" | "NCOL" | "make.names"
+        | "make.unique" | "summary" | "is.factor" | "is.ordered" | "ordered" | "as.factor"
+        | "as.ordered" | "droplevels" | "interaction" | "split" | "unsplit" | "tapply" | "by"
+        | "ave" | "table" | "is.table" | "as.table" | "ftable" | "margin.table" | "marginSums"
+        | "prop.table" | "proportions" | "addmargins" | "merge" | "cut" | "findInterval"
+        | "as.Date" | "weekdays" | "months" | "quarters" | "julian" | "as.POSIXct"
+        | "as.POSIXlt" | "strptime" | "strftime" | "difftime" | "as.difftime" | "units"
+        | "units<-" | "Sys.timezone" | "simplify2array" | "union" | "intersect" | "setdiff"
+        | "setequal" | "is.element" | "append" | "replace" | "rle" | "inverse.rle" | "diff"
+        | "scale" | "expand.grid" | "combn" | "max.col" | "row" | "col" | "slice.index"
+        | "bitwNot" | "bitwAnd" | "bitwOr" | "bitwXor" | "bitwShiftL" | "bitwShiftR"
+        | "R.Version" | "capabilities" | "extSoftVersion" | "grep" | "grepl" | "grepv" | "sub"
+        | "gsub" | "regexpr" | "gregexpr" | "regexec" | "gregexec" | "regmatches"
+        | "regmatches<-" | "strsplit" => Some(BaseBuiltinClass::StrictPureOrWarn),
         "match.call" | "missing" | "sys.call" | "sys.nframe" => {
             Some(BaseBuiltinClass::FrameMetadataReader)
         }
@@ -407,7 +425,8 @@ pub fn classify_base_symbol(name: &str) -> Option<BaseBuiltinClass> {
         "eval" | "evalq" | "assign" | "get" | "mget" | "rm" | "remove" | "attach" | "detach"
         | "environment" | "sys.frame" | "sys.frames" | "sys.parent" | "sys.function"
         | "parent.frame" | "local" | "do.call" | "bquote" | "exists" | "ls" | "objects"
-        | "delayedAssign" => Some(BaseBuiltinClass::DynamicNse),
+        | "delayedAssign" | "with" | "within" | "subset" | "transform" | "xtabs" | "aggregate"
+        | "match.fun" | "eapply" => Some(BaseBuiltinClass::DynamicNse),
         "stop"
         | "warning"
         | "message"
@@ -423,7 +442,20 @@ pub fn classify_base_symbol(name: &str) -> Option<BaseBuiltinClass> {
         | "UseMethod"
         | "NextMethod"
         | "Recall"
-        | "switch" => Some(BaseBuiltinClass::EffectfulRuntime),
+        | "Tailcall"
+        | "switch"
+        | "Sys.Date"
+        | "Sys.time"
+        | "proc.time"
+        | "system.time"
+        | "mapply"
+        | "rapply"
+        | "Find"
+        | "Position"
+        | "Negate"
+        | "Vectorize"
+        | "options"
+        | "getOption" => Some(BaseBuiltinClass::EffectfulRuntime),
         _ => None,
     }
 }

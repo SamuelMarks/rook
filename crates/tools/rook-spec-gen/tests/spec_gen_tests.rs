@@ -72,7 +72,7 @@ fn malformed_spec_cards_are_rejected_with_diagnostics() -> RookResult<()> {
         "id = NO-SPDX".to_owned(),
         format!("{spdx}{lf}line_without_equals"),
         format!("{spdx}{lf}domain = 0"),
-        format!("{spdx}{lf}domain = 14"),
+        format!("{spdx}{lf}domain = 27"),
         format!("{spdx}{lf}domain = abc"),
         format!("{spdx}{lf}unknown_key = 1"),
         format!("{spdx}{lf}id = A"),

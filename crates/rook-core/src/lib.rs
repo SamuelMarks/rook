@@ -10,6 +10,8 @@
 
 #![debugger_visualizer(natvis_file = "../../../share/natvis/rook.natvis")]
 
+/// Strongly-typed R 4.6 encoding, temporal, and statistical probability domain wrappers.
+pub mod domains;
 /// Strongly-typed compiler identifiers, array ranks, and dimension extents.
 pub mod ids;
 /// Strongly-typed clean-room R scalar domains and checked operations.
@@ -17,16 +19,23 @@ pub mod scalars;
 /// Pipeline typestate phantom wrappers and COW reference-counting state machine.
 pub mod typestate;
 
+pub use domains::{
+    EncodingTag, EpochDays, EpochSeconds, ProbScale, Probability, TailSide, TimeUnit, TimeZoneId,
+};
 pub use ids::{
-    ArgId, BindingId, BlockId, BytePos, ColumnNumber, DimExtent, EnvId, ExprId, FileId, FuncId,
-    InstId, LineCol, LineNumber, MAX_ARRAY_RANK, ParamId, PatId, PointerWidth, PromiseId, Rank,
-    RegionId, ScopeId, Span, SpanLabel, SsaValId, StmtId, SymbolId,
+    ActiveBindingId, AltRepClassId, AltRepInstanceId, ArgId, BindingId, BlockId, BreakpointId,
+    BytePos, ColumnNumber, ConnectionId, DimExtent, DisplayListNodeId, EnvId, ExportTableId,
+    ExprId, FfiHandleId, FfiPinScopeId, FileId, FinalizerId, FuncId, GraphicsDeviceId, InstId,
+    LineCol, LineNumber, MAX_ARRAY_RANK, NamespaceId, PackageId, ParamId, PatId, PointerWidth,
+    ProfileSampleId, PromiseId, Rank, RegionId, ScopeId, Span, SpanLabel, SrcRefId, SsaValId,
+    StmtId, SymbolId, WeakRefId,
 };
 pub use scalars::{
     CANONICAL_NAN_BITS, FmaLoweringPolicy, IntegerOverflow, InternedStr, NA_REAL_BITS, RComplex,
     RDouble, RInteger, RLogical, RRaw, fast_contract_fma_f64,
 };
 pub use typestate::{
-    RefState, ReleaseOutcome, Resolved, ResolvedAst, StageTagged, Unresolved, UnresolvedAst,
-    Unverified, UnverifiedIr, Verified, VerifiedIr,
+    ClosedConn, NamespaceUnit, ReadWriteConn, ReadableConn, RefState, ReleaseOutcome, Resolved,
+    ResolvedAst, SealedNamespace, StageTagged, TypedConn, Unresolved, UnresolvedAst,
+    UnsealedNamespace, Unverified, UnverifiedIr, Verified, VerifiedIr, WritableConn,
 };

@@ -16,6 +16,7 @@ import {
   WASM_STATUS,
   WASM_VAL_TAG,
   detectWasmCapabilities,
+  replayCanvasStream,
   selectOptimalWasmVariant,
 } from "../rook.mjs";
 import { RookWorkerClient, attachRookWorkerServer } from "../rook_worker.mjs";
@@ -270,4 +271,126 @@ test("RookWorkerClient and attachRookWorkerServer cover all RPC commands and err
   await assert.rejects(() => c2.format("x"), RookWasmError);
   throwPrimitive = true;
   await assert.rejects(() => c2.format("x"), RookWasmError);
+});
+
+/**
+ * Creates a deterministic recording Canvas2D mock implementing all 2D context methods used by `replayCanvasStream`.
+ *
+ * @returns {{ ops: string[], ctx: Record<string, unknown> }} Recorded operations and mock 2D context.
+ */
+function createRecordingCanvas2D() {
+  /** @type {string[]} */
+  const ops = [];
+  const ctx = {
+    fillStyle: "",
+    strokeStyle: "",
+    lineWidth: 1,
+    lineCap: "round",
+    lineJoin: "round",
+    font: "",
+    textAlign: "left",
+    imageSmoothingEnabled: true,
+    /** Clears rectangle. */
+    clearRect() { ops.push("clearRect"); },
+    /** Fills rectangle. */
+    fillRect() { ops.push("fillRect"); },
+    /** Strokes rectangle. */
+    strokeRect() { ops.push("strokeRect"); },
+    /** Saves state. */
+    save() { ops.push("save"); },
+    /** Restores state. */
+    restore() { ops.push("restore"); },
+    /** Starts path. */
+    beginPath() { ops.push("beginPath"); },
+    /** Closes sub-path. */
+    closePath() { ops.push("closePath"); },
+    /** Appends rect sub-path. */
+    rect() { ops.push("rect"); },
+    /** Clips to current path. */
+    clip() { ops.push("clip"); },
+    /** Moves pen. */
+    moveTo() { ops.push("moveTo"); },
+    /** Draws line segment. */
+    lineTo() { ops.push("lineTo"); },
+    /** Appends arc. */
+    arc() { ops.push("arc"); },
+    /** Sets dash pattern. */
+    setLineDash() { ops.push("setLineDash"); },
+    /** Strokes path. */
+    stroke() { ops.push("stroke"); },
+    /** Fills path. */
+    fill() { ops.push("fill"); },
+    /** Blits image data. */
+    putImageData() { ops.push("putImageData"); },
+    /** Translates origin. */
+    translate() { ops.push("translate"); },
+    /** Rotates axes. */
+    rotate() { ops.push("rotate"); },
+    /** Draws text. */
+    fillText() { ops.push("fillText"); },
+  };
+  return { ops, ctx };
+}
+
+test("wasmCanvasDevice takeCanvasStream and replayCanvasStream cover all RKCV opcodes and error branches", async () => {
+  const wasmBytes = new Uint8Array(fs.readFileSync(resolveRookWasmPath()));
+  const rw = await RookWasm.instantiate(wasmBytes);
+  const sess = rw.createSession();
+
+  // Empty stream when no canvas device was opened
+  assert.equal(sess.takeCanvasStream().byteLength, 0);
+
+  // Blank transparent canvas page (`bgA === 0`, `cmdCount === 0`, `clipOpen === false`)
+  const rBlank = sess.eval('wasmCanvasDevice(width = 4, height = 3, bg = "transparent"); dev.off()');
+  sess.freeValue(rBlank.valueId);
+  const blankPkt = sess.takeCanvasStream();
+  const recBlank = createRecordingCanvas2D();
+  const blankSummary = replayCanvasStream(blankPkt, /** @type {never} */ (recBlank.ctx));
+  assert.equal(blankSummary.commandCount, 0);
+
+  // Full plot exercising ClipRect, Polyline (`lty` 1, 2, 3, 4), Polygon (fill-only, stroke-only, evenodd),
+  // Rect (fill-only & stroke-only), Circle (fill-only & stroke-only), RasterRgba, and TextSpan (faces 1..4, family, adj 0/0.5/1, rot)
+  const plotScript = `
+    wasmCanvasDevice(width = 6, height = 5, bg = "white")
+    plot(1:4, c(2, 4, 3, 5), type = "b", pch = 19, main = "Title", ylab = "Y")
+    points(2, 3, pch = 1)
+    lines(c(1, 4), c(2, 5), lty = 2)
+    lines(c(1, 4), c(3, 4), lty = 3)
+    lines(c(1, 4), c(4, 2), lty = 4)
+    rect(1.2, 2.2, 1.8, 2.8, col = "gold", border = NA)
+    polygon(c(2, 2.5, 2.2), c(2.2, 2.2, 2.8), col = "skyblue", border = NA)
+    polygon(c(3, 3.5, 3.2), c(2.2, 2.2, 2.8), col = NA, border = "navy")
+    polypath(c(2, 3, 3, 2), c(3, 3, 4, 4), col = "#FF000040", border = "red", rule = "evenodd")
+    ras <- as.raster(matrix(c("red", "blue", "green", "white"), nrow = 2, ncol = 2))
+    rasterImage(ras, 1.5, 3.5, 2.5, 4.5, interpolate = TRUE)
+    rasterImage(ras, 2.6, 3.5, 3.5, 4.5, interpolate = FALSE)
+    par(family = "mono")
+    text(2, 4.5, "left", adj = 0, font = 3)
+    text(3, 4.5, "right", adj = 1, font = 4)
+    dev.off()
+  `;
+  const rPlot = sess.eval(plotScript);
+  sess.freeValue(rPlot.valueId);
+  const pkt = sess.takeCanvasStream();
+  assert.ok(pkt.byteLength > 200);
+  const rec = createRecordingCanvas2D();
+  const summary = replayCanvasStream(pkt, /** @type {never} */ (rec.ctx));
+  assert.equal(summary.widthPt, 432);
+  assert.equal(summary.heightPt, 360);
+  assert.ok(summary.commandCount > 15);
+  for (const expectedOp of ["clip", "stroke", "fill", "fillRect", "strokeRect", "arc", "putImageData", "fillText"]) {
+    assert.ok(rec.ops.includes(expectedOp), `missing Canvas2D op ${expectedOp}`);
+  }
+
+  // Error branches: truncated header, bad magic, bad version, and disposed session takeCanvasStream()
+  assert.throws(() => replayCanvasStream(new Uint8Array(10), /** @type {never} */ (rec.ctx)), RookWasmError);
+  const badMagic = new Uint8Array(32);
+  badMagic.set([0x42, 0x41, 0x44, 0x21, 1]);
+  assert.throws(() => replayCanvasStream(badMagic, /** @type {never} */ (rec.ctx)), RookWasmError);
+  const badVer = new Uint8Array(32);
+  badVer.set([0x52, 0x4b, 0x43, 0x56, 2]);
+  assert.throws(() => replayCanvasStream(badVer, /** @type {never} */ (rec.ctx)), RookWasmError);
+
+  sess.dispose();
+  assert.throws(() => sess.takeCanvasStream(), RookWasmError);
 });
