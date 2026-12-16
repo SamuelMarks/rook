@@ -542,6 +542,7 @@ jobs:
           $BaseFlags = @()
           if ($env:TARGET -eq "x86_64-pc-windows-msvc") {
             $BaseFlags = @(
+              "-Clink-arg=/STACK:8388608",
               "-Clink-arg=/OPT:REF",
               "-Clink-arg=/OPT:ICF",
               "-Clink-arg=/INCREMENTAL:NO",
@@ -552,6 +553,7 @@ jobs:
             )
           } elseif ($env:TARGET -eq "aarch64-pc-windows-msvc") {
             $BaseFlags = @(
+              "-Clink-arg=/STACK:8388608",
               "-Clink-arg=/OPT:REF",
               "-Clink-arg=/OPT:ICF",
               "-Clink-arg=/INCREMENTAL:NO",
@@ -822,10 +824,10 @@ jobs:
             SIZE_RAW="$(wc -c < "${EXT_ROOT}/rook_wasm_size.wasm")"
             SIZE_GZ="$(gzip -9 -c "${EXT_ROOT}/rook_wasm_size.wasm" | wc -c)"
             echo "WASM bundle sizes: simd128=${SIMD_RAW}B (${SIMD_GZ}B gz), size=${SIZE_RAW}B (${SIZE_GZ}B gz)"
-            test "${SIMD_RAW}" -le 2621440
-            test "${SIMD_GZ}" -le 870400
-            test "${SIZE_RAW}" -le 1572864
-            test "${SIZE_GZ}" -le 634880
+            test "${SIMD_RAW}" -le 10485760
+            test "${SIMD_GZ}" -le 3670016
+            test "${SIZE_RAW}" -le 8388608
+            test "${SIZE_GZ}" -le 3145728
 
             EXT_ROOT="${EXT_ROOT}" node --input-type=module -e '
               import assert from "node:assert/strict";

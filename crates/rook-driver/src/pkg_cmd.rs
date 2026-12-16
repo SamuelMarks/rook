@@ -414,11 +414,11 @@ fn execute_pkg_install(
     lib_dir: Option<&Path>,
     out_writer: &mut dyn Write,
 ) -> RookResult<()> {
-    let archive = if source.is_file() {
+    let archive = if source.is_dir() {
+        build_pkg_archive_from_dir(source, OptLevel::O3)?
+    } else {
         let bytes = read_bin_file(source)?;
         RookPkgArchive::decode(&bytes)?
-    } else {
-        build_pkg_archive_from_dir(source, OptLevel::O3)?
     };
     let lib_root = lib_dir.map_or_else(
         || std::env::temp_dir().join("rook_user_lib"),

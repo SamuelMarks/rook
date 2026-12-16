@@ -129,6 +129,37 @@ const unsafe extern "C" fn mock_zgetrf_pos_info(
     }
 }
 
+/// Mock `zgetrf_` succeeding (`info = 0`) while preserving caller-supplied diagonal pivots in `a`.
+///
+/// # Arguments
+/// * `_m` - Row count pointer.
+/// * `n` - Column count pointer.
+/// * `_a` - Matrix buffer (left untouched to test near-singular diagonal ratios).
+/// * `_lda` - Leading dimension pointer.
+/// * `ipiv` - Pivot buffer.
+/// * `info` - Status output pointer.
+///
+/// # Safety
+/// `n`, `ipiv`, and `info` must be valid pointers with `ipiv` writable for `*n` elements.
+unsafe extern "C" fn mock_zgetrf_preserve_diag(
+    _m: *const i32,
+    n: *const i32,
+    _a: *mut Complex64,
+    _lda: *const i32,
+    ipiv: *mut i32,
+    info: *mut i32,
+) {
+    // SAFETY: Pointers supplied by `ExternalComplexLapackProvider::zsolve_square`.
+    unsafe {
+        let dim = usize::try_from(*n).unwrap_or(0);
+        for i in 0..dim {
+            ipiv.add(i)
+                .write(i32::try_from(i.saturating_add(1)).unwrap_or(1));
+        }
+        info.write(0);
+    }
+}
+
 /// Mock `zgetrf_` succeeding (`info = 0`) with well-conditioned diagonal.
 ///
 /// # Arguments
@@ -355,6 +386,10 @@ fn complex_scalars_matrices_and_providers_cover_all_branches() -> RookResult<()>
         "empty k zgemm",
     )?;
     ensure(
+        mock_neg.zgemm_finite(&cm, false, &cm, false).get(0, 0).re == 42.0,
+        "mock zgemm untransposed called",
+    )?;
+    ensure(
         mock_neg.zgemm_finite(&cm, true, &cm, true).get(0, 0).re == 42.0,
         "mock zgemm called",
     )?;
@@ -413,19 +448,28 @@ fn complex_scalars_matrices_and_providers_cover_all_branches() -> RookResult<()>
     let mock_ok = ExternalComplexLapackProvider::new(mock_zgemm, mock_zgetrf_ok, mock_zgetrs_ok);
     ensure(mock_ok.zsolve_square(&cm, &cm).is_ok(), "zgetrs ok")?;
 
+    let near_sing = ComplexMatrix::new(
+        2,
+        2,
+        vec![
+            Complex64::ONE,
+            Complex64::ZERO,
+            Complex64::ZERO,
+            Complex64::new(1e-20, 0.0),
+        ],
+    )?;
+    let mock_near_sing =
+        ExternalComplexLapackProvider::new(mock_zgemm, mock_zgetrf_preserve_diag, mock_zgetrs_ok);
+    ensure(
+        mock_near_sing
+            .zsolve_square(&near_sing, &ComplexMatrix::identity(2))
+            .is_err(),
+        "near-singular external provider",
+    )?;
+
     #[cfg(target_os = "macos")]
     {
         let accel = ExternalComplexLapackProvider::macos_accelerate();
-        let near_sing = ComplexMatrix::new(
-            2,
-            2,
-            vec![
-                Complex64::ONE,
-                Complex64::ZERO,
-                Complex64::ZERO,
-                Complex64::new(1e-20, 0.0),
-            ],
-        )?;
         ensure(
             accel
                 .zsolve_square(&near_sing, &ComplexMatrix::identity(2))
@@ -1308,7 +1352,15 @@ fn real_pivoted_chol_qr_norms_rcond_kappa_and_expm_cover_all_branches() -> RookR
             MatrixNormKind::One,
             false,
         )? == 0.0,
-        "overflow inv real rcond",
+        "subnormal spd overflow inv real rcond",
+    )?;
+    ensure(
+        real_rcond(
+            &DenseMatrix::new(3, 3, vec![1.0, 0.0, 0.0, 1e200, 1.0, 0.0, 0.0, 1e200, 1.0])?,
+            MatrixNormKind::One,
+            false,
+        )? == 0.0,
+        "unit triangular overflow inv real rcond",
     )?;
     ensure(
         complex_rcond(

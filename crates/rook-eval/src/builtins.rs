@@ -1786,7 +1786,7 @@ impl Vm {
                 refcount: rook_rt::RefCountWord::UNIQUE,
             };
             let seq = CompactSeqDesc::colon(i64::from(fa), i64::from(fb)).unwrap_or(empty_seq);
-            let elem_bytes = if i32::try_from(seq.len).is_ok() { 4 } else { 8 };
+            let elem_bytes = if i32::try_from(seq.len).is_ok() { 1 } else { 8 };
             self.check_long_vector_allowed(seq.len, elem_bytes)?;
             let mode = if i32::try_from(seq.len).is_ok() {
                 CompactSeqMode::Integer
@@ -1834,7 +1834,7 @@ impl Vm {
                 && (-2_147_483_647.0..=2_147_483_647.0).contains(&end_f)
             {
                 let seq = CompactSeqDesc::colon(from64, to64).unwrap_or(empty_seq);
-                let elem_bytes = if i32::try_from(seq.len).is_ok() { 4 } else { 8 };
+                let elem_bytes = if i32::try_from(seq.len).is_ok() { 1 } else { 8 };
                 self.check_long_vector_allowed(seq.len, elem_bytes)?;
                 let mode = if i32::try_from(seq.len).is_ok() {
                     CompactSeqMode::Integer

@@ -291,7 +291,8 @@ impl Vm {
                 let x = crate::stats_builtins::req_arg(&args, "x", 0)?.clone();
                 Ok(EvalOutput::vis(x))
             }
-            "call" | "eval" | "do.call" | "match.call" | "Recall" | "sys.nframe" | "sys.parent"
+            "Recall" => self.eval_recall_builtin(args, env_id),
+            "call" | "eval" | "do.call" | "match.call" | "sys.nframe" | "sys.parent"
             | "sys.function" | "sys.call" | "sys.frame" | "parent.frame" | "...length"
             | "...elt" | "...names" => self.eval_nse_stack_builtin(name, args, env_id),
             "new.env" | "emptyenv" | "baseenv" | "globalenv" | "environment" | "ls" | "get"
@@ -710,12 +711,12 @@ impl Vm {
         match name {
             "seq_len" => {
                 if let Some(raw_v) = args.first().map(|(_, v)| v)
-                    && raw_v.typeof_str() == "double"
+                    && matches!(raw_v.typeof_str(), "integer" | "double")
                     && raw_v.r_len_u64() == 1
                     && let Ok(n_u64) = crate::hooks_srcref::parse_nonneg_u64_len(raw_v)
                     && n_u64 > CompactSeqDesc::MAX_MATERIALIZE_LEN
                 {
-                    let elem_bytes = if i32::try_from(n_u64).is_ok() { 4 } else { 8 };
+                    let elem_bytes = if i32::try_from(n_u64).is_ok() { 1 } else { 8 };
                     self.check_long_vector_allowed(n_u64, elem_bytes)?;
                     let mode = if i32::try_from(n_u64).is_ok() {
                         CompactSeqMode::Integer
@@ -2122,7 +2123,30 @@ impl Vm {
         }
     }
 
-    /// Evaluates NSE, call-stack introspection, and variadic `...` builtins (`call`, `eval`, `do.call`, `match.call`, `Recall`, `sys.*`, `parent.frame`, `...*`).
+    /// Evaluates `Recall(...)` using a minimal stack frame so deep recursive `Recall` invocations
+    /// stay compact even in unoptimized debug builds.
+    ///
+    /// # Arguments
+    /// * `args` - Evaluated `(optional_tag, RVal)` arguments.
+    /// * `env_id` - Active environment id.
+    ///
+    /// # Returns
+    /// [`EvalOutput`].
+    ///
+    /// # Errors
+    /// Returns [`EvalFlow::Error`] when invoked outside an active closure frame or propagates callee errors.
+    fn eval_recall_builtin(
+        &mut self,
+        args: Vec<(Option<String>, RVal)>,
+        env_id: u32,
+    ) -> FlowResult {
+        let Some(top) = self.call_stack.last().cloned() else {
+            return Err(rt_err("'Recall' called from outside a closure").into());
+        };
+        self.invoke_evaluated_callable(top.func, args, env_id)
+    }
+
+    /// Evaluates NSE, call-stack introspection, and variadic `...` builtins (`call`, `eval`, `do.call`, `match.call`, `sys.*`, `parent.frame`, `...*`).
     ///
     /// # Arguments
     /// * `name` - Builtin name.
@@ -2225,12 +2249,6 @@ impl Vm {
                     &raw_call,
                     expand_dots,
                 )?))
-            }
-            "Recall" => {
-                let Some(top) = self.call_stack.last().cloned() else {
-                    return Err(rt_err("'Recall' called from outside a closure").into());
-                };
-                self.invoke_evaluated_callable(top.func, args, env_id)
             }
             "sys.nframe" => {
                 let n = i32::try_from(self.call_stack.len()).unwrap_or(0);

@@ -386,7 +386,7 @@ fn build_shlib_cli_planner_and_tool_runner_cover_all_branches() -> RookResult<()
     let tmp_dir = std::env::temp_dir().join(format!("rook_e2e_shlib_{}", std::process::id()));
     fs::create_dir_all(&tmp_dir).map_err(|e| RookError::io_with_path(&tmp_dir, e))?;
     let c_src = tmp_dir.join("real_c23_ext.c");
-    let out_lib = tmp_dir.join("real_c23_ext.dylib");
+    let out_lib = tmp_dir.join(format!("real_c23_ext.{}", std::env::consts::DLL_EXTENSION));
     fs::write(
         &c_src,
         r#"/* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */
@@ -413,11 +413,12 @@ ROOK_EXT_EXPORT void c_triple_val(double *x) {
     let build_res = execute_rook_command(&real_cmd, &clang_llvm, None, &mut repl_in, &mut cmd_out);
     if build_res.is_ok() {
         // Load the compiled C23 shared library into `RSession` via real `dyn.load` and call `.C("c_triple_val", 7.0)`!
+        // Use forward-slash normalized paths inside R 4.0+ raw string literals so Windows `C:\Users\...` paths
+        // never trigger `\U` Unicode escape parsing!
         let mut live_session = rook_eval::RSession::default();
+        let norm_lib = out_lib.to_string_lossy().replace('\\', "/");
         let script = format!(
-            "dyn.load('{}')\nr <- .C('c_triple_val', x = 7.0)\nstopifnot(r$x == 21.0)\ndyn.unload('{}')\n",
-            out_lib.display(),
-            out_lib.display()
+            "dyn.load(r\"---({norm_lib})---\")\nr <- .C('c_triple_val', x = 7.0)\nstopifnot(r$x == 21.0)\ndyn.unload(r\"---({norm_lib})---\")\n"
         );
         live_session.eval_source(rook_core::FileId::MIN, &script)?;
     }

@@ -2022,6 +2022,8 @@ fn phase9_exhaustive_branch_and_edge_coverage() -> RookResult<()> {
         high_dbl_colon <- (3000000000.0):(3000000002.0)
         high_long_colon <- (3000000000.0):(3010000000.0)
         med_seq_len <- seq_len(10000000.0)
+        med_int_seq_len <- seq_len(1000000000L)
+        bool_seq_len <- seq_len(TRUE)
         short_seq_len <- seq_len(5.0)
         multi_seq_len <- seq_len(c(2.0, 9.0))
         rep_lo_big <- rep(1L, length.out = 2000L)
@@ -2036,6 +2038,8 @@ fn phase9_exhaustive_branch_and_edge_coverage() -> RookResult<()> {
             length(high_dbl_colon) == 3L,
             length(high_long_colon) == 10000001L,
             typeof(med_seq_len) == "integer",
+            length(med_int_seq_len) == 1000000000L,
+            identical(bool_seq_len, 1L),
             length(short_seq_len) == 5L,
             length(multi_seq_len) == 2L,
             length(rep_lo_big) == 2000L,

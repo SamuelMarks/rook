@@ -1996,27 +1996,7 @@ impl Vm {
     fn eval_call(&mut self, full_call_val: &RVal, lc: &LangCall, env_id: u32) -> FlowResult {
         if let RVal::Symbol(op) = &lc.head {
             match op.as_str() {
-                "{" => {
-                    let block_srs: Option<Vec<RVal>> =
-                        lc.attrs.custom.get("srcref").and_then(|v| {
-                            if let RVal::List(lb) = v {
-                                Some(lb.elems.clone())
-                            } else {
-                                None
-                            }
-                        });
-                    let mut last = EvalOutput::vis(RVal::Null);
-                    for (idx, (_, stmt)) in lc.args.iter().enumerate() {
-                        let stmt_sr = block_srs
-                            .as_ref()
-                            .and_then(|v| v.get(idx.saturating_add(1)))
-                            .or_else(|| stmt.attrs().and_then(|a| a.custom.get("srcref")));
-                        self.on_block_statement_step(idx.saturating_add(1), stmt, stmt_sr, env_id)?;
-                        let _ = core::mem::replace(&mut last.value, RVal::Null);
-                        last = self.eval_expr(stmt, env_id)?;
-                    }
-                    return Ok(last);
-                }
+                "{" => return self.eval_brace_block_special(lc, env_id),
                 "(" => {
                     let inner = lc.args.first().map_or(&RVal::Null, |(_, v)| v);
                     let out = self.eval_expr(inner, env_id)?;
@@ -2034,43 +2014,8 @@ impl Vm {
                     }
                     return Ok(EvalOutput::invis(RVal::Null));
                 }
-                "while" => {
-                    let c_expr = lc.args.first().map_or(&RVal::Null, |(_, v)| v);
-                    let b_expr = lc.args.get(1).map_or(&RVal::Null, |(_, v)| v);
-                    self.debugger.loop_depth = self.debugger.loop_depth.saturating_add(1);
-                    let loop_res: FlowResult = (|| {
-                        loop {
-                            let c_val = self.eval_expr(c_expr, env_id)?.value;
-                            if !self.eval_scalar_cond(&c_val)? {
-                                break;
-                            }
-                            match self.eval_expr(b_expr, env_id) {
-                                Ok(_) | Err(EvalFlow::Next) => {}
-                                Err(EvalFlow::Break) => break,
-                                Err(other) => return Err(other),
-                            }
-                        }
-                        Ok(EvalOutput::invis(RVal::Null))
-                    })();
-                    self.debugger.loop_depth = self.debugger.loop_depth.saturating_sub(1);
-                    return loop_res;
-                }
-                "repeat" => {
-                    let b_expr = lc.args.first().map_or(&RVal::Null, |(_, v)| v);
-                    self.debugger.loop_depth = self.debugger.loop_depth.saturating_add(1);
-                    let loop_res: FlowResult = (|| {
-                        loop {
-                            match self.eval_expr(b_expr, env_id) {
-                                Ok(_) | Err(EvalFlow::Next) => {}
-                                Err(EvalFlow::Break) => break,
-                                Err(other) => return Err(other),
-                            }
-                        }
-                        Ok(EvalOutput::invis(RVal::Null))
-                    })();
-                    self.debugger.loop_depth = self.debugger.loop_depth.saturating_sub(1);
-                    return loop_res;
-                }
+                "while" => return self.eval_while_loop_special(&lc.args, env_id),
+                "repeat" => return self.eval_repeat_loop_special(&lc.args, env_id),
                 "for" => {
                     self.debugger.loop_depth = self.debugger.loop_depth.saturating_add(1);
                     let loop_res = self.eval_for_loop(&lc.args, env_id);
@@ -2109,14 +2054,10 @@ impl Vm {
                     return Ok(EvalOutput::vis(lhs_val));
                 }
                 "~" => {
-                    let mut f_val = full_call_val.clone();
-                    let mut dummy: u64 = 0;
-                    let _ = f_val.attrs_mut(&mut dummy).map(|at| {
-                        at.class = Some(vec!["formula".to_owned()]);
-                        at.custom
-                            .insert(".Environment".to_owned(), RVal::Env(env_id));
-                    });
-                    return Ok(EvalOutput::vis(f_val));
+                    return Ok(EvalOutput::vis(Self::build_formula_call_val(
+                        full_call_val,
+                        env_id,
+                    )));
                 }
                 "::" | ":::" => return self.eval_namespace_access(op == ":::", &lc.args),
                 "$" => return self.eval_dollar_op(&lc.args, env_id),
@@ -2126,15 +2067,7 @@ impl Vm {
                     return Ok(EvalOutput::vis(q));
                 }
                 "expression" => {
-                    let elems = lc.args.iter().map(|(_, v)| v.clone()).collect();
-                    return Ok(EvalOutput::vis(RVal::List(Rc::new(
-                        crate::value::ListBox {
-                            elems,
-                            is_pairlist: false,
-                            is_expr_vec: true,
-                            attrs: crate::value::RAttrs::default(),
-                        },
-                    ))));
+                    return Ok(EvalOutput::vis(Self::build_expression_vec_val(&lc.args)));
                 }
                 "substitute" => return self.eval_substitute_special(&lc.args, env_id),
                 "bquote" => return self.eval_bquote_special(&lc.args, env_id),
@@ -2150,14 +2083,7 @@ impl Vm {
                 "suppressMessages" => return self.eval_suppress(&lc.args, false, env_id),
                 "evalq" => return self.eval_evalq_special(&lc.args, env_id),
                 "local" => return self.eval_local_special(&lc.args, env_id),
-                "withVisible" => {
-                    let e = lc.args.first().map_or(&RVal::Null, |(_, v)| v);
-                    let out = self.eval_expr(e, env_id)?;
-                    return Ok(EvalOutput::vis(RVal::list_with_names(
-                        vec![out.value, RVal::scalar_bool(out.visible)],
-                        Some(vec![Some("value".to_owned()), Some("visible".to_owned())]),
-                    )));
-                }
+                "withVisible" => return self.eval_with_visible_special(&lc.args, env_id),
                 "delayedAssign" => return self.eval_delayed_assign(&lc.args, env_id),
                 "declare"
                     if self
@@ -2174,11 +2100,223 @@ impl Vm {
                 }
                 _ => {}
             }
-            if matches!(op.as_str(), "help" | "example")
-                && self
-                    .lookup_var(env_id, op, true)
-                    .is_ok_and(|v| matches!(v, RVal::Builtin(b) if b == *op))
-            {
+            if let Some(nse_res) = self.try_eval_nse_named_builtin_call(op, lc, env_id) {
+                return nse_res;
+            }
+        }
+
+        let callee = match &lc.head {
+            RVal::Symbol(fname) => self.lookup_var(env_id, fname, true)?,
+            RVal::Null
+            | RVal::MissingArg
+            | RVal::Atomic(_)
+            | RVal::CompactSeq(..)
+            | RVal::AltRep(_)
+            | RVal::List(_)
+            | RVal::Call(_)
+            | RVal::Closure(_)
+            | RVal::Builtin(_)
+            | RVal::Env(_)
+            | RVal::S4(_)
+            | RVal::ExternalPtr(_)
+            | RVal::WeakRef(_) => self.eval_expr(&lc.head, env_id)?.value,
+        };
+        self.invoke_raw_call(&callee, &lc.args, full_call_val, env_id)
+    }
+
+    /// Evaluates `{ ... }` statement blocks with `srcref` debugger stepping.
+    ///
+    /// # Arguments
+    /// * `lc` - Block [`LangCall`] node.
+    /// * `env_id` - Active environment id.
+    ///
+    /// # Returns
+    /// [`EvalOutput`] of the final statement (or visible `NULL` when empty).
+    ///
+    /// # Errors
+    /// Propagates statement evaluation or debugger flows.
+    #[inline(never)]
+    fn eval_brace_block_special(&mut self, lc: &LangCall, env_id: u32) -> FlowResult {
+        let block_srs: Option<Vec<RVal>> = lc.attrs.custom.get("srcref").and_then(|v| {
+            if let RVal::List(lb) = v {
+                Some(lb.elems.clone())
+            } else {
+                None
+            }
+        });
+        let mut last = EvalOutput::vis(RVal::Null);
+        for (idx, (_, stmt)) in lc.args.iter().enumerate() {
+            let stmt_sr = block_srs
+                .as_ref()
+                .and_then(|v| v.get(idx.saturating_add(1)))
+                .or_else(|| stmt.attrs().and_then(|a| a.custom.get("srcref")));
+            self.on_block_statement_step(idx.saturating_add(1), stmt, stmt_sr, env_id)?;
+            let _ = core::mem::replace(&mut last.value, RVal::Null);
+            last = self.eval_expr(stmt, env_id)?;
+        }
+        Ok(last)
+    }
+
+    /// Evaluates `while (cond) body` loops.
+    ///
+    /// # Arguments
+    /// * `args` - `[cond_expr, body_expr]`.
+    /// * `env_id` - Active environment id.
+    ///
+    /// # Returns
+    /// Invisible `NULL` [`EvalOutput`].
+    ///
+    /// # Errors
+    /// Propagates condition or body evaluation flows.
+    #[inline(never)]
+    fn eval_while_loop_special(
+        &mut self,
+        args: &[(Option<String>, RVal)],
+        env_id: u32,
+    ) -> FlowResult {
+        let c_expr = args.first().map_or(&RVal::Null, |(_, v)| v);
+        let b_expr = args.get(1).map_or(&RVal::Null, |(_, v)| v);
+        self.debugger.loop_depth = self.debugger.loop_depth.saturating_add(1);
+        let loop_res: FlowResult = (|| {
+            loop {
+                let c_val = self.eval_expr(c_expr, env_id)?.value;
+                if !self.eval_scalar_cond(&c_val)? {
+                    break;
+                }
+                match self.eval_expr(b_expr, env_id) {
+                    Ok(_) | Err(EvalFlow::Next) => {}
+                    Err(EvalFlow::Break) => break,
+                    Err(other) => return Err(other),
+                }
+            }
+            Ok(EvalOutput::invis(RVal::Null))
+        })();
+        self.debugger.loop_depth = self.debugger.loop_depth.saturating_sub(1);
+        loop_res
+    }
+
+    /// Evaluates `repeat body` loops.
+    ///
+    /// # Arguments
+    /// * `args` - `[body_expr]`.
+    /// * `env_id` - Active environment id.
+    ///
+    /// # Returns
+    /// Invisible `NULL` [`EvalOutput`].
+    ///
+    /// # Errors
+    /// Propagates body evaluation flows.
+    #[inline(never)]
+    fn eval_repeat_loop_special(
+        &mut self,
+        args: &[(Option<String>, RVal)],
+        env_id: u32,
+    ) -> FlowResult {
+        let b_expr = args.first().map_or(&RVal::Null, |(_, v)| v);
+        self.debugger.loop_depth = self.debugger.loop_depth.saturating_add(1);
+        let loop_res: FlowResult = (|| {
+            loop {
+                match self.eval_expr(b_expr, env_id) {
+                    Ok(_) | Err(EvalFlow::Next) => {}
+                    Err(EvalFlow::Break) => break,
+                    Err(other) => return Err(other),
+                }
+            }
+            Ok(EvalOutput::invis(RVal::Null))
+        })();
+        self.debugger.loop_depth = self.debugger.loop_depth.saturating_sub(1);
+        loop_res
+    }
+
+    /// Constructs a `"formula"`-classed language object capturing `.Environment = env_id`.
+    ///
+    /// # Arguments
+    /// * `full_call_val` - Full `~` [`RVal::Call`].
+    /// * `env_id` - Capturing lexical environment id.
+    ///
+    /// # Returns
+    /// Formula [`RVal`].
+    #[inline(never)]
+    fn build_formula_call_val(full_call_val: &RVal, env_id: u32) -> RVal {
+        let mut f_val = full_call_val.clone();
+        let mut dummy: u64 = 0;
+        let _ = f_val.attrs_mut(&mut dummy).map(|at| {
+            at.class = Some(vec!["formula".to_owned()]);
+            at.custom
+                .insert(".Environment".to_owned(), RVal::Env(env_id));
+        });
+        f_val
+    }
+
+    /// Constructs an unevaluated `expression(...)` vector [`RVal::List`].
+    ///
+    /// # Arguments
+    /// * `args` - Raw `(optional_tag, RVal)` expressions.
+    ///
+    /// # Returns
+    /// Expression vector [`RVal`].
+    #[inline(never)]
+    fn build_expression_vec_val(args: &[(Option<String>, RVal)]) -> RVal {
+        let elems = args.iter().map(|(_, v)| v.clone()).collect();
+        RVal::List(Rc::new(crate::value::ListBox {
+            elems,
+            is_pairlist: false,
+            is_expr_vec: true,
+            attrs: crate::value::RAttrs::default(),
+        }))
+    }
+
+    /// Evaluates `withVisible(expr)` returning `list(value = ..., visible = ...)`.
+    ///
+    /// # Arguments
+    /// * `args` - `[expr]`.
+    /// * `env_id` - Active environment id.
+    ///
+    /// # Returns
+    /// Named list [`EvalOutput`].
+    ///
+    /// # Errors
+    /// Propagates inner expression evaluation flows.
+    #[inline(never)]
+    fn eval_with_visible_special(
+        &mut self,
+        args: &[(Option<String>, RVal)],
+        env_id: u32,
+    ) -> FlowResult {
+        let e = args.first().map_or(&RVal::Null, |(_, v)| v);
+        let out = self.eval_expr(e, env_id)?;
+        Ok(EvalOutput::vis(RVal::list_with_names(
+            vec![out.value, RVal::scalar_bool(out.visible)],
+            Some(vec![Some("value".to_owned()), Some("visible".to_owned())]),
+        )))
+    }
+
+    /// Dispatches non-standard evaluation (NSE) stdlib builtins (`help`, `trace`, `library`,
+    /// `with`/`subset`, `curve`, `lm`/`glm` data-masked arguments, `gaussian` link symbols,
+    /// `system.time`, `capture.output`, `save`, and `textConnection`) outside [`Self::eval_call`]'s
+    /// hot recursion stack frame.
+    ///
+    /// # Arguments
+    /// * `op` - Callee symbol name.
+    /// * `lc` - Full [`LangCall`] payload.
+    /// * `env_id` - Active environment id.
+    ///
+    /// # Returns
+    /// `Some(FlowResult)` when `op` matched an unshadowed NSE builtin, otherwise `None`.
+    #[inline(never)]
+    #[allow(clippy::too_many_lines)]
+    fn try_eval_nse_named_builtin_call(
+        &mut self,
+        op: &str,
+        lc: &LangCall,
+        env_id: u32,
+    ) -> Option<FlowResult> {
+        if matches!(op, "help" | "example")
+            && self
+                .lookup_var(env_id, op, true)
+                .is_ok_and(|v| matches!(v, RVal::Builtin(b) if b == op))
+        {
+            return Some((|| {
                 let mut eval_args = Vec::with_capacity(lc.args.len());
                 let mut char_only = false;
                 for (tag, expr) in &lc.args {
@@ -2200,13 +2338,15 @@ impl Vm {
                         eval_args.push((tag.clone(), self.eval_expr(expr, env_id)?.value));
                     }
                 }
-                return self.eval_help_rd_builtin(op, &eval_args, env_id);
-            }
-            if matches!(op.as_str(), "trace" | "untrace")
-                && self
-                    .lookup_var(env_id, op, true)
-                    .is_ok_and(|v| matches!(v, RVal::Builtin(b) if b == *op))
-            {
+                self.eval_help_rd_builtin(op, &eval_args, env_id)
+            })());
+        }
+        if matches!(op, "trace" | "untrace")
+            && self
+                .lookup_var(env_id, op, true)
+                .is_ok_and(|v| matches!(v, RVal::Builtin(b) if b == op))
+        {
+            return Some((|| {
                 let mut eval_args = Vec::with_capacity(lc.args.len());
                 for (idx, (tag, expr)) in lc.args.iter().enumerate() {
                     let is_what_slot = idx == 0 && tag.as_deref().is_none_or(|t| t == "what");
@@ -2222,47 +2362,49 @@ impl Vm {
                         eval_args.push((tag.clone(), self.eval_expr(expr, env_id)?.value));
                     }
                 }
-                return self.eval_debugger_builtin(op, &eval_args, env_id);
-            }
-            if matches!(op.as_str(), "library" | "require" | "detach")
-                && self
-                    .lookup_var(env_id, op, true)
-                    .is_ok_and(|v| matches!(v, RVal::Builtin(b) if b == *op))
-            {
-                return self.eval_nse_package_call(op, &lc.args, env_id);
-            }
-            if matches!(op.as_str(), "with" | "within" | "subset" | "transform")
-                && self
-                    .lookup_var(env_id, op, true)
-                    .is_ok_and(|v| matches!(v, RVal::Builtin(b) if b == *op))
-            {
-                return self.eval_dataframe_nse_special(op, &lc.args, env_id);
-            }
-            if op == "curve"
-                && self
-                    .lookup_var(env_id, op, true)
-                    .is_ok_and(|v| matches!(v, RVal::Builtin(b) if b == "curve"))
-            {
-                return self.eval_curve_nse_special(&lc.args, env_id);
-            }
-            if matches!(
-                op.as_str(),
-                "xtabs"
-                    | "aggregate"
-                    | "lm"
-                    | "glm"
-                    | "model.frame"
-                    | "t.test"
-                    | "wilcox.test"
-                    | "var.test"
-            ) && lc
-                .args
-                .iter()
-                .any(|(t, _)| matches!(t.as_deref(), Some("subset" | "weights" | "offset")))
-                && self
-                    .lookup_var(env_id, op, true)
-                    .is_ok_and(|v| matches!(v, RVal::Builtin(b) if b == *op))
-            {
+                self.eval_debugger_builtin(op, &eval_args, env_id)
+            })());
+        }
+        if matches!(op, "library" | "require" | "detach")
+            && self
+                .lookup_var(env_id, op, true)
+                .is_ok_and(|v| matches!(v, RVal::Builtin(b) if b == op))
+        {
+            return Some(self.eval_nse_package_call(op, &lc.args, env_id));
+        }
+        if matches!(op, "with" | "within" | "subset" | "transform")
+            && self
+                .lookup_var(env_id, op, true)
+                .is_ok_and(|v| matches!(v, RVal::Builtin(b) if b == op))
+        {
+            return Some(self.eval_dataframe_nse_special(op, &lc.args, env_id));
+        }
+        if op == "curve"
+            && self
+                .lookup_var(env_id, op, true)
+                .is_ok_and(|v| matches!(v, RVal::Builtin(b) if b == "curve"))
+        {
+            return Some(self.eval_curve_nse_special(&lc.args, env_id));
+        }
+        if matches!(
+            op,
+            "xtabs"
+                | "aggregate"
+                | "lm"
+                | "glm"
+                | "model.frame"
+                | "t.test"
+                | "wilcox.test"
+                | "var.test"
+        ) && lc
+            .args
+            .iter()
+            .any(|(t, _)| matches!(t.as_deref(), Some("subset" | "weights" | "offset")))
+            && self
+                .lookup_var(env_id, op, true)
+                .is_ok_and(|v| matches!(v, RVal::Builtin(b) if b == op))
+        {
+            return Some((|| {
                 let mut eval_args = Vec::with_capacity(lc.args.len());
                 for (t, a_expr) in &lc.args {
                     if !matches!(t.as_deref(), Some("subset" | "weights" | "offset")) {
@@ -2279,38 +2421,40 @@ impl Vm {
                         eval_args.push((t.clone(), masked_v));
                     }
                 }
-                return self.call_builtin_ext(op, eval_args, env_id);
-            }
-            if matches!(
-                op.as_str(),
-                "gaussian"
-                    | "binomial"
-                    | "poisson"
-                    | "Gamma"
-                    | "quasi"
-                    | "quasibinomial"
-                    | "quasipoisson"
-            ) && lc.args.iter().any(|(_, a)| {
-                matches!(
-                    a,
-                    RVal::Symbol(s)
-                        if matches!(
-                            s.as_str(),
-                            "identity"
-                                | "log"
-                                | "inverse"
-                                | "logit"
-                                | "probit"
-                                | "cloglog"
-                                | "sqrt"
-                                | "constant"
-                                | "mu"
-                        )
-                )
-            }) && self
-                .lookup_var(env_id, op, true)
-                .is_ok_and(|v| matches!(v, RVal::Builtin(b) if b == *op))
-            {
+                self.call_builtin_ext(op, eval_args, env_id)
+            })());
+        }
+        if matches!(
+            op,
+            "gaussian"
+                | "binomial"
+                | "poisson"
+                | "Gamma"
+                | "quasi"
+                | "quasibinomial"
+                | "quasipoisson"
+        ) && lc.args.iter().any(|(_, a)| {
+            matches!(
+                a,
+                RVal::Symbol(s)
+                    if matches!(
+                        s.as_str(),
+                        "identity"
+                            | "log"
+                            | "inverse"
+                            | "logit"
+                            | "probit"
+                            | "cloglog"
+                            | "sqrt"
+                            | "constant"
+                            | "mu"
+                    )
+            )
+        }) && self
+            .lookup_var(env_id, op, true)
+            .is_ok_and(|v| matches!(v, RVal::Builtin(b) if b == op))
+        {
+            return Some((|| {
                 let mut eval_args = Vec::with_capacity(lc.args.len());
                 for (t, a_expr) in &lc.args {
                     let val = match a_expr {
@@ -2347,36 +2491,38 @@ impl Vm {
                     };
                     eval_args.push((t.clone(), val));
                 }
-                return self.call_builtin_ext(op, eval_args, env_id);
-            }
-            if op == "system.time"
-                && self
-                    .lookup_var(env_id, "system.time", true)
-                    .is_ok_and(|v| matches!(v, RVal::Builtin(b) if b == "system.time"))
-            {
-                return self.eval_system_time_special(&lc.args, env_id);
-            }
-            if op == "capture.output"
-                && self
-                    .lookup_var(env_id, "capture.output", true)
-                    .is_ok_and(|v| matches!(v, RVal::Builtin(b) if b == "capture.output"))
-            {
-                return self.eval_capture_output_special(&lc.args, env_id);
-            }
-            if op == "save"
-                && self
-                    .lookup_var(env_id, "save", true)
-                    .is_ok_and(|v| matches!(v, RVal::Builtin(b) if b == "save"))
-            {
-                return self.eval_save_special(&lc.args, env_id);
-            }
-            if op == "textConnection"
-                && let Some((first_tag, RVal::Symbol(sym_name))) = lc.args.first()
-                && first_tag.as_deref().is_none_or(|t| t == "object")
-                && self
-                    .lookup_var(env_id, "textConnection", true)
-                    .is_ok_and(|v| matches!(v, RVal::Builtin(b) if b == "textConnection"))
-            {
+                self.call_builtin_ext(op, eval_args, env_id)
+            })());
+        }
+        if op == "system.time"
+            && self
+                .lookup_var(env_id, "system.time", true)
+                .is_ok_and(|v| matches!(v, RVal::Builtin(b) if b == "system.time"))
+        {
+            return Some(self.eval_system_time_special(&lc.args, env_id));
+        }
+        if op == "capture.output"
+            && self
+                .lookup_var(env_id, "capture.output", true)
+                .is_ok_and(|v| matches!(v, RVal::Builtin(b) if b == "capture.output"))
+        {
+            return Some(self.eval_capture_output_special(&lc.args, env_id));
+        }
+        if op == "save"
+            && self
+                .lookup_var(env_id, "save", true)
+                .is_ok_and(|v| matches!(v, RVal::Builtin(b) if b == "save"))
+        {
+            return Some(self.eval_save_special(&lc.args, env_id));
+        }
+        if op == "textConnection"
+            && let Some((first_tag, RVal::Symbol(sym_name))) = lc.args.first()
+            && first_tag.as_deref().is_none_or(|t| t == "object")
+            && self
+                .lookup_var(env_id, "textConnection", true)
+                .is_ok_and(|v| matches!(v, RVal::Builtin(b) if b == "textConnection"))
+        {
+            return Some((|| {
                 let mut rest_eval = Vec::with_capacity(lc.args.len());
                 for (idx, (tag, expr)) in lc.args.iter().enumerate() {
                     if idx == 0 {
@@ -2393,27 +2539,10 @@ impl Vm {
                         .value
                 };
                 let _ = rest_eval.first_mut().map(|slot0| slot0.1 = first_val);
-                return self.eval_conn_builtin("textConnection", &rest_eval, env_id);
-            }
+                self.eval_conn_builtin("textConnection", &rest_eval, env_id)
+            })());
         }
-
-        let callee = match &lc.head {
-            RVal::Symbol(fname) => self.lookup_var(env_id, fname, true)?,
-            RVal::Null
-            | RVal::MissingArg
-            | RVal::Atomic(_)
-            | RVal::CompactSeq(..)
-            | RVal::AltRep(_)
-            | RVal::List(_)
-            | RVal::Call(_)
-            | RVal::Closure(_)
-            | RVal::Builtin(_)
-            | RVal::Env(_)
-            | RVal::S4(_)
-            | RVal::ExternalPtr(_)
-            | RVal::WeakRef(_) => self.eval_expr(&lc.head, env_id)?.value,
-        };
-        self.invoke_raw_call(&callee, &lc.args, full_call_val, env_id)
+        None
     }
 
     /// Evaluates `for (var in seq) body` with `O(1)` `CompactSeqDesc` iteration and empty-seq `NULL` binding!

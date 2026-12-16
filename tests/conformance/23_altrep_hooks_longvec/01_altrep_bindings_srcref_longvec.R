@@ -35,9 +35,16 @@ add_err <- tryCatch({ env$new_var <- 1L; FALSE }, error = function(e) TRUE)
 print(v1 == 10L && v2 == 18L && bindingIsActive("live", env) && locked_err && add_err)
 # CHECK-NEXT: [1] TRUE
 
-# 3. `srcref` source provenance & 64-bit `> 2^31` compact long-vector indexing
+# 3. `srcref` source provenance & 64-bit `> 2^31` compact long-vector indexing (with 32-bit `wasm32` `E0906` guard parity)
 options(keep.source = TRUE)
 fn_src <- eval(parse(text = "function(a) {\n  a + 1L\n}", keep.source = TRUE))
-big_seq <- seq_len(5000000000)
-print(!is.null(getSrcref(fn_src)) && length(big_seq) == 5000000000 && big_seq[5000000000] == 5000000000)
+longvec_ok <- if (R.version$arch == "wasm32") {
+  wasm_e0906 <- tryCatch({ seq_len(5000000000); FALSE }, error = function(e) TRUE)
+  big_seq <- seq_len(1000000000L)
+  wasm_e0906 && length(big_seq) == 1000000000L && big_seq[1000000000L] == 1000000000L
+} else {
+  big_seq <- seq_len(5000000000)
+  length(big_seq) == 5000000000 && big_seq[5000000000] == 5000000000
+}
+print(!is.null(getSrcref(fn_src)) && longvec_ok)
 # CHECK-NEXT: [1] TRUE

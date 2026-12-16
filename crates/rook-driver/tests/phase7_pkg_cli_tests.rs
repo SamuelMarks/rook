@@ -886,21 +886,16 @@ fn rook_pkg_check_and_lock_qa_failure_branches_are_covered() -> RookResult<()> {
         .is_err(),
         "bad lock output path",
     )?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let unrd_file = ws.join("unreadable.rookpkg");
-        write_disk_text(&unrd_file, "ROOKPKG")?;
-        let _ = fs::set_permissions(&unrd_file, fs::Permissions::from_mode(0o000));
-        let _ = exec_cli(&["rook", "pkg", "install", &unrd_file.to_string_lossy()]);
-        let _ = fs::set_permissions(&unrd_file, fs::Permissions::from_mode(0o644));
-
-        let unrd_r = p_bare.join("R");
-        let _ = fs::create_dir_all(&unrd_r);
-        let _ = fs::set_permissions(&unrd_r, fs::Permissions::from_mode(0o000));
-        let _ = exec_cli(&["rook", "pkg", "build", &p_bare.to_string_lossy()]);
-        let _ = fs::set_permissions(&unrd_r, fs::Permissions::from_mode(0o755));
-    }
+    ensure(
+        exec_cli(&[
+            "rook",
+            "pkg",
+            "install",
+            &ws.join("missing_archive.rookpkg").to_string_lossy(),
+        ])
+        .is_err(),
+        "read_bin_file error on missing .rookpkg archive across all OSes",
+    )?;
 
     let _ = fs::remove_dir_all(&ws);
     Ok(())
