@@ -718,13 +718,27 @@ fn in_memory_ports_wasm_guards_and_connection_table_cover_all_branches() -> Rook
             && validate_sleep_duration(f64::INFINITY).is_err(),
         "validate_sleep_duration mismatch",
     )?;
+    let expected_host_shell = if std::env::consts::OS.eq_ignore_ascii_case("windows") {
+        "cmd"
+    } else {
+        "sh"
+    };
     let sh_empty = build_shell_command_request("   ", "/w", None);
+    let sh_empty_unix = build_shell_command_request_for_os("   ", "/w", None, "linux");
+    let sh_empty_win = build_shell_command_request_for_os("   ", "/w", None, "windows");
     let sh_simple = build_shell_command_request("echo hi there", "/w", None);
     let sh_unix = build_shell_command_request_for_os("echo a | cat", "/w", None, "linux");
     let sh_win = build_shell_command_request_for_os("echo a | cat", "/w", None, "windows");
     ensure(
-        sh_empty.command == "sh"
+        sh_empty.command == expected_host_shell
+            && sh_empty
+                == build_shell_command_request_for_os("   ", "/w", None, std::env::consts::OS)
+            && sh_empty_unix.command == "sh"
+            && sh_empty_unix.args == vec!["-c".to_owned(), "   ".to_owned()]
+            && sh_empty_win.command == "cmd"
+            && sh_empty_win.args == vec!["/C".to_owned(), "   ".to_owned()]
             && sh_simple.command == "echo"
+            && sh_simple.args == vec!["hi".to_owned(), "there".to_owned()]
             && sh_unix.command == "sh"
             && sh_win.command == "cmd",
         "build_shell_command_request_for_os mismatch",
