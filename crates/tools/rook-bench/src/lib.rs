@@ -41,8 +41,8 @@ pub use markdown::{
     splice_benchmark_table, split_benchmark_table_markers, upsert_benchmark_table_in_markdown,
 };
 pub use pgo::{
-    PgoTrainReport, collect_conformance_samples, discover_llvm_profdata, merge_pgo_profiles,
-    run_pgo_training_corpus,
+    PgoTrainReport, collect_conformance_samples, discover_llvm_profdata,
+    format_profdata_merge_failure, merge_pgo_profiles, run_pgo_training_corpus,
 };
 pub use ports::{
     BenchClockPort, BenchCommandOutput, BenchCommandSpec, BenchFsPort, BenchProcessPort,

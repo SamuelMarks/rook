@@ -552,7 +552,11 @@ jobs:
               "-Clink-arg=/CETCOMPAT"
             )
           } elseif ($env:TARGET -eq "aarch64-pc-windows-msvc") {
+            # Link with bundled `rust-lld` (`-flavor link`) to prevent Microsoft `link.exe` from
+            # inserting 3 zero padding bytes between `.lprfn$A` and `.lprfn$M` on ARM64 COFF,
+            # which corrupts `.profraw` function-name tables (`llvm/llvm-project#243922`).
             $BaseFlags = @(
+              "-Clinker=rust-lld",
               "-Clink-arg=/STACK:8388608",
               "-Clink-arg=/OPT:REF",
               "-Clink-arg=/OPT:ICF",
@@ -788,14 +792,21 @@ jobs:
             (cd dist && zip -rq "${PKG_NAME}.zip" "${PKG_NAME}" && sha256sum "${PKG_NAME}.zip" > "${PKG_NAME}.zip.sha256")
           fi
 
+      - name: Install XQuartz Cairo/X11 libraries for CRAN macOS R `svg()` baseline
+        if: matrix.bench == true && matrix.os == 'macos-latest'
+        continue-on-error: true
+        run: brew install --cask xquartz
+
       - name: Provision official GNU R 4.x baseline where native builds exist
         if: matrix.bench == true
         uses: r-lib/actions/setup-r@v2
         continue-on-error: true
         with:
           r-version: release
-          install-rtools: false
-          use-public-rspm: true
+          rtools-version: "none"
+          windows-path-include-rtools: "false"
+          install-macos-utils: "false"
+          use-public-rspm: "true"
 
       - name: Smoke-test packaged WebAssembly release archive & enforce size budgets
         if: matrix.kind != 'native'

@@ -13,6 +13,10 @@ rustflags = [
 ]
 
 [target.aarch64-pc-windows-msvc]
+# Use bundled `rust-lld` (`-flavor link`) on Windows ARM64 so COFF `.lprfn$A` -> `.lprfn$M`
+# PGO/coverage name subsections are packed without the 3-byte zero padding inserted by
+# Microsoft `link.exe` (`llvm/llvm-project#243922`, `rust-lang/rust#150123`).
+linker = "rust-lld"
 rustflags = [
     "-C", "link-arg=/STACK:8388608",
     "-C", "link-arg=/OPT:REF",

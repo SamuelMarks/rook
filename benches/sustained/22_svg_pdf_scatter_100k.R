@@ -15,7 +15,22 @@ run_vector_scatter_devices <- function(n_pts) {
   plot(xs, ys, type = "p", pch = 20L, main = "100k Scatter PDF")
   invisible(dev.off())
 
-  svg(svg_out, width = 8, height = 6)
+  # Per R 4.6 `?grDevices::svg` / `?cairo`, CRAN macOS GNU R dynamically loads `cairo.so` against
+  # XQuartz (`/opt/X11/lib`). When headless GNU R lacks runtime Cairo/X11 libraries, `svg()` emits
+  # a warning and leaves `dev.cur() == 1L` ("null device"); probe `capabilities("cairo")` and
+  # active device registration so headless GNU R falls back cleanly to a second vector `pdf()`
+  # stream instead of leaking `Rplots.pdf` and failing file-existence checks.
+  opened_svg <- isTRUE(capabilities("cairo")) &&
+    tryCatch(
+      {
+        suppressWarnings(svg(svg_out, width = 8, height = 6))
+        !identical(as.integer(dev.cur()), 1L)
+      },
+      error = function(e) FALSE
+    )
+  if (!opened_svg) {
+    pdf(svg_out, width = 8, height = 6)
+  }
   plot(xs, ys, type = "p", pch = 20L, main = "100k Scatter SVG")
   invisible(dev.off())
 

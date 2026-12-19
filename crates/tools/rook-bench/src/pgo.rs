@@ -410,6 +410,36 @@ pub fn run_pgo_training_corpus(
     })
 }
 
+/// Formats an actionable `pgo-merge` failure detail message when `llvm-profdata` exits non-zero.
+///
+/// Appends a targeted COFF ARM64 linker remediation hint when `stderr` contains
+/// `"symbol name is empty"`, which occurs on `aarch64-pc-windows-msvc` when Microsoft `link.exe`
+/// inserts three zero padding bytes between `.lprfn$A` and `.lprfn$M` (`llvm/llvm-project#243922`,
+/// `rust-lang/rust#150123`).
+///
+/// # Arguments
+/// * `profdata_bin` - Path to the `llvm-profdata` executable that failed.
+/// * `exit_code` - Raw non-zero exit status returned by `llvm-profdata`.
+/// * `stderr` - Captured `stderr` output from `llvm-profdata`.
+///
+/// # Returns
+/// Formatted diagnostic detail string for [`RookError::PgoWorkflowFailed`].
+#[must_use]
+pub fn format_profdata_merge_failure(profdata_bin: &Path, exit_code: i32, stderr: &str) -> String {
+    let trimmed = stderr.trim();
+    if trimmed.contains("symbol name is empty") {
+        format!(
+            "'{}' exited with {exit_code}: {trimmed} (hint: on aarch64-pc-windows-msvc, Microsoft link.exe inserts 3 zero padding bytes after COFF .lprfn$A; link instrumented PGO binaries with '-Clinker=rust-lld')",
+            profdata_bin.display(),
+        )
+    } else {
+        format!(
+            "'{}' exited with {exit_code}: {trimmed}",
+            profdata_bin.display()
+        )
+    }
+}
+
 /// Merges all `.profraw` shards inside `args.profraw_dir` into `args.merged_out` via `llvm-profdata`.
 ///
 /// # Arguments
@@ -471,12 +501,7 @@ pub fn merge_pgo_profiles(
     if !out.status.is_success() {
         return Err(RookError::PgoWorkflowFailed {
             stage: "pgo-merge",
-            detail: format!(
-                "'{}' exited with {}: {}",
-                profdata_bin.display(),
-                out.status.raw(),
-                out.stderr.trim()
-            ),
+            detail: format_profdata_merge_failure(&profdata_bin, out.status.raw(), &out.stderr),
         });
     }
 

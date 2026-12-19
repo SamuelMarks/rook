@@ -6,8 +6,9 @@
 use rook_bench::{
     BenchCommandOutput, BenchCommandSpec, BenchFsPort, BenchProcessPort, BenchSubcommand,
     PgoMergeArgs, PgoTrainArgs, ProcessExitStatus, StdBenchFs, ToolDiscoveryEnv,
-    collect_conformance_samples, discover_llvm_profdata, merge_pgo_profiles, parse_bench_cli,
-    quote_hyperfine_path, resolve_relative_path, run_bench_cli_with_ports, run_pgo_training_corpus,
+    collect_conformance_samples, discover_llvm_profdata, format_profdata_merge_failure,
+    merge_pgo_profiles, parse_bench_cli, quote_hyperfine_path, resolve_relative_path,
+    run_bench_cli_with_ports, run_pgo_training_corpus,
 };
 use rook_codegen::{LlvmToolDriver, OptLevel};
 use rook_error::{RookError, RookResult, ensure};
@@ -661,6 +662,20 @@ fn merge_pgo_profiles_covers_success_and_all_fault_branches() -> RookResult<()> 
         )
         .is_err(),
         "profdata non-zero exit",
+    )?;
+    let arm64_hint = format_profdata_merge_failure(
+        Path::new("llvm-profdata.exe"),
+        1,
+        "warning: rook.profraw: malformed instrumentation profile data: symbol name is empty",
+    );
+    let generic_detail = format_profdata_merge_failure(
+        Path::new("llvm-profdata"),
+        2,
+        "error: truncated profile header",
+    );
+    ensure(
+        arm64_hint.contains("-Clinker=rust-lld") && !generic_detail.contains("-Clinker=rust-lld"),
+        "format_profdata_merge_failure covers COFF ARM64 hint and generic branches",
     )?;
     runner.nonzero_bin = None;
     runner.merged_payload = Some(Vec::new());
