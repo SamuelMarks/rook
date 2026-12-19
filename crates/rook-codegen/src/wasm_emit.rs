@@ -6,10 +6,12 @@
 //! `Relaxed-SIMD` (`f64x2.relaxed_madd`), `Tail-Call` (`return_call`), `@ROOK_BUNDLE` data
 //! segments, deterministic `.wat` disassembly, typestate validation, and shared-memory JIT kernels.
 
+use crate::line_corr::{LineCorrelationMap, OutputLineCursor, record_line_correlation};
 use crate::mlir::{ElementalKernelOp, MlirElemTy};
 use core::fmt::Write as _;
 use core::marker::PhantomData;
 use rook_error::{RookError, RookResult};
+use std::collections::BTreeMap;
 
 /// WebAssembly 4-byte binary magic header (`\0asm`).
 pub const WASM_MAGIC: [u8; 4] = [0x00, 0x61, 0x73, 0x6D];
@@ -713,6 +715,8 @@ pub struct WasmModule {
     pub data_segments: Vec<WasmDataSegment>,
     /// When `true`, appends the W3C custom `"name"` debug section (`section 0`).
     pub emit_name_section: bool,
+    /// Optional per-defined-function map from `body` instruction index to 1-based R source line.
+    pub func_instr_lines: Vec<BTreeMap<usize, u32>>,
 }
 
 impl WasmModule {
@@ -835,6 +839,16 @@ impl TypedWasmModule<Validated> {
     #[must_use]
     pub fn print_wat(&self) -> String {
         print_wat_module(&self.module)
+    }
+
+    /// Formats the validated module as deterministic `.wat` alongside exact
+    /// `source_line -> wat_line_range` spans.
+    ///
+    /// # Returns
+    /// Pair `(wat_text, line_correlations)`.
+    #[must_use]
+    pub fn print_wat_correlated(&self) -> (String, LineCorrelationMap) {
+        print_wat_module_correlated(&self.module)
     }
 }
 
@@ -1992,9 +2006,23 @@ fn format_limits_wat(lim: WasmMemoryLimits) -> String {
 /// # Returns
 /// Complete `.wat` module text with line-1 SPDX header and `;;!` module summary.
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn print_wat_module(module: &WasmModule) -> String {
+    print_wat_module_correlated(module).0
+}
+
+/// Pretty-prints a [`WasmModule`] in deterministic WebAssembly Text Format (`.wat`) and records
+/// exact `source_line -> wat_line_range` spans from [`WasmModule::func_instr_lines`].
+///
+/// # Arguments
+/// * `module` - [`WasmModule`] to format.
+///
+/// # Returns
+/// Pair `(wat_text, line_correlations)`.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn print_wat_module_correlated(module: &WasmModule) -> (String, LineCorrelationMap) {
     let mut out = String::new();
+    let mut corr = LineCorrelationMap::new();
     let _ = writeln!(
         out,
         ";; SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception"
@@ -2087,7 +2115,9 @@ pub fn print_wat_module(module: &WasmModule) -> String {
         let _ = writeln!(out, "  (export \"{}\" ({kind_kw} {}))", exp.name, exp.index);
     }
 
-    for f in &module.funcs {
+    let mut line_cursor = OutputLineCursor::new();
+    for (f_idx, f) in module.funcs.iter().enumerate() {
+        let fn_lines = module.func_instr_lines.get(f_idx);
         let _ = writeln!(out, "  (func ${} (type {})", f.debug_name, f.type_idx);
         if !f.locals.is_empty() {
             let locs = f
@@ -2099,12 +2129,18 @@ pub fn print_wat_module(module: &WasmModule) -> String {
             let _ = writeln!(out, "    (local {locs})");
         }
         let mut indent: usize = 4;
-        for &instr in &f.body {
+        for (i_idx, &instr) in f.body.iter().enumerate() {
             if matches!(instr, WasmInstr::Else | WasmInstr::End) {
                 indent = indent.saturating_sub(2);
             }
             let pad = " ".repeat(indent);
-            let _ = writeln!(out, "{pad}{}", format_instr_wat(instr));
+            let wat_line = line_cursor.next_line_1based(&out);
+            if let Some(&src_line) = fn_lines.and_then(|m| m.get(&i_idx)) {
+                let _ = writeln!(out, "{pad}{} ;; @line {src_line}", format_instr_wat(instr));
+                record_line_correlation(&mut corr, src_line, wat_line, wat_line);
+            } else {
+                let _ = writeln!(out, "{pad}{}", format_instr_wat(instr));
+            }
             if matches!(
                 instr,
                 WasmInstr::Block(_) | WasmInstr::Loop(_) | WasmInstr::If(_) | WasmInstr::Else
@@ -2124,7 +2160,7 @@ pub fn print_wat_module(module: &WasmModule) -> String {
     }
 
     let _ = writeln!(out, ")");
-    out
+    (out, corr)
 }
 
 /// Formats a single [`WasmInstr`] into its canonical `.wat` mnemonic text.

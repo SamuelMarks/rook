@@ -3,7 +3,7 @@
 
 use crate::validate::check_unconsumed_placeholders;
 use rook_ast::{ArgNode, AstArena, ExprKind, ExprNode, MemberField, ParamNode, StmtNode};
-use rook_core::{ArgId, BytePos, ExprId, FileId, ParamId, Span, StmtId};
+use rook_core::{ArgId, BytePos, ExprId, FileId, ParamId, RLanguageVersion, Span, StmtId};
 use rook_error::{RookError, RookResult};
 use rook_lexer::{Keyword, Token, TokenKind};
 use rook_source::SymbolInterner;
@@ -38,6 +38,8 @@ pub struct ParserState<'src> {
     pub(crate) arena: AstArena,
     /// Validated R 4.1+ `_` placeholder [`ExprId`]s consumed by enclosing `|>` calls.
     pub(crate) valid_placeholders: BTreeSet<ExprId>,
+    /// Active R 4.0–4.6 language standard governing syntax availability.
+    pub(crate) lang_version: RLanguageVersion,
     /// Current `{ ... }` nesting depth (`> 0` permits newlines before `else`).
     pub(crate) brace_depth: u32,
     /// Current zero-based cursor index into `tokens`.
@@ -45,7 +47,7 @@ pub struct ParserState<'src> {
 }
 
 impl<'src> ParserState<'src> {
-    /// Initializes a new [`ParserState`] positioned at token `0`.
+    /// Initializes a new [`ParserState`] positioned at token `0` targeting `lang_version`.
     ///
     /// # Arguments
     /// * `file` - Source [`FileId`].
@@ -53,16 +55,18 @@ impl<'src> ParserState<'src> {
     /// * `tokens` - Token slice.
     /// * `interner` - [`SymbolInterner`] for diagnostics.
     /// * `arena` - Destination [`AstArena`].
+    /// * `lang_version` - Selected [`RLanguageVersion`] (`R 4.0`..`R 4.6`).
     ///
     /// # Returns
-    /// Fresh [`ParserState`].
+    /// Fresh [`ParserState`] enforcing `lang_version` syntax gates.
     #[must_use]
-    pub const fn new(
+    pub const fn with_version(
         file: FileId,
         source: &'src str,
         tokens: &'src [Token],
         interner: &'src SymbolInterner,
         arena: AstArena,
+        lang_version: RLanguageVersion,
     ) -> Self {
         Self {
             file,
@@ -71,6 +75,7 @@ impl<'src> ParserState<'src> {
             interner,
             arena,
             valid_placeholders: BTreeSet::new(),
+            lang_version,
             brace_depth: 0,
             pos: 0,
         }

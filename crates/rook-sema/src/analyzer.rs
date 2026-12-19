@@ -6,7 +6,7 @@ use crate::lattice::{
 };
 use crate::purity::{
     BaseBuiltinClass, FrameEscapeClass, GuardedPrimitive, PrimitiveGuardStatus, RecursionSummary,
-    ScopePurity, classify_base_symbol,
+    ScopePurity, base_symbol_required_version, classify_base_symbol,
 };
 use crate::replacement::{
     CanonicalReplacement, ReplacementRequest, ReplacementTempGen, canonicalize_replacement,
@@ -18,7 +18,10 @@ use crate::strictness::{DemandClass, EffectSummary, PromiseEvalMode, decide_prom
 use rook_ast::{
     AssignOp, AstArena, AstModule, BinaryOp, ExprKind, MemberField, ParamName, UnaryOp,
 };
-use rook_core::{ArgId, BindingId, DimExtent, ExprId, ParamId, RLogical, Rank, ScopeId, SymbolId};
+use rook_core::{
+    ArgId, BindingId, DimExtent, ExprId, ParamId, RLanguageVersion, RLogical, Rank, ScopeId, Span,
+    SymbolId,
+};
 use rook_error::{RookError, RookResult};
 use rook_source::SymbolInterner;
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,6 +31,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct SemaModule {
     /// Original parsed [`AstModule`].
     pub ast: AstModule,
+    /// Target R 4.0–4.6 language standard verified during semantic analysis.
+    pub lang_version: RLanguageVersion,
     /// Constructed lexical [`ScopeGraph`] (`BasePackage`, imports, `GlobalEnv`, functions, blocks, loops).
     pub scopes: ScopeGraph,
     /// Per-expression static [`RTypeLattice`] keyed by [`ExprId`].
@@ -630,6 +635,7 @@ impl<'a> DemandWalker<'a> {
     ///
     /// # Errors
     /// Propagates arena lookup errors.
+    #[allow(clippy::too_many_lines)]
     fn expand_visit_task(
         &mut self,
         expr: ExprId,
@@ -672,13 +678,14 @@ impl<'a> DemandWalker<'a> {
                 if matches!(op, BinaryOp::Formula | BinaryOp::Help) {
                     self.prior_effect = true;
                 } else {
-                    let is_null_coal = matches!(
-                        op,
-                        BinaryOp::Special(sym) if self.interner.resolve(sym).ok() == Some("%|%")
-                    );
+                    let is_nc = if let BinaryOp::Special(sym) = op {
+                        matches!(self.interner.resolve(sym).unwrap_or(""), "%||%" | "%|%")
+                    } else {
+                        false
+                    };
                     let rhs_cond = conditional
                         || matches!(op, BinaryOp::LogicAnd | BinaryOp::LogicOr)
-                        || is_null_coal;
+                        || is_nc;
                     Self::push_visit(stack, rhs, rhs_cond);
                     Self::push_visit(stack, lhs, conditional);
                 }
@@ -856,6 +863,8 @@ pub(crate) struct SemaBuilder<'arena, 'interner> {
     arena: &'arena AstArena,
     /// Mutable [`SymbolInterner`] for replacement `<fn><-` symbols and `"formula"`.
     interner: &'interner mut SymbolInterner,
+    /// Active R 4.0–4.6 language standard governing `base` symbol availability.
+    lang_version: RLanguageVersion,
     /// Constructed [`ScopeGraph`].
     scopes: ScopeGraph,
     /// Compiler-internal replacement temporary generator.
@@ -901,22 +910,25 @@ pub(crate) struct SemaBuilder<'arena, 'interner> {
 }
 
 impl<'interner> SemaBuilder<'_, 'interner> {
-    /// Analyzes `module` with optional package `imports` into a [`SemaModule`].
+    /// Analyzes `module` with optional package `imports` gated against `lang_version`.
     ///
     /// # Arguments
     /// * `module` - Parsed [`AstModule`].
     /// * `interner` - Mutable [`SymbolInterner`].
     /// * `imports` - Optional `(package_name, exported_symbols)` pairs.
+    /// * `lang_version` - Selected [`RLanguageVersion`] (`R 4.0`..`R 4.6`).
     ///
     /// # Returns
     /// Completed [`SemaModule`].
     ///
     /// # Errors
-    /// Returns [`RookError`] on invalid AST handles, replacement syntax errors, or interner exhaustion.
-    pub(crate) fn run(
+    /// Returns [`RookError`] on invalid AST handles, replacement syntax errors, standard-version
+    /// mismatches (`E1005`), or interner exhaustion.
+    pub(crate) fn run_with_version(
         module: AstModule,
         interner: &'interner mut SymbolInterner,
         imports: &[(&str, &[&str])],
+        lang_version: RLanguageVersion,
     ) -> RookResult<SemaModule> {
         let scopes = ScopeGraph::with_package_imports(interner, imports)?;
         let formula_sym = interner.lookup("formula").unwrap_or(SymbolId::MIN);
@@ -940,6 +952,7 @@ impl<'interner> SemaBuilder<'_, 'interner> {
             let mut builder = SemaBuilder {
                 arena: &module.arena,
                 interner,
+                lang_version,
                 scopes,
                 temps: ReplacementTempGen::new(),
                 formula_sym,
@@ -990,6 +1003,7 @@ impl<'interner> SemaBuilder<'_, 'interner> {
 
         Ok(SemaModule {
             ast: module,
+            lang_version,
             scopes,
             expr_types,
             expr_effects,
@@ -1046,7 +1060,7 @@ impl<'interner> SemaBuilder<'_, 'interner> {
             ExprKind::String(_) => Self::const_outcome(RDataType::Character, false),
             ExprKind::Ident { sym, .. } => {
                 self.ident_syms.insert(expr, sym);
-                self.analyze_ident_read(expr, sym, scope)
+                self.analyze_ident_read(expr, sym, node.span, scope)?
             }
             ExprKind::Ellipsis => self.analyze_dots_read(expr, "...", scope)?,
             ExprKind::DotDotN(n) => self.analyze_dots_read(expr, &format!("..{n}"), scope)?,
@@ -1056,7 +1070,7 @@ impl<'interner> SemaBuilder<'_, 'interner> {
                 (t, e, None)
             }
             ExprKind::Binary { op, lhs, rhs } => {
-                let (t, e) = self.analyze_binary(op, lhs, rhs, scope)?;
+                let (t, e) = self.analyze_binary(op, lhs, rhs, node.span, scope)?;
                 (t, e, None)
             }
             ExprKind::Pipe { lhs, rhs } => self.analyze_pipe(lhs, rhs, scope)?,
@@ -1064,7 +1078,10 @@ impl<'interner> SemaBuilder<'_, 'interner> {
                 let (t, e) = self.analyze_assign(expr, op, lhs, rhs, scope)?;
                 (t, e, None)
             }
-            ExprKind::Namespace { .. } => (RTypeLattice::top_any(), EffectSummary::ReadsEnv, None),
+            ExprKind::Namespace { pkg, member, .. } => {
+                self.check_namespace_base_version(pkg, member, node.span)?;
+                (RTypeLattice::top_any(), EffectSummary::ReadsEnv, None)
+            }
             ExprKind::Member { base, .. } => self.analyze_member(base, scope)?,
             ExprKind::Subset {
                 base,
@@ -1225,8 +1242,66 @@ impl<'interner> SemaBuilder<'_, 'interner> {
     ) -> RookResult<(RTypeLattice, EffectSummary, Option<ScopeId>)> {
         self.mark_frame_escape(scope, FrameEscapeClass::EscapesViaNseOrEnvReflect);
         let sym = self.interner.intern(dots_name)?;
-        let _ = self.analyze_ident_read(expr, sym, scope);
+        let res = self
+            .scopes
+            .resolve_symbol(scope, sym, SymbolLookup::Variable);
+        self.symbol_resolutions.insert(expr, res);
         Ok((RTypeLattice::top_any(), EffectSummary::ReadsEnv, None))
+    }
+
+    /// Validates that a `base` builtin symbol `name` is available under `self.lang_version`.
+    ///
+    /// # Arguments
+    /// * `name` - `base` package symbol name.
+    /// * `span` - Source [`Span`] of the reference or call.
+    ///
+    /// # Returns
+    /// `Ok(())` when `self.lang_version` supports `name`.
+    ///
+    /// # Errors
+    /// Returns [`RookError::FeatureRequiresNewerRVersion`] (`E1005`) if `name` was introduced after `self.lang_version`.
+    fn check_base_symbol_version(&self, name: &str, span: Span) -> RookResult<()> {
+        if let Some((feature, required)) = base_symbol_required_version(name)
+            && !self.lang_version.supports(required)
+        {
+            return Err(RookError::FeatureRequiresNewerRVersion {
+                feature,
+                required,
+                selected: self.lang_version,
+                span,
+            });
+        }
+        Ok(())
+    }
+
+    /// Validates `base::member` / `base:::member` references against `self.lang_version`.
+    ///
+    /// # Arguments
+    /// * `pkg` - Package [`MemberField`].
+    /// * `member` - Exported or internal [`MemberField`].
+    /// * `span` - Expression [`Span`].
+    ///
+    /// # Returns
+    /// `Ok(())` when `pkg != "base"` or `self.lang_version` supports `member`.
+    ///
+    /// # Errors
+    /// Returns [`RookError::FeatureRequiresNewerRVersion`] (`E1005`) on gated `base` members.
+    fn check_namespace_base_version(
+        &self,
+        pkg: MemberField,
+        member: MemberField,
+        span: Span,
+    ) -> RookResult<()> {
+        if let (
+            MemberField::Ident { sym: pkg_sym, .. } | MemberField::String(pkg_sym),
+            MemberField::Ident { sym: mem_sym, .. } | MemberField::String(mem_sym),
+        ) = (pkg, member)
+            && self.interner.resolve(pkg_sym).unwrap_or("") == "base"
+        {
+            let mname = self.interner.resolve(mem_sym).unwrap_or("");
+            self.check_base_symbol_version(mname, span)?;
+        }
+        Ok(())
     }
 
     /// Evaluates `lhs |> rhs` with `lhs` pushed onto `pipe_stack` for `_` placeholder typing.
@@ -1313,19 +1388,29 @@ impl<'interner> SemaBuilder<'_, 'interner> {
     /// # Arguments
     /// * `expr` - Identifier [`ExprId`].
     /// * `sym` - Referenced [`SymbolId`].
+    /// * `span` - Source [`Span`] of the identifier read.
     /// * `scope` - Enclosing [`ScopeId`].
     ///
     /// # Returns
     /// `(RTypeLattice, EffectSummary::ReadsEnv, Option<ScopeId>)`.
+    ///
+    /// # Errors
+    /// Returns [`RookError::FeatureRequiresNewerRVersion`] if `sym` resolves to a newer `base` builtin.
     fn analyze_ident_read(
         &mut self,
         expr: ExprId,
         sym: SymbolId,
+        span: Span,
         scope: ScopeId,
-    ) -> (RTypeLattice, EffectSummary, Option<ScopeId>) {
+    ) -> RookResult<(RTypeLattice, EffectSummary, Option<ScopeId>)> {
         let res = self
             .scopes
             .resolve_symbol(scope, sym, SymbolLookup::Variable);
+        if let SymbolResolution::Exact(bid) = &res
+            && let Some(bname) = self.scopes.builtin_name_of(*bid, self.interner)
+        {
+            self.check_base_symbol_version(bname, span)?;
+        }
         let (ty, fn_scope) = match res
             .primary_binding()
             .and_then(|bid| self.scopes.bindings().get(bid.zero_index()))
@@ -1344,7 +1429,7 @@ impl<'interner> SemaBuilder<'_, 'interner> {
             None => (RTypeLattice::top_any(), None),
         };
         self.symbol_resolutions.insert(expr, res);
-        (ty, EffectSummary::ReadsEnv, fn_scope)
+        Ok((ty, EffectSummary::ReadsEnv, fn_scope))
     }
 
     /// Analyzes a prefix unary expression (`+x`, `-x`, `!x`, `~x`, `?x`).
@@ -1437,19 +1522,21 @@ impl<'interner> SemaBuilder<'_, 'interner> {
     /// * `op` - [`BinaryOp`] variant.
     /// * `lhs` - Left operand [`ExprId`].
     /// * `rhs` - Right operand [`ExprId`].
+    /// * `span` - Binary expression [`Span`].
     /// * `scope` - Enclosing [`ScopeId`].
     ///
     /// # Returns
     /// `(RTypeLattice, EffectSummary)`.
     ///
     /// # Errors
-    /// Propagates subexpression errors.
+    /// Propagates subexpression or standard-version errors.
     #[allow(clippy::too_many_lines)]
     fn analyze_binary(
         &mut self,
         op: BinaryOp,
         lhs: ExprId,
         rhs: ExprId,
+        span: Span,
         scope: ScopeId,
     ) -> RookResult<(RTypeLattice, EffectSummary)> {
         if matches!(op, BinaryOp::LogicAnd | BinaryOp::LogicOr) {
@@ -1469,13 +1556,23 @@ impl<'interner> SemaBuilder<'_, 'interner> {
             ));
         }
 
+        if let BinaryOp::Special(sym) = op {
+            let res = self
+                .scopes
+                .resolve_symbol(scope, sym, SymbolLookup::Callable);
+            if let SymbolResolution::Exact(bid)
+            | SymbolResolution::CallableAfterSkipping { callable: bid, .. } = res
+                && let Some(bname) = self.scopes.builtin_name_of(bid, self.interner)
+            {
+                self.check_base_symbol_version(bname, span)?;
+            }
+        }
+
         let is_null_coal = matches!(
             op,
             BinaryOp::Special(sym)
-                if self.interner.resolve(sym).unwrap_or("") == "%|%"
-                    && self
-                        .scopes
-                        .guard_status(scope, GuardedPrimitive::NullCoalesce, self.interner)
+                if matches!(self.interner.resolve(sym).unwrap_or(""), "%||%" | "%|%")
+                    && self.scopes.guard_status_for_symbol(scope, sym)
                         == PrimitiveGuardStatus::ProvenUnshadowed
         );
         let (lt, le, _) = self.analyze_expr(lhs, scope)?;
@@ -2311,6 +2408,15 @@ impl<'interner> SemaBuilder<'_, 'interner> {
                 None
             }
         };
+
+        if let Some(
+            SymbolResolution::Exact(bid)
+            | SymbolResolution::CallableAfterSkipping { callable: bid, .. },
+        ) = resolved_callable.as_ref()
+            && let Some(bname) = self.scopes.builtin_name_of(*bid, self.interner)
+        {
+            self.check_base_symbol_version(bname, callee_node.span)?;
+        }
 
         if let Some(SymbolResolution::Exact(bid)) = resolved_callable.as_ref()
             && self.scopes.builtin_name_of(*bid, self.interner) == Some("declare")

@@ -1751,10 +1751,13 @@ fn r46_pipe_null_coalesce_declare_and_tailcall_lower_cleanly() -> RookResult<()>
         r"
         p_val <- list(a = 1L) |> _$a
         nc1 <- NULL %|% 10L
+        nc1_double <- NULL %||% 10L
         nc2 <- p_val %|% 20L
+        nc2_double <- p_val %||% 20L
         shadow_nc <- function() {
             `%|%` <- function(a, b) b
-            1L %|% 2L
+            `%||%` <- function(a, b) b
+            (1L %|% 2L) + (1L %||% 2L)
         }
         helper <- function(v) v + 1L
         tc_self <- function(n, acc) {

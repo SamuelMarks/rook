@@ -7,6 +7,7 @@
 use rook_codegen::{
     CrtLinkage, OptLevel, SimdIsaTier, TargetConfig, WasmOptConfig, WasmOptProfile,
 };
+use rook_core::RLanguageVersion;
 use rook_error::{RookError, RookResult};
 use std::path::PathBuf;
 
@@ -133,6 +134,8 @@ pub struct TargetOverrides {
     pub wasm_features: Option<WasmFeaturesPreset>,
     /// WebAssembly emission backend (`--wasm-linker <auto|pure|clang>`).
     pub wasm_linker: WasmLinkerMode,
+    /// Selected R 4.0–4.6 language standard (`--std <r4.0..r4.6>`, defaults to [`RLanguageVersion::R4_6`]).
+    pub lang_version: RLanguageVersion,
 }
 
 impl TargetOverrides {
@@ -364,12 +367,14 @@ pub enum RookCommand {
         /// Trailing script arguments following `--` (`commandArgs()`).
         trailing_args: Vec<String>,
     },
-    /// `rook check [--strict-r46] <file.R>`: Fast static syntax, lexical scope, purity, lattice, and optional R 4.6 best-practice verification.
+    /// `rook check [--strict-r46] [--std <r4.0..r4.6>] <file.R>`: Fast static syntax, lexical scope, purity, lattice, and optional R 4.6 best-practice verification.
     Check {
         /// Input `.R` script path.
         input: PathBuf,
         /// When `true` (`--strict-r46`), enforces R 4.6 best-practice static lint rules (`E1003`).
         strict_r46: bool,
+        /// Selected R 4.0–4.6 language standard (`--std <r4.0..r4.6>`, defaults to [`RLanguageVersion::R4_6`]).
+        lang_version: RLanguageVersion,
     },
     /// `rook fmt [-w|--write|--check] <file.R>`: Canonical R source formatting via `rook-unparser`.
     Fmt {
@@ -484,6 +489,7 @@ fn try_parse_target_flag(
         "--wasm-opt" => 4_u8,
         "--wasm-features" => 5_u8,
         "--wasm-linker" => 6_u8,
+        "--std" | "--r-version" => 7_u8,
         _ => return Ok(None),
     };
     let val_idx = idx.saturating_add(1);
@@ -496,7 +502,8 @@ fn try_parse_target_flag(
         3 => overrides.crt_linkage = CrtLinkage::from_cli_str(val)?,
         4 => overrides.wasm_opt = Some(WasmOptProfile::parse_cli_mode(val)?),
         5 => overrides.wasm_features = Some(WasmFeaturesPreset::from_cli_str(val)?),
-        _ => overrides.wasm_linker = WasmLinkerMode::from_cli_str(val)?,
+        6 => overrides.wasm_linker = WasmLinkerMode::from_cli_str(val)?,
+        _ => overrides.lang_version = RLanguageVersion::from_token(val)?,
     }
     Ok(Some(idx.saturating_add(2)))
 }
@@ -835,10 +842,19 @@ fn parse_run_subcommand(rest: &[String]) -> RookResult<RookCommand> {
 /// Returns [`RookError::ToolQualityGate`] unless `<file.R>` is provided without unknown flags.
 fn parse_check_subcommand(rest: &[String]) -> RookResult<RookCommand> {
     let mut strict_r46 = false;
+    let mut lang_version = RLanguageVersion::R4_6;
     let mut input: Option<PathBuf> = None;
-    for tok in rest {
+    let mut idx: usize = 0;
+    while let Some(tok) = rest.get(idx) {
         if tok == "--strict-r46" {
             strict_r46 = true;
+            idx = idx.saturating_add(1);
+        } else if matches!(tok.as_str(), "--std" | "--r-version") {
+            let Some(val) = rest.get(idx.saturating_add(1)) else {
+                return Err(driver_err("rook", format!("flag '{tok}' requires a value")));
+            };
+            lang_version = RLanguageVersion::from_token(val)?;
+            idx = idx.saturating_add(2);
         } else if tok.starts_with('-') {
             return Err(driver_err(
                 "rook",
@@ -847,21 +863,23 @@ fn parse_check_subcommand(rest: &[String]) -> RookResult<RookCommand> {
         } else if input.is_some() {
             return Err(driver_err(
                 "rook",
-                "usage: rook check [--strict-r46] <file.R>",
+                "usage: rook check [--strict-r46] [--std <r4.0..r4.6>] <file.R>",
             ));
         } else {
             input = Some(PathBuf::from(tok));
+            idx = idx.saturating_add(1);
         }
     }
     let Some(in_path) = input else {
         return Err(driver_err(
             "rook",
-            "usage: rook check [--strict-r46] <file.R>",
+            "usage: rook check [--strict-r46] [--std <r4.0..r4.6>] <file.R>",
         ));
     };
     Ok(RookCommand::Check {
         input: in_path,
         strict_r46,
+        lang_version,
     })
 }
 

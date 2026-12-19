@@ -788,12 +788,14 @@ fn mlir_to_wasm_lowering_covers_scf_simd_ops_and_bundle_data() -> RookResult<()>
                             op: MlirOp::ArithConstant {
                                 literal: "true".to_owned(),
                             },
+                            loc: None,
                         },
                         MlirInst {
                             result: Some((MlirVal(5), MlirType::F64)),
                             op: MlirOp::ArithConstant {
                                 literal: "0x3ff8000000000000".to_owned(),
                             },
+                            loc: None,
                         },
                         MlirInst {
                             result: Some((MlirVal(6), MlirType::MemRef1D(MlirElemTy::F64))),
@@ -802,6 +804,7 @@ fn mlir_to_wasm_lowering_covers_scf_simd_ops_and_bundle_data() -> RookResult<()>
                                 elem: MlirElemTy::F64,
                                 no_na: true,
                             },
+                            loc: None,
                         },
                         MlirInst {
                             result: None,
@@ -809,14 +812,17 @@ fn mlir_to_wasm_lowering_covers_scf_simd_ops_and_bundle_data() -> RookResult<()>
                                 value: MlirVal(5),
                                 dst: MlirVal(6),
                             },
+                            loc: None,
                         },
                         MlirInst {
                             result: None,
                             op: MlirOp::Retain { value: MlirVal(6) },
+                            loc: None,
                         },
                         MlirInst {
                             result: Some((MlirVal(7), MlirType::MemRef1D(MlirElemTy::F64))),
                             op: MlirOp::EnsureUnique { input: MlirVal(6) },
+                            loc: None,
                         },
                         MlirInst {
                             result: None,
@@ -825,6 +831,7 @@ fn mlir_to_wasm_lowering_covers_scf_simd_ops_and_bundle_data() -> RookResult<()>
                                 buffer: MlirVal(7),
                                 index: MlirVal(1),
                             },
+                            loc: None,
                         },
                         MlirInst {
                             result: Some((MlirVal(8), MlirType::F64)),
@@ -832,10 +839,12 @@ fn mlir_to_wasm_lowering_covers_scf_simd_ops_and_bundle_data() -> RookResult<()>
                                 buffer: MlirVal(7),
                                 index: MlirVal(1),
                             },
+                            loc: None,
                         },
                         MlirInst {
                             result: Some((MlirVal(9), MlirType::I64)),
                             op: MlirOp::MemRefDim { buffer: MlirVal(7) },
+                            loc: None,
                         },
                         MlirInst {
                             result: Some((MlirVal(10), MlirType::MemRef1D(MlirElemTy::F64))),
@@ -849,6 +858,7 @@ fn mlir_to_wasm_lowering_covers_scf_simd_ops_and_bundle_data() -> RookResult<()>
                                 output: MlirVal(7),
                                 tile_size: None,
                             },
+                            loc: None,
                         },
                         MlirInst {
                             result: Some((MlirVal(11), MlirType::MemRef2D(MlirElemTy::F64))),
@@ -856,10 +866,12 @@ fn mlir_to_wasm_lowering_covers_scf_simd_ops_and_bundle_data() -> RookResult<()>
                                 lhs: MlirVal(7),
                                 rhs: MlirVal(7),
                             },
+                            loc: None,
                         },
                         MlirInst {
                             result: None,
                             op: MlirOp::Release { value: MlirVal(6) },
+                            loc: None,
                         },
                         MlirInst {
                             result: Some((MlirVal(12), MlirType::F64)),
@@ -868,6 +880,7 @@ fn mlir_to_wasm_lowering_covers_scf_simd_ops_and_bundle_data() -> RookResult<()>
                                 lhs: MlirVal(2),
                                 rhs: MlirVal(8),
                             },
+                            loc: None,
                         },
                         MlirInst {
                             result: Some((MlirVal(13), MlirType::F64)),
@@ -875,6 +888,7 @@ fn mlir_to_wasm_lowering_covers_scf_simd_ops_and_bundle_data() -> RookResult<()>
                                 mnemonic: "math.sqrt",
                                 input: MlirVal(12),
                             },
+                            loc: None,
                         },
                         MlirInst {
                             result: Some((MlirVal(14), MlirType::F64)),
@@ -886,6 +900,7 @@ fn mlir_to_wasm_lowering_covers_scf_simd_ops_and_bundle_data() -> RookResult<()>
                                         op: MlirOp::ScfYield {
                                             values: vec![MlirVal(13)],
                                         },
+                                        loc: None,
                                     }],
                                 },
                                 else_body: MlirBlock {
@@ -894,9 +909,11 @@ fn mlir_to_wasm_lowering_covers_scf_simd_ops_and_bundle_data() -> RookResult<()>
                                         op: MlirOp::ScfYield {
                                             values: vec![MlirVal(5)],
                                         },
+                                        loc: None,
                                     }],
                                 },
                             },
+                            loc: None,
                         },
                         MlirInst {
                             result: Some((MlirVal(15), MlirType::F64)),
@@ -911,9 +928,11 @@ fn mlir_to_wasm_lowering_covers_scf_simd_ops_and_bundle_data() -> RookResult<()>
                                         op: MlirOp::ScfYield {
                                             values: vec![MlirVal(17)],
                                         },
+                                        loc: None,
                                     }],
                                 },
                             },
+                            loc: None,
                         },
                         MlirInst {
                             result: Some((MlirVal(18), MlirType::F64)),
@@ -926,6 +945,7 @@ fn mlir_to_wasm_lowering_covers_scf_simd_ops_and_bundle_data() -> RookResult<()>
                                             cond: MlirVal(4),
                                             args: vec![MlirVal(19)],
                                         },
+                                        loc: None,
                                     }],
                                 },
                                 body_block: MlirBlock {
@@ -934,9 +954,11 @@ fn mlir_to_wasm_lowering_covers_scf_simd_ops_and_bundle_data() -> RookResult<()>
                                         op: MlirOp::ScfYield {
                                             values: vec![MlirVal(19)],
                                         },
+                                        loc: None,
                                     }],
                                 },
                             },
+                            loc: None,
                         },
                         MlirInst {
                             result: Some((MlirVal(20), MlirType::F64)),
@@ -944,6 +966,7 @@ fn mlir_to_wasm_lowering_covers_scf_simd_ops_and_bundle_data() -> RookResult<()>
                                 callee: "ext_helper".to_owned(),
                                 args: vec![MlirVal(18), MlirVal(3)],
                             },
+                            loc: None,
                         },
                         MlirInst {
                             result: Some((MlirVal(21), MlirType::F64)),
@@ -951,10 +974,12 @@ fn mlir_to_wasm_lowering_covers_scf_simd_ops_and_bundle_data() -> RookResult<()>
                                 callee: "rook_fn_tail_id".to_owned(),
                                 args: vec![MlirVal(20)],
                             },
+                            loc: None,
                         },
                         MlirInst {
                             result: None,
                             op: MlirOp::FuncReturn { value: MlirVal(21) },
+                            loc: None,
                         },
                     ],
                 },
@@ -968,6 +993,7 @@ fn mlir_to_wasm_lowering_covers_scf_simd_ops_and_bundle_data() -> RookResult<()>
                     insts: vec![MlirInst {
                         result: None,
                         op: MlirOp::FuncReturn { value: MlirVal(1) },
+                        loc: None,
                     }],
                 },
                 next_val: 2,
@@ -999,12 +1025,14 @@ fn mlir_to_wasm_lowering_covers_remaining_scalar_and_memref_branches() -> RookRe
             op: MlirOp::ArithConstant {
                 literal: "false".to_owned(),
             },
+            loc: None,
         },
         MlirInst {
             result: Some((MlirVal(5), MlirType::F64)),
             op: MlirOp::ArithConstant {
                 literal: "2.5".to_owned(),
             },
+            loc: None,
         },
         MlirInst {
             result: Some((
@@ -1017,6 +1045,7 @@ fn mlir_to_wasm_lowering_covers_remaining_scalar_and_memref_branches() -> RookRe
             op: MlirOp::ArithConstant {
                 literal: "0".to_owned(),
             },
+            loc: None,
         },
     ];
     let mut next_id: u32 = 7;
@@ -1047,6 +1076,7 @@ fn mlir_to_wasm_lowering_covers_remaining_scalar_and_memref_branches() -> RookRe
                 lhs,
                 rhs,
             },
+            loc: None,
         });
         next_id = next_id.saturating_add(1);
     }
@@ -1062,6 +1092,7 @@ fn mlir_to_wasm_lowering_covers_remaining_scalar_and_memref_branches() -> RookRe
                 mnemonic: mnem,
                 input: inp,
             },
+            loc: None,
         });
         next_id = next_id.saturating_add(1);
     }
@@ -1078,6 +1109,7 @@ fn mlir_to_wasm_lowering_covers_remaining_scalar_and_memref_branches() -> RookRe
                 elem,
                 no_na: false,
             },
+            loc: None,
         });
         next_id = next_id.saturating_add(1);
     }
@@ -1089,6 +1121,7 @@ fn mlir_to_wasm_lowering_covers_remaining_scalar_and_memref_branches() -> RookRe
             buffer: buf_val,
             index: MlirVal(2),
         },
+        loc: None,
     });
     insts.push(MlirInst {
         result: None,
@@ -1097,6 +1130,7 @@ fn mlir_to_wasm_lowering_covers_remaining_scalar_and_memref_branches() -> RookRe
             buffer: buf_val,
             index: MlirVal(2),
         },
+        loc: None,
     });
     insts.push(MlirInst {
         result: Some((MlirVal(next_id), MlirType::I64)),
@@ -1104,6 +1138,7 @@ fn mlir_to_wasm_lowering_covers_remaining_scalar_and_memref_branches() -> RookRe
             buffer: buf_val,
             index: MlirVal(2),
         },
+        loc: None,
     });
     next_id = next_id.saturating_add(1);
     insts.push(MlirInst {
@@ -1112,6 +1147,7 @@ fn mlir_to_wasm_lowering_covers_remaining_scalar_and_memref_branches() -> RookRe
             buffer: buf_val,
             index: MlirVal(2),
         },
+        loc: None,
     });
     next_id = next_id.saturating_add(1);
     insts.push(MlirInst {
@@ -1123,6 +1159,7 @@ fn mlir_to_wasm_lowering_covers_remaining_scalar_and_memref_branches() -> RookRe
             output: buf_val,
             tile_size: None,
         },
+        loc: None,
     });
     next_id = next_id.saturating_add(1);
     // Cover literal constants ("42" i32, "99" i64), V128 MemRefLoad/Store, second SimdElementalLoop
@@ -1134,6 +1171,7 @@ fn mlir_to_wasm_lowering_covers_remaining_scalar_and_memref_branches() -> RookRe
         op: MlirOp::ArithConstant {
             literal: "42".to_owned(),
         },
+        loc: None,
     });
     next_id = next_id.saturating_add(1);
     insts.push(MlirInst {
@@ -1141,6 +1179,7 @@ fn mlir_to_wasm_lowering_covers_remaining_scalar_and_memref_branches() -> RookRe
         op: MlirOp::ArithConstant {
             literal: "99".to_owned(),
         },
+        loc: None,
     });
     next_id = next_id.saturating_add(1);
     let v128_ty = MlirType::Vector {
@@ -1154,6 +1193,7 @@ fn mlir_to_wasm_lowering_covers_remaining_scalar_and_memref_branches() -> RookRe
             buffer: buf_val,
             index: MlirVal(2),
         },
+        loc: None,
     });
     next_id = next_id.saturating_add(1);
     insts.push(MlirInst {
@@ -1163,6 +1203,7 @@ fn mlir_to_wasm_lowering_covers_remaining_scalar_and_memref_branches() -> RookRe
             buffer: buf_val,
             index: MlirVal(2),
         },
+        loc: None,
     });
     for vt in [MlirType::I32, MlirType::F64] {
         insts.push(MlirInst {
@@ -1174,6 +1215,7 @@ fn mlir_to_wasm_lowering_covers_remaining_scalar_and_memref_branches() -> RookRe
                 output: buf_val,
                 tile_size: None,
             },
+            loc: None,
         });
     }
     insts.push(MlirInst {
@@ -1185,6 +1227,7 @@ fn mlir_to_wasm_lowering_covers_remaining_scalar_and_memref_branches() -> RookRe
             output: buf_val,
             tile_size: None,
         },
+        loc: None,
     });
     insts.push(MlirInst {
         result: None,
@@ -1192,6 +1235,7 @@ fn mlir_to_wasm_lowering_covers_remaining_scalar_and_memref_branches() -> RookRe
             cond: MlirVal(1),
             args: Vec::new(),
         },
+        loc: None,
     });
     insts.push(MlirInst {
         result: None,
@@ -1200,6 +1244,7 @@ fn mlir_to_wasm_lowering_covers_remaining_scalar_and_memref_branches() -> RookRe
             then_body: MlirBlock { insts: Vec::new() },
             else_body: MlirBlock { insts: Vec::new() },
         },
+        loc: None,
     });
     insts.push(MlirInst {
         result: None,
@@ -1212,15 +1257,18 @@ fn mlir_to_wasm_lowering_covers_remaining_scalar_and_memref_branches() -> RookRe
                         cond: MlirVal(1),
                         args: Vec::new(),
                     },
+                    loc: None,
                 }],
             },
             body_block: MlirBlock {
                 insts: vec![MlirInst {
                     result: None,
                     op: MlirOp::FuncReturn { value: MlirVal(2) },
+                    loc: None,
                 }],
             },
         },
+        loc: None,
     });
     insts.push(MlirInst {
         result: None,
@@ -1233,9 +1281,11 @@ fn mlir_to_wasm_lowering_covers_remaining_scalar_and_memref_branches() -> RookRe
                 insts: vec![MlirInst {
                     result: None,
                     op: MlirOp::FuncReturn { value: MlirVal(2) },
+                    loc: None,
                 }],
             },
         },
+        loc: None,
     });
     next_id = next_id.saturating_add(1);
     insts.push(MlirInst {
@@ -1244,6 +1294,7 @@ fn mlir_to_wasm_lowering_covers_remaining_scalar_and_memref_branches() -> RookRe
             callee: "ext_void".to_owned(),
             args: vec![MlirVal(2)],
         },
+        loc: None,
     });
     insts.push(MlirInst {
         result: Some((MlirVal(next_id), MlirType::I32)),
@@ -1251,6 +1302,7 @@ fn mlir_to_wasm_lowering_covers_remaining_scalar_and_memref_branches() -> RookRe
             callee: "rook_fn_helper".to_owned(),
             args: vec![MlirVal(2)],
         },
+        loc: None,
     });
 
     let tail_ctx = CodegenContext::new(
@@ -1309,6 +1361,7 @@ fn mlir_to_wasm_lowering_covers_remaining_scalar_and_memref_branches() -> RookRe
                                 callee: "rook_fn_helper".to_owned(),
                                 args: vec![MlirVal(1)],
                             },
+                            loc: None,
                         },
                         // 2. Wrong-arity call to `rook_fn_helper` (`args_match_sig` & `*def_sig == call_sig` false)
                         MlirInst {
@@ -1317,6 +1370,7 @@ fn mlir_to_wasm_lowering_covers_remaining_scalar_and_memref_branches() -> RookRe
                                 callee: "rook_fn_helper".to_owned(),
                                 args: Vec::new(),
                             },
+                            loc: None,
                         },
                         MlirInst {
                             result: None,
@@ -1330,6 +1384,7 @@ fn mlir_to_wasm_lowering_covers_remaining_scalar_and_memref_branches() -> RookRe
                                             callee: "rook_fn_helper".to_owned(),
                                             args: vec![MlirVal(1)],
                                         },
+                                        loc: None,
                                     }],
                                 },
                                 else_body: MlirBlock {
@@ -1341,14 +1396,17 @@ fn mlir_to_wasm_lowering_covers_remaining_scalar_and_memref_branches() -> RookRe
                                                 callee: "rook_fn_helper".to_owned(),
                                                 args: Vec::new(),
                                             },
+                                            loc: None,
                                         },
                                         MlirInst {
                                             result: None,
                                             op: MlirOp::FuncReturn { value: MlirVal(2) },
+                                            loc: None,
                                         },
                                     ],
                                 },
                             },
+                            loc: None,
                         },
                         MlirInst {
                             result: None,
@@ -1363,15 +1421,18 @@ fn mlir_to_wasm_lowering_covers_remaining_scalar_and_memref_branches() -> RookRe
                                                 callee: "rook_fn_helper".to_owned(),
                                                 args: vec![MlirVal(1)],
                                             },
+                                            loc: None,
                                         },
                                         MlirInst {
                                             result: None,
                                             op: MlirOp::FuncReturn { value: MlirVal(1) },
+                                            loc: None,
                                         },
                                     ],
                                 },
                                 else_body: MlirBlock { insts: Vec::new() },
                             },
+                            loc: None,
                         },
                         // 4. Matching call followed by `FuncReturn` where callee ret `I32` != caller ret `I64`
                         MlirInst {
@@ -1380,10 +1441,12 @@ fn mlir_to_wasm_lowering_covers_remaining_scalar_and_memref_branches() -> RookRe
                                 callee: "rook_fn_helper".to_owned(),
                                 args: vec![MlirVal(1)],
                             },
+                            loc: None,
                         },
                         MlirInst {
                             result: None,
                             op: MlirOp::FuncReturn { value: MlirVal(4) },
+                            loc: None,
                         },
                     ],
                 },
@@ -2035,6 +2098,7 @@ fn wasi_linker_strip_policy_and_standalone_driver_ir_cover_all_branches() -> Roo
                 insts: vec![MlirInst {
                     result: None,
                     op: MlirOp::FuncReturn { value: MlirVal(1) },
+                    loc: None,
                 }],
             },
             next_val: 2,

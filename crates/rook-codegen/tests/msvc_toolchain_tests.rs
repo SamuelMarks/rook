@@ -1005,6 +1005,7 @@ fn pe_fused_launcher_win32_quoting_clang_host_driver_and_win64_simd_ir() -> Rook
                             output: MlirVal(1),
                             tile_size: None,
                         },
+                        loc: None,
                     },
                     MlirInst {
                         result: Some((MlirVal(3), MlirType::MemRef1D(MlirElemTy::F64))),
@@ -1015,10 +1016,12 @@ fn pe_fused_launcher_win32_quoting_clang_host_driver_and_win64_simd_ir() -> Rook
                             output: MlirVal(1),
                             tile_size: None,
                         },
+                        loc: None,
                     },
                     MlirInst {
                         result: None,
                         op: MlirOp::FuncReturn { value: MlirVal(3) },
+                        loc: None,
                     },
                 ],
             },
@@ -1155,6 +1158,7 @@ fn wasm_llvm_ir_lowering_covers_32bit_ptr_fma_matmul_and_musttail() -> RookResul
                                 output: MlirVal(1),
                                 tile_size: None,
                             },
+                            loc: None,
                         },
                         MlirInst {
                             result: Some((MlirVal(4), MlirType::MemRef2D(MlirElemTy::F64))),
@@ -1162,6 +1166,7 @@ fn wasm_llvm_ir_lowering_covers_32bit_ptr_fma_matmul_and_musttail() -> RookResul
                                 lhs: MlirVal(1),
                                 rhs: MlirVal(1),
                             },
+                            loc: None,
                         },
                         MlirInst {
                             result: None,
@@ -1172,6 +1177,7 @@ fn wasm_llvm_ir_lowering_covers_32bit_ptr_fma_matmul_and_musttail() -> RookResul
                                 iter_args: Vec::new(),
                                 body: MlirBlock { insts: Vec::new() },
                             },
+                            loc: None,
                         },
                         MlirInst {
                             result: Some((MlirVal(6), MlirType::MemRef1D(MlirElemTy::F64))),
@@ -1179,10 +1185,12 @@ fn wasm_llvm_ir_lowering_covers_32bit_ptr_fma_matmul_and_musttail() -> RookResul
                                 callee: "rook_fn_kern".to_owned(),
                                 args: vec![MlirVal(3), MlirVal(2)],
                             },
+                            loc: None,
                         },
                         MlirInst {
                             result: None,
                             op: MlirOp::FuncReturn { value: MlirVal(6) },
+                            loc: None,
                         },
                     ],
                 },
@@ -1201,6 +1209,7 @@ fn wasm_llvm_ir_lowering_covers_32bit_ptr_fma_matmul_and_musttail() -> RookResul
                                 callee: "other_fn".to_owned(),
                                 args: vec![MlirVal(1)],
                             },
+                            loc: None,
                         },
                         // 2. Self callee with `result: None` (`let Some((rv, rty)) = res_info` false)
                         MlirInst {
@@ -1209,6 +1218,7 @@ fn wasm_llvm_ir_lowering_covers_32bit_ptr_fma_matmul_and_musttail() -> RookResul
                                 callee: "rook_fn_tail_edges".to_owned(),
                                 args: vec![MlirVal(1)],
                             },
+                            loc: None,
                         },
                         // 3. Self callee with mismatched return type (`rty == fn_ret_ty` false)
                         MlirInst {
@@ -1217,6 +1227,7 @@ fn wasm_llvm_ir_lowering_covers_32bit_ptr_fma_matmul_and_musttail() -> RookResul
                                 callee: "rook_fn_tail_edges".to_owned(),
                                 args: vec![MlirVal(1)],
                             },
+                            loc: None,
                         },
                         // 4. Self callee at end of nested block (`block.insts.get(idx + 1)` false)
                         MlirInst {
@@ -1230,10 +1241,12 @@ fn wasm_llvm_ir_lowering_covers_32bit_ptr_fma_matmul_and_musttail() -> RookResul
                                             callee: "rook_fn_tail_edges".to_owned(),
                                             args: vec![MlirVal(1)],
                                         },
+                                        loc: None,
                                     }],
                                 },
                                 else_body: MlirBlock { insts: Vec::new() },
                             },
+                            loc: None,
                         },
                         // 5. Self callee followed by `FuncReturn` of a different value (`matches!` false)
                         MlirInst {
@@ -1242,10 +1255,12 @@ fn wasm_llvm_ir_lowering_covers_32bit_ptr_fma_matmul_and_musttail() -> RookResul
                                 callee: "rook_fn_tail_edges".to_owned(),
                                 args: vec![MlirVal(1)],
                             },
+                            loc: None,
                         },
                         MlirInst {
                             result: None,
                             op: MlirOp::FuncReturn { value: MlirVal(1) },
+                            loc: None,
                         },
                     ],
                 },

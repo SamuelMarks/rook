@@ -7,6 +7,7 @@
 use crate::ids::SymbolId;
 use crate::scalars::RDouble;
 use core::fmt;
+pub use rook_error::RLanguageVersion;
 use rook_error::{RookError, RookResult};
 
 /// R 4.x character element encoding tag (`Encoding(x)`).

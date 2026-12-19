@@ -407,6 +407,7 @@ dependencies = [
 name = "rook-wasm"
 version = "0.0.1"
 dependencies = [
+ "rook-ast",
  "rook-codegen",
  "rook-core",
  "rook-error",
@@ -418,6 +419,7 @@ dependencies = [
  "rook-sema",
  "rook-source",
  "rook-unparser",
+ "serde_json",
 ]
 
 [[package]]

@@ -244,6 +244,8 @@ pub struct DebuggerState {
     pub error_snapshot_captured: bool,
     /// Most recent unhandled error call-stack snapshot (outermost first, innermost last).
     pub last_traceback: Vec<TracebackFrame>,
+    /// Optional non-blocking step-debugger probe installed by WebAssembly showcase debug sessions.
+    pub step_probe: Option<crate::step_checkpoint::NonBlockingStepProbe>,
 }
 
 impl Default for DebuggerState {
@@ -263,22 +265,35 @@ impl Default for DebuggerState {
             suspended_hooks: false,
             error_snapshot_captured: false,
             last_traceback: Vec::new(),
+            step_probe: None,
         }
     }
 }
 
 impl DebuggerState {
+    /// Returns `true` when an installed [`crate::step_checkpoint::NonBlockingStepProbe`] has captured a pause snapshot.
+    ///
+    /// # Returns
+    /// `true` iff `self.step_probe` has `captured.is_some()`.
+    #[must_use]
+    pub fn step_probe_yielded(&self) -> bool {
+        self.step_probe
+            .as_ref()
+            .is_some_and(|p| p.captured.is_some())
+    }
+
     /// Returns `true` when closure invocations must use full [`CallFrame`] execution rather than `FastPlan`.
     ///
     /// # Returns
-    /// `true` when any closure debug/trace hook or single-step mode is active.
+    /// `true` when any closure debug/trace hook, single-step mode, or non-blocking step probe is active.
     #[must_use]
     pub fn requires_frame_hooks(&self) -> bool {
         !self.suspended_hooks
             && (!self.debugged_closures.is_empty()
                 || !self.traced_closures.is_empty()
                 || !self.traced_names.is_empty()
-                || self.step_mode != StepMode::Run)
+                || self.step_mode != StepMode::Run
+                || self.step_probe.is_some())
     }
 }
 
@@ -478,6 +493,9 @@ impl Vm {
             return Ok(());
         }
 
+        // 0. Check non-blocking step debugger probe (WASM showcase step sessions)
+        self.on_step_probe_boundary(stmt_srcref, env_id)?;
+
         // 1. Check `trace(..., at = k)` on the active closure frame
         let at_trace = self
             .call_stack
@@ -572,6 +590,14 @@ impl Vm {
         self.maybe_record_profiler_tick();
         if self.debugger.suspended_hooks {
             return Ok(None);
+        }
+
+        if !crate::step_checkpoint::is_nonempty_brace_block(cl_body) {
+            let probe_sr = cl_body
+                .attrs()
+                .and_then(|a| a.custom.get("srcref").cloned())
+                .or_else(|| self.call_stack.last().and_then(|f| f.srcref.clone()));
+            self.on_step_probe_boundary(probe_sr.as_ref(), frame_env)?;
         }
 
         let call_head_name = if let RVal::Call(lc) = full_call

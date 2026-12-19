@@ -7,9 +7,13 @@
 //! `@rook_rt_release` COW reference-count calls.
 
 use crate::context::{CodegenContext, OptLevel, codegen_err};
+use crate::line_corr::{
+    LineCorrelationMap, OutputLineCursor, next_output_line_1based, record_line_correlation,
+    shift_line_correlations,
+};
 use crate::mlir::{
-    ElementalKernelOp, MlirBlock, MlirElemTy, MlirFunc, MlirModule, MlirOp, MlirType, MlirVal,
-    sanitize_ident,
+    ElementalKernelOp, MlirBlock, MlirElemTy, MlirFunc, MlirInst, MlirModule, MlirOp, MlirType,
+    MlirVal, sanitize_ident,
 };
 use crate::target_spec::{BinaryObjectFormat, CallingConvAbi};
 use core::fmt::Write as _;
@@ -139,6 +143,10 @@ struct LlvmFuncEmitter<'a> {
     ext_decls: &'a mut BTreeMap<String, (String, Vec<String>)>,
     /// Distinct `f64` SIMD lane widths referenced by `@llvm.fma.v<N>f64` / `@llvm.sqrt.v<N>f64`.
     used_f64_vec_lanes: &'a mut Vec<u32>,
+    /// Mapping from 1-based `body_ir` line number to 1-based R source line number.
+    body_line_map: &'a mut BTreeMap<u32, u32>,
+    /// Incremental line counter over `out`.
+    line_cursor: &'a mut OutputLineCursor,
     /// Counter for unique local temporary registers (`%t1`, `%t2`, ...) and basic-block labels.
     tmp_id: u32,
 }
@@ -341,9 +349,12 @@ impl LlvmFuncEmitter<'_> {
     ) -> bool {
         let mut idx = 0usize;
         while let Some(inst) = block.insts.get(idx) {
+            let start_line = self.line_cursor.next_line_1based(self.out);
+            if let Some(ref loc) = inst.loc {
+                let _ = writeln!(self.out, " {}", loc.format_llvm_dbg_suffix());
+            }
             let res_info = inst.result.map(|(v, mty)| (v, LlvmTy::from_mlir(mty)));
-            let rty_or_ptr = res_info.map_or(LlvmTy::Ptr, |(_, t)| t);
-            if let MlirOp::RuntimeCall { callee, args } = &inst.op
+            let is_musttail = if let MlirOp::RuntimeCall { callee, args } = &inst.op
                 && self.flags.has_tail_call
                 && *callee == self.current_fn_sym
                 && let Some((rv, rty)) = res_info
@@ -352,224 +363,267 @@ impl LlvmFuncEmitter<'_> {
                 && matches!(next_inst.op, MlirOp::FuncReturn { value } if value == rv)
             {
                 self.emit_musttail_self_return(callee, args, rty);
+                true
+            } else {
+                false
+            };
+            idx = idx.saturating_add(1);
+            let did_ret = if is_musttail {
+                true
+            } else {
+                self.emit_single_inst_op(inst, res_info, fn_ret_ty, yield_targets, cond_slot)
+            };
+            if let Some(ref loc) = inst.loc {
+                let end_line = self
+                    .line_cursor
+                    .last_written_line_1based(self.out, start_line);
+                let src_line = loc.line.raw();
+                for out_line in start_line..=end_line {
+                    self.body_line_map.entry(out_line).or_insert(src_line);
+                }
+            }
+            if did_ret {
                 return true;
             }
-            idx = idx.saturating_add(1);
-            match &inst.op {
-                MlirOp::ArithConstant { literal } => {
-                    let lit = normalize_llvm_const(literal, rty_or_ptr);
-                    self.store_opt(res_info, &lit);
+        }
+        false
+    }
+
+    /// Lowers the operation body of a single [`MlirInst`] into `self.out`.
+    ///
+    /// # Arguments
+    /// * `inst` - Source [`MlirInst`].
+    /// * `res_info` - Optional `(MlirVal, LlvmTy)` result slot binding.
+    /// * `fn_ret_ty` - Enclosing function return [`LlvmTy`].
+    /// * `yield_targets` - Optional `alloca` slot names for `scf.yield` / `scf.condition`.
+    /// * `cond_slot` - Optional `i1` `alloca` slot name for `scf.condition`.
+    ///
+    /// # Returns
+    /// `true` when `inst` emitted an unconditional `ret` terminator.
+    #[allow(clippy::too_many_lines)]
+    fn emit_single_inst_op(
+        &mut self,
+        inst: &MlirInst,
+        res_info: Option<(MlirVal, LlvmTy)>,
+        fn_ret_ty: LlvmTy,
+        yield_targets: &[String],
+        cond_slot: Option<&str>,
+    ) -> bool {
+        let rty_or_ptr = res_info.map_or(LlvmTy::Ptr, |(_, t)| t);
+        match &inst.op {
+            MlirOp::ArithConstant { literal } => {
+                let lit = normalize_llvm_const(literal, rty_or_ptr);
+                self.store_opt(res_info, &lit);
+            }
+            MlirOp::MemRefAlloc { len, elem, no_na } => {
+                let (len_r, _) = self.load_val(*len);
+                let elem_code = match elem {
+                    MlirElemTy::I1 => 1,
+                    MlirElemTy::I8 => 2,
+                    MlirElemTy::I32 => 3,
+                    MlirElemTy::I64 => 4,
+                    MlirElemTy::F64 => 5,
+                };
+                let reg = self.fresh_reg();
+                let _ = writeln!(
+                    self.out,
+                    "  {reg} = call ptr @rook_rt_alloc_vec(i64 {len_r}, i32 {elem_code}, i1 {})",
+                    *no_na
+                );
+                self.store_opt(res_info, &reg);
+            }
+            MlirOp::LinalgFill { value, dst } => {
+                let (dst_r, _) = self.load_val(*dst);
+                let _ = self.load_val(*value);
+                let _ = writeln!(self.out, "  call void @rook_rt_fill_zero(ptr {dst_r})");
+            }
+            MlirOp::LinalgGeneric1D {
+                kernel,
+                elem,
+                inputs,
+                output,
+                ..
+            } => {
+                let (out_r, _) = self.load_val(*output);
+                for &iv in inputs {
+                    let _ = self.load_val(iv);
                 }
-                MlirOp::MemRefAlloc { len, elem, no_na } => {
-                    let (len_r, _) = self.load_val(*len);
-                    let elem_code = match elem {
-                        MlirElemTy::I1 => 1,
-                        MlirElemTy::I8 => 2,
-                        MlirElemTy::I32 => 3,
-                        MlirElemTy::I64 => 4,
-                        MlirElemTy::F64 => 5,
-                    };
-                    let reg = self.fresh_reg();
+                let _ = writeln!(
+                    self.out,
+                    "  ; scalar linalg.generic {} ({})",
+                    kernel.as_str(),
+                    elem.as_str()
+                );
+                self.store_opt(res_info, &out_r);
+            }
+            MlirOp::SimdElementalLoop {
+                kernel,
+                vec_ty,
+                inputs,
+                output,
+                ..
+            } => self.emit_simd_loop(*kernel, *vec_ty, inputs, *output, res_info),
+            MlirOp::LinalgMatmul { lhs, rhs } => {
+                let (lr, _) = self.load_val(*lhs);
+                let (rr, _) = self.load_val(*rhs);
+                let dst = self.fresh_reg();
+                let _ = writeln!(
+                    self.out,
+                    "  {dst} = call ptr @rook_rt_matmul_blas(ptr {lr}, ptr {rr}) ; dispatches cblas_dgemm"
+                );
+                if !self.flags.is_wasm {
+                    self.ext_decls.insert(
+                        "cblas_dgemm".to_owned(),
+                        (
+                            "void".to_owned(),
+                            vec![
+                                "i32".to_owned(),
+                                "i32".to_owned(),
+                                "i32".to_owned(),
+                                "i32".to_owned(),
+                                "i32".to_owned(),
+                                "i32".to_owned(),
+                                "double".to_owned(),
+                                "ptr".to_owned(),
+                                "i32".to_owned(),
+                                "ptr".to_owned(),
+                                "i32".to_owned(),
+                                "double".to_owned(),
+                                "ptr".to_owned(),
+                                "i32".to_owned(),
+                            ],
+                        ),
+                    );
                     let _ = writeln!(
                         self.out,
-                        "  {reg} = call ptr @rook_rt_alloc_vec(i64 {len_r}, i32 {elem_code}, i1 {})",
-                        *no_na
+                        "  call void @cblas_dgemm(i32 102, i32 111, i32 111, i32 0, i32 0, i32 0, double 1.0, ptr {lr}, i32 1, ptr {rr}, i32 1, double 0.0, ptr {dst}, i32 1)"
                     );
-                    self.store_opt(res_info, &reg);
                 }
-                MlirOp::LinalgFill { value, dst } => {
-                    let (dst_r, _) = self.load_val(*dst);
-                    let _ = self.load_val(*value);
-                    let _ = writeln!(self.out, "  call void @rook_rt_fill_zero(ptr {dst_r})");
-                }
-                MlirOp::LinalgGeneric1D {
-                    kernel,
-                    elem,
-                    inputs,
-                    output,
-                    ..
-                } => {
-                    let (out_r, _) = self.load_val(*output);
-                    for &iv in inputs {
-                        let _ = self.load_val(iv);
-                    }
+                self.store_opt(res_info, &dst);
+            }
+            MlirOp::MemRefDim { buffer } => {
+                let (br, _) = self.load_val(*buffer);
+                let reg = self.fresh_reg();
+                let _ = writeln!(self.out, "  {reg} = call i64 @rook_rt_buf_len(ptr {br})");
+                self.store_opt(res_info, &reg);
+            }
+            MlirOp::MemRefLoad { buffer, index } => {
+                let (br, _) = self.load_val(*buffer);
+                let (ir, _) = self.load_val(*index);
+                let ptr_r = self.fresh_reg();
+                let val_r = self.fresh_reg();
+                let ts = rty_or_ptr.as_llvm_str();
+                let _ = writeln!(
+                    self.out,
+                    "  {ptr_r} = getelementptr inbounds {ts}, ptr {br}, i64 {ir}"
+                );
+                let _ = writeln!(self.out, "  {val_r} = load {ts}, ptr {ptr_r}");
+                self.store_opt(res_info, &val_r);
+            }
+            MlirOp::MemRefStore {
+                value,
+                buffer,
+                index,
+            } => {
+                let (vr, vty) = self.load_val(*value);
+                let (br, _) = self.load_val(*buffer);
+                let (ir, _) = self.load_val(*index);
+                let ptr_r = self.fresh_reg();
+                let ts = vty.as_llvm_str();
+                let _ = writeln!(
+                    self.out,
+                    "  {ptr_r} = getelementptr inbounds {ts}, ptr {br}, i64 {ir}"
+                );
+                let _ = writeln!(self.out, "  store {ts} {vr}, ptr {ptr_r}");
+            }
+            MlirOp::ArithBinary { mnemonic, lhs, rhs } => {
+                let (lr, lty) = self.load_val(*lhs);
+                let (rr, _) = self.load_val(*rhs);
+                let reg = self.emit_llvm_binary(mnemonic, &lr, &rr, lty, rty_or_ptr);
+                self.store_opt(res_info, &reg);
+            }
+            MlirOp::UnaryIntrinsic { mnemonic, input } => {
+                let (ir, ity) = self.load_val(*input);
+                let reg = self.emit_llvm_unary(mnemonic, &ir, ity);
+                self.store_opt(res_info, &reg);
+            }
+            MlirOp::Retain { value } => {
+                let (vr, _) = self.load_val(*value);
+                let _ = writeln!(self.out, "  call void @rook_rt_retain(ptr {vr})");
+            }
+            MlirOp::Release { value } => {
+                let (vr, _) = self.load_val(*value);
+                let _ = writeln!(self.out, "  call void @rook_rt_release(ptr {vr})");
+            }
+            MlirOp::EnsureUnique { input } => {
+                let (ir, _) = self.load_val(*input);
+                let reg = self.fresh_reg();
+                let _ = writeln!(
+                    self.out,
+                    "  {reg} = call ptr @rook_rt_ensure_unique(ptr {ir})"
+                );
+                self.store_opt(res_info, &reg);
+            }
+            MlirOp::RuntimeCall { callee, args } => {
+                self.emit_runtime_call(callee, args, res_info);
+            }
+            MlirOp::ScfIf {
+                cond,
+                then_body,
+                else_body,
+            } => self.emit_scf_if(*cond, then_body, else_body, fn_ret_ty, res_info),
+            MlirOp::ScfFor {
+                iv,
+                lower,
+                upper,
+                iter_args,
+                body,
+            } => self.emit_scf_for(*iv, *lower, *upper, iter_args, body, fn_ret_ty, res_info),
+            MlirOp::ScfWhile {
+                init_args,
+                cond_block,
+                body_block,
+            } => self.emit_scf_while(init_args, cond_block, body_block, fn_ret_ty, res_info),
+            MlirOp::ScfYield { values } => {
+                for (yv, slot_name) in values.iter().zip(yield_targets.iter()) {
+                    let (yr, yty) = self.load_val(*yv);
                     let _ = writeln!(
                         self.out,
-                        "  ; scalar linalg.generic {} ({})",
-                        kernel.as_str(),
-                        elem.as_str()
+                        "  store {} {yr}, ptr {slot_name}",
+                        yty.as_llvm_str()
                     );
-                    self.store_opt(res_info, &out_r);
                 }
-                MlirOp::SimdElementalLoop {
-                    kernel,
-                    vec_ty,
-                    inputs,
-                    output,
-                    ..
-                } => self.emit_simd_loop(*kernel, *vec_ty, inputs, *output, res_info),
-                MlirOp::LinalgMatmul { lhs, rhs } => {
-                    let (lr, _) = self.load_val(*lhs);
-                    let (rr, _) = self.load_val(*rhs);
-                    let dst = self.fresh_reg();
+            }
+            MlirOp::ScfCondition { cond, args } => {
+                let (cr, cty) = self.load_val(*cond);
+                let cslot = cond_slot.unwrap_or("%slot_m1");
+                if cty == LlvmTy::I1 {
+                    let _ = writeln!(self.out, "  store i1 {cr}, ptr {cslot}");
+                } else {
+                    let _ = writeln!(self.out, "  store i1 false, ptr {cslot}");
+                }
+                for (av, slot_name) in args.iter().zip(yield_targets.iter()) {
+                    let (ar, aty) = self.load_val(*av);
                     let _ = writeln!(
                         self.out,
-                        "  {dst} = call ptr @rook_rt_matmul_blas(ptr {lr}, ptr {rr}) ; dispatches cblas_dgemm"
+                        "  store {} {ar}, ptr {slot_name}",
+                        aty.as_llvm_str()
                     );
-                    if !self.flags.is_wasm {
-                        self.ext_decls.insert(
-                            "cblas_dgemm".to_owned(),
-                            (
-                                "void".to_owned(),
-                                vec![
-                                    "i32".to_owned(),
-                                    "i32".to_owned(),
-                                    "i32".to_owned(),
-                                    "i32".to_owned(),
-                                    "i32".to_owned(),
-                                    "i32".to_owned(),
-                                    "double".to_owned(),
-                                    "ptr".to_owned(),
-                                    "i32".to_owned(),
-                                    "ptr".to_owned(),
-                                    "i32".to_owned(),
-                                    "double".to_owned(),
-                                    "ptr".to_owned(),
-                                    "i32".to_owned(),
-                                ],
-                            ),
-                        );
-                        let _ = writeln!(
-                            self.out,
-                            "  call void @cblas_dgemm(i32 102, i32 111, i32 111, i32 0, i32 0, i32 0, double 1.0, ptr {lr}, i32 1, ptr {rr}, i32 1, double 0.0, ptr {dst}, i32 1)"
-                        );
-                    }
-                    self.store_opt(res_info, &dst);
                 }
-                MlirOp::MemRefDim { buffer } => {
-                    let (br, _) = self.load_val(*buffer);
-                    let reg = self.fresh_reg();
-                    let _ = writeln!(self.out, "  {reg} = call i64 @rook_rt_buf_len(ptr {br})");
-                    self.store_opt(res_info, &reg);
-                }
-                MlirOp::MemRefLoad { buffer, index } => {
-                    let (br, _) = self.load_val(*buffer);
-                    let (ir, _) = self.load_val(*index);
-                    let ptr_r = self.fresh_reg();
-                    let val_r = self.fresh_reg();
-                    let ts = rty_or_ptr.as_llvm_str();
+            }
+            MlirOp::FuncReturn { value } => {
+                let (vr, vty) = self.load_val(*value);
+                if vty == fn_ret_ty {
+                    let _ = writeln!(self.out, "  ret {} {vr}", fn_ret_ty.as_llvm_str());
+                } else {
                     let _ = writeln!(
                         self.out,
-                        "  {ptr_r} = getelementptr inbounds {ts}, ptr {br}, i64 {ir}"
+                        "  ret {} {}",
+                        fn_ret_ty.as_llvm_str(),
+                        fn_ret_ty.zero_lit()
                     );
-                    let _ = writeln!(self.out, "  {val_r} = load {ts}, ptr {ptr_r}");
-                    self.store_opt(res_info, &val_r);
                 }
-                MlirOp::MemRefStore {
-                    value,
-                    buffer,
-                    index,
-                } => {
-                    let (vr, vty) = self.load_val(*value);
-                    let (br, _) = self.load_val(*buffer);
-                    let (ir, _) = self.load_val(*index);
-                    let ptr_r = self.fresh_reg();
-                    let ts = vty.as_llvm_str();
-                    let _ = writeln!(
-                        self.out,
-                        "  {ptr_r} = getelementptr inbounds {ts}, ptr {br}, i64 {ir}"
-                    );
-                    let _ = writeln!(self.out, "  store {ts} {vr}, ptr {ptr_r}");
-                }
-                MlirOp::ArithBinary { mnemonic, lhs, rhs } => {
-                    let (lr, lty) = self.load_val(*lhs);
-                    let (rr, _) = self.load_val(*rhs);
-                    let reg = self.emit_llvm_binary(mnemonic, &lr, &rr, lty, rty_or_ptr);
-                    self.store_opt(res_info, &reg);
-                }
-                MlirOp::UnaryIntrinsic { mnemonic, input } => {
-                    let (ir, ity) = self.load_val(*input);
-                    let reg = self.emit_llvm_unary(mnemonic, &ir, ity);
-                    self.store_opt(res_info, &reg);
-                }
-                MlirOp::Retain { value } => {
-                    let (vr, _) = self.load_val(*value);
-                    let _ = writeln!(self.out, "  call void @rook_rt_retain(ptr {vr})");
-                }
-                MlirOp::Release { value } => {
-                    let (vr, _) = self.load_val(*value);
-                    let _ = writeln!(self.out, "  call void @rook_rt_release(ptr {vr})");
-                }
-                MlirOp::EnsureUnique { input } => {
-                    let (ir, _) = self.load_val(*input);
-                    let reg = self.fresh_reg();
-                    let _ = writeln!(
-                        self.out,
-                        "  {reg} = call ptr @rook_rt_ensure_unique(ptr {ir})"
-                    );
-                    self.store_opt(res_info, &reg);
-                }
-                MlirOp::RuntimeCall { callee, args } => {
-                    self.emit_runtime_call(callee, args, res_info);
-                }
-                MlirOp::ScfIf {
-                    cond,
-                    then_body,
-                    else_body,
-                } => self.emit_scf_if(*cond, then_body, else_body, fn_ret_ty, res_info),
-                MlirOp::ScfFor {
-                    iv,
-                    lower,
-                    upper,
-                    iter_args,
-                    body,
-                } => self.emit_scf_for(*iv, *lower, *upper, iter_args, body, fn_ret_ty, res_info),
-                MlirOp::ScfWhile {
-                    init_args,
-                    cond_block,
-                    body_block,
-                } => self.emit_scf_while(init_args, cond_block, body_block, fn_ret_ty, res_info),
-                MlirOp::ScfYield { values } => {
-                    for (yv, slot_name) in values.iter().zip(yield_targets.iter()) {
-                        let (yr, yty) = self.load_val(*yv);
-                        let _ = writeln!(
-                            self.out,
-                            "  store {} {yr}, ptr {slot_name}",
-                            yty.as_llvm_str()
-                        );
-                    }
-                }
-                MlirOp::ScfCondition { cond, args } => {
-                    let (cr, cty) = self.load_val(*cond);
-                    let cslot = cond_slot.unwrap_or("%slot_m1");
-                    if cty == LlvmTy::I1 {
-                        let _ = writeln!(self.out, "  store i1 {cr}, ptr {cslot}");
-                    } else {
-                        let _ = writeln!(self.out, "  store i1 false, ptr {cslot}");
-                    }
-                    for (av, slot_name) in args.iter().zip(yield_targets.iter()) {
-                        let (ar, aty) = self.load_val(*av);
-                        let _ = writeln!(
-                            self.out,
-                            "  store {} {ar}, ptr {slot_name}",
-                            aty.as_llvm_str()
-                        );
-                    }
-                }
-                MlirOp::FuncReturn { value } => {
-                    let (vr, vty) = self.load_val(*value);
-                    if vty == fn_ret_ty {
-                        let _ = writeln!(self.out, "  ret {} {vr}", fn_ret_ty.as_llvm_str());
-                    } else {
-                        let _ = writeln!(
-                            self.out,
-                            "  ret {} {}",
-                            fn_ret_ty.as_llvm_str(),
-                            fn_ret_ty.zero_lit()
-                        );
-                    }
-                    return true;
-                }
+                return true;
             }
         }
         false
@@ -1207,10 +1261,29 @@ impl LlvmFuncEmitter<'_> {
 /// # Errors
 /// Returns [`rook_error::RookError::Codegen`] if `module.funcs` is empty.
 pub fn translate_mlir_to_llvm_ir(ctx: &CodegenContext, module: &MlirModule) -> RookResult<String> {
+    translate_mlir_to_llvm_ir_correlated(ctx, module).map(|(ir, _)| ir)
+}
+
+/// Translates a non-empty [`MlirModule`] into standalone LLVM IR (`.ll`) with `; !dbg` provenance
+/// comments and exact `source_line -> llvm_line_range` spans.
+///
+/// # Arguments
+/// * `ctx` - [`CodegenContext`] supplying target datalayout, triple, ABI, and SIMD features.
+/// * `module` - Optimized [`MlirModule`] to translate.
+///
+/// # Returns
+/// Pair `(llvm_ir_text, line_correlations)`.
+///
+/// # Errors
+/// Returns [`rook_error::RookError::Codegen`] if `module.funcs` is empty.
+pub fn translate_mlir_to_llvm_ir_correlated(
+    ctx: &CodegenContext,
+    module: &MlirModule,
+) -> RookResult<(String, LineCorrelationMap)> {
     if module.funcs.is_empty() {
         return Err(codegen_err("cannot translate empty MlirModule to LLVM IR"));
     }
-    Ok(translate_mlir_nonempty(ctx, module))
+    Ok(translate_mlir_nonempty_correlated(ctx, module))
 }
 
 /// Formats a target-ABI-accurate LLVM IR call sequence to an `extern "C"` function returning
@@ -1280,18 +1353,31 @@ pub fn format_extern_sexp_abi_call(
 /// # Returns
 /// Complete `.ll` LLVM IR text.
 pub(crate) fn translate_mlir_nonempty(ctx: &CodegenContext, module: &MlirModule) -> String {
+    translate_mlir_nonempty_correlated(ctx, module).0
+}
+
+/// Translates a non-empty [`MlirModule`] into standalone LLVM IR (`.ll`) and returns exact
+/// `source_line -> llvm_line_range` spans.
+///
+/// # Arguments
+/// * `ctx` - [`CodegenContext`].
+/// * `module` - Non-empty [`MlirModule`].
+///
+/// # Returns
+/// Pair `(llvm_ir_text, line_correlations)`.
+fn translate_mlir_nonempty_correlated(
+    ctx: &CodegenContext,
+    module: &MlirModule,
+) -> (String, LineCorrelationMap) {
     let mut header = String::new();
-    let abi = ctx.target.calling_conv_abi();
     let is_wasm = ctx.target.is_wasm();
-    let has_relaxed_simd = ctx.target.features.contains("+relaxed-simd");
-    let has_tail_call = ctx.target.features.contains("+tail-call");
     let flags = TargetLoweringFlags {
         pointer_width: ctx.target.pointer_width,
         is_wasm,
-        has_relaxed_simd,
-        has_tail_call,
+        has_relaxed_simd: ctx.target.features.contains("+relaxed-simd"),
+        has_tail_call: ctx.target.features.contains("+tail-call"),
     };
-    let abi_tag = match abi {
+    let abi_tag = match ctx.target.calling_conv_abi() {
         CallingConvAbi::SysVAmd64 => "sysv-amd64",
         CallingConvAbi::Win64Msvc => "win64-msvc-sret",
         CallingConvAbi::Aapcs64 => "aapcs64",
@@ -1341,6 +1427,8 @@ pub(crate) fn translate_mlir_nonempty(ctx: &CodegenContext, module: &MlirModule)
     let mut body_ir = String::new();
     let mut ext_decls: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
     let mut used_f64_vec_lanes = vec![ctx.target.f64_simd_lanes];
+    let mut body_line_map: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut line_cursor = OutputLineCursor::new();
 
     for func in &module.funcs {
         emit_llvm_func(
@@ -1350,6 +1438,8 @@ pub(crate) fn translate_mlir_nonempty(ctx: &CodegenContext, module: &MlirModule)
             &mut body_ir,
             &mut ext_decls,
             &mut used_f64_vec_lanes,
+            &mut body_line_map,
+            &mut line_cursor,
         );
     }
 
@@ -1358,7 +1448,14 @@ pub(crate) fn translate_mlir_nonempty(ctx: &CodegenContext, module: &MlirModule)
         let _ = writeln!(header, "declare {ret_s} @{sym}({})", arg_tys.join(", "));
     }
     let _ = writeln!(header);
+    let header_line_offset = next_output_line_1based(&header).saturating_sub(1);
     header.push_str(&body_ir);
+
+    let mut body_corr = LineCorrelationMap::new();
+    for (&out_line, &src_line) in &body_line_map {
+        record_line_correlation(&mut body_corr, src_line, out_line, out_line);
+    }
+    let shifted_corr = shift_line_correlations(&body_corr, header_line_offset);
 
     let opt_attr = if ctx.opt_level == OptLevel::O0 {
         "noinline optnone"
@@ -1377,7 +1474,7 @@ pub(crate) fn translate_mlir_nonempty(ctx: &CodegenContext, module: &MlirModule)
     );
     let _ = writeln!(header, "!0 = distinct !{{!0, !1}}");
     let _ = writeln!(header, "!1 = !{{!\"llvm.loop.vectorize.enable\", i1 true}}");
-    header
+    (header, shifted_corr)
 }
 
 /// Appends deduplicated vector math intrinsic declarations (`@llvm.fma.*` / `@llvm.fmuladd.*` /
@@ -1424,6 +1521,9 @@ fn emit_vec_intrinsic_decls(
 /// * `out` - Destination LLVM IR body string.
 /// * `ext_decls` - Collected external runtime symbol signatures.
 /// * `used_f64_vec_lanes` - Collected `f64` SIMD lane widths for intrinsic declarations.
+/// * `body_line_map` - Body-relative 1-based output-line-to-source-line provenance map.
+/// * `line_cursor` - Incremental [`OutputLineCursor`] tracking emitted `body_ir` lines.
+#[allow(clippy::too_many_arguments)]
 fn emit_llvm_func(
     func: &MlirFunc,
     flags: TargetLoweringFlags,
@@ -1431,6 +1531,8 @@ fn emit_llvm_func(
     out: &mut String,
     ext_decls: &mut BTreeMap<String, (String, Vec<String>)>,
     used_f64_vec_lanes: &mut Vec<u32>,
+    body_line_map: &mut BTreeMap<u32, u32>,
+    line_cursor: &mut OutputLineCursor,
 ) {
     let mut val_tys: BTreeMap<MlirVal, LlvmTy> = BTreeMap::new();
     for &(pv, pty) in &func.params {
@@ -1489,6 +1591,8 @@ fn emit_llvm_func(
         defined_funcs,
         ext_decls,
         used_f64_vec_lanes,
+        body_line_map,
+        line_cursor,
         tmp_id: 0,
     };
     let terminated = emitter.emit_block(&func.body, ret_lty, &[], None);

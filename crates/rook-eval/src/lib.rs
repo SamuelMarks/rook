@@ -74,6 +74,8 @@ pub mod stats_models;
 pub mod stats_numerics;
 /// Bundled clean-room R 4.6 standard packages and synthetic statistical datasets (`datasets::`).
 pub mod std_packages;
+/// Non-blocking WASM step-debugger probe and periodic VM checkpointing.
+pub mod step_checkpoint;
 /// String manipulation, character encoding, `iconv`, locale, and `sprintf` builtins.
 pub mod string_builtins;
 /// Subsetting (`[`, `[[`, `$`) and single-owner zero-copy subassignment (`[<-`, `[[<-`, `$<-`).
@@ -88,8 +90,8 @@ pub mod value;
 pub mod vm;
 
 use bundle::AotBundle;
-use lower_ast::parse_and_lower_r;
-use rook_core::FileId;
+use lower_ast::{parse_and_lower_r, parse_and_lower_r_for_version};
+use rook_core::{FileId, RLanguageVersion};
 use rook_error::RookResult;
 use value::{EvalFlow, EvalOutput, RVal, rt_err};
 use vm::Vm;
@@ -105,6 +107,10 @@ pub use pkg_manifest::{
     S3MethodDirective, is_valid_r_package_name, parse_collate_tokens, parse_dcf_key_values,
 };
 pub use std_packages::{DatasetKind, StdPackageKind};
+pub use step_checkpoint::{
+    DebugBindingSummary, NonBlockingStepProbe, PausedVmCapture, StepYieldReason, StepYieldRule,
+    VmPeriodicCheckpoint,
+};
 
 /// Persistent R 4.x evaluation session maintaining `.GlobalEnv`, S3/S4 tables, and captured stdout.
 pub struct RSession {
@@ -183,7 +189,7 @@ impl RSession {
                 hooks_srcref::parse_and_lower_r_with_srcref(&mut self.vm, file, "<text>", source)?;
             annotated
         } else {
-            parse_and_lower_r(file, source)?
+            parse_and_lower_r_for_version(file, source, self.vm.lang_version)?
         };
         let out = self.eval_statements(&stmts)?;
         Self::unwrap_top_flow(
@@ -200,6 +206,24 @@ impl RSession {
     /// * `width` - Target [`rook_core::PointerWidth`].
     pub const fn set_pointer_width(&mut self, width: rook_core::PointerWidth) {
         self.vm.set_pointer_width(width);
+    }
+
+    /// Returns the active [`RLanguageVersion`] configured on this session (defaults to [`RLanguageVersion::R4_6`]).
+    ///
+    /// # Returns
+    /// Active [`RLanguageVersion`].
+    #[must_use]
+    pub const fn language_version(&self) -> RLanguageVersion {
+        self.vm.lang_version
+    }
+
+    /// Configures the active [`RLanguageVersion`] (`R 4.0`..`R 4.6`) and refreshes `R.version` metadata in `baseenv()`.
+    ///
+    /// # Arguments
+    /// * `version` - Target [`RLanguageVersion`].
+    pub fn set_language_version(&mut self, version: RLanguageVersion) {
+        self.vm.lang_version = version;
+        self.vm.populate_phase34_base_metadata();
     }
 
     /// Registers a custom Rust [`rook_rt::AltRepBacking`] class on this session's `AltRepRegistry`.
@@ -343,6 +367,47 @@ impl RSession {
             }
         }
         Ok(last)
+    }
+
+    /// Evaluates a single top-level lowered statement in `.GlobalEnv`, checking any installed
+    /// [`step_checkpoint::NonBlockingStepProbe`] prior to evaluation and auto-`print()`ing visible results.
+    ///
+    /// # Arguments
+    /// * `stmt` - Lowered top-level [`RVal`] statement.
+    /// * `top_srcref` - Optional `"srcref"` attached to `stmt`.
+    ///
+    /// # Returns
+    /// `Ok(Some(out))` when `stmt` finished executing, or `Ok(None)` when an active
+    /// [`step_checkpoint::NonBlockingStepProbe`] yielded via [`EvalFlow::AbortToTopLevel`].
+    ///
+    /// # Errors
+    /// Propagates uncaught runtime [`rook_error::RookError`]s.
+    pub fn eval_single_top_statement(
+        &mut self,
+        stmt: &RVal,
+        top_srcref: Option<&RVal>,
+    ) -> RookResult<Option<EvalOutput>> {
+        self.vm.debugger.error_snapshot_captured = false;
+        if !step_checkpoint::is_nonempty_brace_block(stmt)
+            && self
+                .vm
+                .on_step_probe_boundary(top_srcref, Vm::GLOBAL_ENV)
+                .is_err()
+        {
+            return Ok(None);
+        }
+        match self.vm.eval_expr(stmt, Vm::GLOBAL_ENV) {
+            Ok(out) => {
+                if out.visible {
+                    let _ = Self::unwrap_top_flow(
+                        self.vm.eval_print(out.value.clone(), Vm::GLOBAL_ENV),
+                    )?;
+                }
+                Ok(Some(out))
+            }
+            Err(EvalFlow::AbortToTopLevel) if self.vm.debugger.step_probe_yielded() => Ok(None),
+            Err(other) => Self::unwrap_top_flow(Err(other)).map(Some),
+        }
     }
 
     /// Drains and returns all standard output accumulated since the previous call.

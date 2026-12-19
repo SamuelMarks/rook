@@ -1346,7 +1346,26 @@ impl Vm {
     ) -> FlowResult {
         let mut warns: Vec<&'static str> = Vec::new();
         let (val, invisible) = match name {
-            "grep" | "grepl" | "grepv" => (eval_grep_family(self, name, &args, &mut warns)?, false),
+            "grep" | "grepl" | "grepv" => {
+                if name == "grepv"
+                    && !self
+                        .lang_version
+                        .supports(rook_core::RLanguageVersion::R4_5)
+                {
+                    return Err(crate::value::EvalFlow::Error(
+                        rook_error::RookError::FeatureRequiresNewerRVersion {
+                            feature: "base 'grepv()'",
+                            required: rook_core::RLanguageVersion::R4_5,
+                            selected: self.lang_version,
+                            span: rook_core::Span::point(
+                                rook_core::FileId::MIN,
+                                rook_core::BytePos::ZERO,
+                            ),
+                        },
+                    ));
+                }
+                (eval_grep_family(self, name, &args, &mut warns)?, false)
+            }
             "sub" | "gsub" => (
                 eval_sub_family(self, name == "gsub", &args, &mut warns)?,
                 false,

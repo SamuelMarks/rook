@@ -2557,7 +2557,25 @@ impl Vm {
                 Ok(EvalOutput::invis(RVal::Env(eid)))
             }
             "library" | "require" => self.eval_library_or_require(name == "require", args, env_id),
-            "use" => self.eval_r46_use_builtin(args, env_id),
+            "use" => {
+                if !self
+                    .lang_version
+                    .supports(rook_core::RLanguageVersion::R4_5)
+                {
+                    return Err(crate::value::EvalFlow::Error(
+                        rook_error::RookError::FeatureRequiresNewerRVersion {
+                            feature: "base 'use()' fine-grained package import",
+                            required: rook_core::RLanguageVersion::R4_5,
+                            selected: self.lang_version,
+                            span: rook_core::Span::point(
+                                rook_core::FileId::MIN,
+                                rook_core::BytePos::ZERO,
+                            ),
+                        },
+                    ));
+                }
+                self.eval_r46_use_builtin(args, env_id)
+            }
             "attach" => self.eval_attach_builtin(args, env_id),
             "detach" => self.eval_detach_builtin(args),
             "find.package" | "path.package" => {

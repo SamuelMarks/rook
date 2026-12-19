@@ -25,7 +25,7 @@ use crate::value::{
 };
 use crate::vm::{S3ActiveContext, VarSlot, Vm};
 use core::fmt::Write as _;
-use rook_core::{RComplex, RDouble, RInteger, RLogical, TimeUnit};
+use rook_core::{RComplex, RDouble, RInteger, RLanguageVersion, RLogical, TimeUnit};
 use rook_error::RookResult;
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -2697,10 +2697,23 @@ pub fn build_platform_list_rval() -> RVal {
 /// `"simple.list"`-classed [`RVal::List`].
 #[must_use]
 pub fn build_r_version_list_rval() -> RVal {
+    build_r_version_list_for_standard(RLanguageVersion::R4_6)
+}
+
+/// Constructs R's `R.version` / `R.Version()` `"simple.list"` reporting compatibility metadata for `lang_version`.
+///
+/// # Arguments
+/// * `lang_version` - Selected [`RLanguageVersion`] (`R 4.0`..`R 4.6`).
+///
+/// # Returns
+/// `"simple.list"`-classed [`RVal::List`] matching `lang_version`.
+#[must_use]
+pub fn build_r_version_list_for_standard(lang_version: RLanguageVersion) -> RVal {
     let arch = std::env::consts::ARCH;
     let os = std::env::consts::OS;
     let system_pair = format!("{arch}, {os}");
     let platform_triple = format!("{arch}-unknown-{os}");
+    let (year, month, day) = lang_version.release_ymd();
     let entries: Vec<(&str, String)> = vec![
         ("platform", platform_triple),
         ("arch", arch.to_owned()),
@@ -2708,13 +2721,13 @@ pub fn build_r_version_list_rval() -> RVal {
         ("system", system_pair),
         ("status", String::new()),
         ("major", "4".to_owned()),
-        ("minor", "6.0".to_owned()),
-        ("year", "2026".to_owned()),
-        ("month", "04".to_owned()),
-        ("day", "24".to_owned()),
+        ("minor", lang_version.minor_patch_str().to_owned()),
+        ("year", year.to_owned()),
+        ("month", month.to_owned()),
+        ("day", day.to_owned()),
         ("svn rev", "0".to_owned()),
         ("language", "R".to_owned()),
-        ("version.string", ROOK_R_VERSION_STRING.to_owned()),
+        ("version.string", lang_version.version_banner().to_owned()),
         ("nickname", "Rook Clean-Room".to_owned()),
     ];
     let elems = entries
@@ -2972,12 +2985,12 @@ impl Vm {
         self.set_var(
             Self::BASE_ENV,
             "R.version".to_owned(),
-            build_r_version_list_rval(),
+            build_r_version_list_for_standard(self.lang_version),
         );
         self.set_var(
             Self::BASE_ENV,
             "R.version.string".to_owned(),
-            RVal::scalar_str(ROOK_R_VERSION_STRING),
+            RVal::scalar_str(self.lang_version.version_banner()),
         );
     }
 
@@ -3073,7 +3086,7 @@ impl Vm {
 
             "options" => eval_options_builtin(self, args)?,
             "getOption" => EvalOutput::vis(eval_get_option_builtin(self, &args)?),
-            "R.Version" => EvalOutput::vis(build_r_version_list_rval()),
+            "R.Version" => EvalOutput::vis(build_r_version_list_for_standard(self.lang_version)),
             "capabilities" => EvalOutput::vis(eval_capabilities_builtin(&args)?),
             "extSoftVersion" => EvalOutput::vis(build_ext_soft_version_rval()),
             _ => {

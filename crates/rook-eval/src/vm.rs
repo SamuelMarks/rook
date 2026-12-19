@@ -429,6 +429,8 @@ pub struct Vm {
     pub ffi_extptrs: crate::ffi_eval::FfiExtPtrTable,
     /// Target pointer width (`Bits64` on native 64-bit hosts, `Bits32` on `wasm32`) enforcing `E0906`.
     pub pointer_width: PointerWidth,
+    /// Active R 4.0–4.6 language standard governing runtime syntax, builtins, and `R.version` metadata.
+    pub lang_version: rook_core::RLanguageVersion,
     /// Extensible `AltRep` virtual vector class registry (`CompactArithSeq`, `ConstantRep`, `DeferredCoerce`, `SliceView`, custom).
     pub altrep_registry: rook_rt::AltRepRegistry,
     /// Next 1-based raw [`ActiveBindingId`] counter.
@@ -597,6 +599,7 @@ impl Vm {
             loaded_dlls: Vec::new(),
             ffi_extptrs: crate::ffi_eval::FfiExtPtrTable::new(),
             pointer_width: host_pointer_width,
+            lang_version: rook_core::RLanguageVersion::R4_6,
             altrep_registry: rook_rt::AltRepRegistry::new(),
             next_active_binding_raw: 1,
             weakrefs: Vec::new(),
@@ -2040,11 +2043,27 @@ impl Vm {
                     return self.eval_assignment(&lc.args, true, env_id);
                 }
                 "&&" | "||" => return self.eval_short_circuit_logic(op, &lc.args, env_id),
-                "%|%"
+                "%|%" | "%||%"
                     if self
-                        .lookup_var(env_id, "%|%", true)
-                        .is_ok_and(|v| matches!(v, RVal::Builtin(b) if b == "%|%")) =>
+                        .lookup_var(env_id, op, true)
+                        .is_ok_and(|v| matches!(v, RVal::Builtin(b) if b == *op)) =>
                 {
+                    if !self
+                        .lang_version
+                        .supports(rook_core::RLanguageVersion::R4_4)
+                    {
+                        return Err(EvalFlow::Error(
+                            rook_error::RookError::FeatureRequiresNewerRVersion {
+                                feature: "null-coalescing operator '%||%'",
+                                required: rook_core::RLanguageVersion::R4_4,
+                                selected: self.lang_version,
+                                span: rook_core::Span::point(
+                                    rook_core::FileId::MIN,
+                                    rook_core::BytePos::ZERO,
+                                ),
+                            },
+                        ));
+                    }
                     let lhs_e = lc.args.first().map_or(&RVal::Null, |(_, v)| v);
                     let lhs_val = self.eval_expr(lhs_e, env_id)?.value;
                     if matches!(lhs_val, RVal::Null) {
@@ -2183,6 +2202,7 @@ impl Vm {
                 if !self.eval_scalar_cond(&c_val)? {
                     break;
                 }
+                self.on_loop_body_step_probe(b_expr, env_id)?;
                 match self.eval_expr(b_expr, env_id) {
                     Ok(_) | Err(EvalFlow::Next) => {}
                     Err(EvalFlow::Break) => break,
@@ -2216,6 +2236,7 @@ impl Vm {
         self.debugger.loop_depth = self.debugger.loop_depth.saturating_add(1);
         let loop_res: FlowResult = (|| {
             loop {
+                self.on_loop_body_step_probe(b_expr, env_id)?;
                 match self.eval_expr(b_expr, env_id) {
                     Ok(_) | Err(EvalFlow::Next) => {}
                     Err(EvalFlow::Break) => break,
@@ -2590,6 +2611,7 @@ impl Vm {
                     ),
                 };
                 self.set_var(env_id, vname.clone(), elem);
+                self.on_loop_body_step_probe(body_expr, env_id)?;
                 match self.eval_expr(body_expr, env_id) {
                     Ok(_) | Err(EvalFlow::Next) => {}
                     Err(EvalFlow::Break) => break,
@@ -2602,6 +2624,7 @@ impl Vm {
         let elems = to_list_elems(&snap).unwrap_or_default();
         for elem in elems {
             self.set_var(env_id, vname.clone(), elem);
+            self.on_loop_body_step_probe(body_expr, env_id)?;
             match self.eval_expr(body_expr, env_id) {
                 Ok(_) | Err(EvalFlow::Next) => {}
                 Err(EvalFlow::Break) => break,
@@ -4616,20 +4639,22 @@ impl Vm {
             .last_mut()
             .map_or_default(|f| core::mem::take(&mut f.on_exit));
         let mut final_res = raw_body_res;
-        for ex in exit_exprs {
-            match self.eval_expr(&ex, frame_env) {
-                Ok(_) => {}
-                Err(EvalFlow::Return(override_out)) => final_res = Ok(override_out),
-                Err(abort_flow) => {
-                    final_res = Err(abort_flow);
-                    break;
+        if !self.debugger.step_probe_yielded() {
+            for ex in exit_exprs {
+                match self.eval_expr(&ex, frame_env) {
+                    Ok(_) => {}
+                    Err(EvalFlow::Return(override_out)) => final_res = Ok(override_out),
+                    Err(abort_flow) => {
+                        final_res = Err(abort_flow);
+                        break;
+                    }
                 }
             }
-        }
-        if let Some(ref tspec) = active_trace
-            && let Err(exit_trace_err) = self.on_closure_exit_trace(tspec, full_call, frame_env)
-        {
-            final_res = Err(exit_trace_err);
+            if let Some(ref tspec) = active_trace
+                && let Err(exit_trace_err) = self.on_closure_exit_trace(tspec, full_call, frame_env)
+            {
+                final_res = Err(exit_trace_err);
+            }
         }
         if matches!(final_res, Err(EvalFlow::Error(_)))
             && let Err(abort) = self.on_unhandled_error(frame_env)

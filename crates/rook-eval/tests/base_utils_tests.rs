@@ -10,7 +10,10 @@
 use rook_core::FileId;
 use rook_error::{RookError, RookResult, ensure};
 use rook_eval::RSession;
-use rook_eval::base_utils::{build_platform_list_for_target, simplify_list_to_array};
+use rook_eval::base_utils::{
+    build_platform_list_for_target, build_r_version_list_for_standard, build_r_version_list_rval,
+    simplify_list_to_array,
+};
 use rook_eval::value::{CompactSeqMode, EvalOutput, RAttrs, RVal};
 use rook_rt::CompactSeqDesc;
 use std::rc::Rc;
@@ -790,6 +793,86 @@ fn exhaust_phase34_error_and_edge_branches() -> RookResult<()> {
         ("capabilities(123L)", "must be a character vector"),
     ] {
         expect_err(src, msg)?;
+    }
+
+    // Verify `RSession::set_language_version` metadata and runtime standard gates across R 4.0..R 4.6.
+    for tier in rook_core::RLanguageVersion::ALL {
+        let mut s_ver = RSession::default();
+        s_ver.set_language_version(tier);
+        ensure(
+            s_ver.language_version() == tier,
+            "RSession::language_version reflects configured tier",
+        )?;
+        let out = s_ver.eval_source(
+            FileId::MIN,
+            "identical(R.version$minor, R.Version()$minor) && identical(R.version.string, R.Version()$version.string)",
+        )?;
+        ensure(
+            out.value == RVal::scalar_bool(true),
+            "R.version and R.Version() match configured tier",
+        )?;
+    }
+
+    ensure(
+        build_r_version_list_rval()
+            == build_r_version_list_for_standard(rook_core::RLanguageVersion::R4_6),
+        "build_r_version_list_rval defaults to R 4.6 metadata",
+    )?;
+    let mut s_r46 = RSession::default();
+    let nc_ok = s_r46.eval_source(
+        FileId::MIN,
+        "identical(NULL %||% 99L, 99L) && identical(7L %||% stop('lazy'), 7L) && identical(do.call('%||%', list(NULL, 5L)), 5L) && identical(do.call('%||%', list(3L, 5L)), 3L)",
+    )?;
+    ensure(
+        nc_ok.value == RVal::scalar_bool(true),
+        "%||% canonical R 4.4+ null-coalescing evaluation",
+    )?;
+    let shadowed_nc = s_r46.eval_source(
+        FileId::MIN,
+        "`%||%` <- function(a, b) 42L; identical(NULL %||% 9L, 42L)",
+    )?;
+    ensure(
+        shadowed_nc.value == RVal::scalar_bool(true),
+        "user-defined `%||%` closure shadows base special form",
+    )?;
+
+    let mut s_r40 = RSession::default();
+    s_r40.set_language_version(rook_core::RLanguageVersion::R4_0);
+    s_r40.vm.set_var(
+        rook_eval::vm::Vm::GLOBAL_ENV,
+        "keep.source".to_owned(),
+        RVal::scalar_bool(true),
+    );
+    let _ = s_r40.eval_source(FileId::MIN, "options(keep.source = TRUE)")?;
+    ensure(
+        s_r40.eval_source(FileId::MIN, "1L |> identity()").is_err(),
+        "R 4.0 keep.source rejects |>",
+    )?;
+
+    let mut s_r43 = RSession::default();
+    s_r43.set_language_version(rook_core::RLanguageVersion::R4_3);
+    for r44_expr in [
+        "NULL %||% 1L",
+        "do.call('%||%', list(NULL, 1L))",
+        "f <- function(n) Tailcall(f, n); f(1L)",
+        "sort_by(c(2L, 1L), c(2L, 1L))",
+    ] {
+        ensure(
+            s_r43.eval_source(FileId::MIN, r44_expr).is_err(),
+            "R 4.3 runtime rejects R 4.4 base features",
+        )?;
+    }
+
+    let mut s_r44 = RSession::default();
+    s_r44.set_language_version(rook_core::RLanguageVersion::R4_4);
+    for r45_expr in [
+        r#"use("stats", "sd")"#,
+        r#"grepv("^a", c("apple", "pear"))"#,
+    ] {
+        ensure(
+            s_r44.eval_source(FileId::MIN, r45_expr).is_err(),
+            "R 4.4 runtime rejects R 4.5 use() and grepv()",
+        )?;
     }
     Ok(())
 }

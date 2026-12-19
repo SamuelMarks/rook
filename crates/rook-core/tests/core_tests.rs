@@ -812,7 +812,9 @@ fn r46_entity_generational_ids_typestates_and_domains() -> RookResult<()> {
             && RLogical::from_compat_i32(0) == RLogical::False
             && RLogical::from_compat_i32(1) == RLogical::True
             && RLogical::from_compat_i32(-7) == RLogical::True
-            && RLogical::from_compat_i32(i32::MIN) == RLogical::Na,
-        "RLogical C23 and compat i32 ABI round-trips",
+            && RLogical::from_compat_i32(i32::MIN) == RLogical::Na
+            && rook_core::RLanguageVersion::from_token("r4.6")?
+                == rook_core::RLanguageVersion::R4_6,
+        "RLogical C23 and compat i32 ABI round-trips + RLanguageVersion re-export",
     )
 }

@@ -345,7 +345,23 @@ impl Vm {
             "getDLLRegisteredRoutines" => self.eval_get_dll_registered_routines(&args),
             "print.DLLInfo" => self.eval_print_dll_info(&args),
             "print.externalptr" => self.eval_print_externalptr(&args),
-            "%|%" => {
+            "%|%" | "%||%" => {
+                if !self
+                    .lang_version
+                    .supports(rook_core::RLanguageVersion::R4_4)
+                {
+                    return Err(crate::value::EvalFlow::Error(
+                        rook_error::RookError::FeatureRequiresNewerRVersion {
+                            feature: "null-coalescing operator '%||%'",
+                            required: rook_core::RLanguageVersion::R4_4,
+                            selected: self.lang_version,
+                            span: rook_core::Span::point(
+                                rook_core::FileId::MIN,
+                                rook_core::BytePos::ZERO,
+                            ),
+                        },
+                    ));
+                }
                 let lhs = args.first().map_or(RVal::Null, |(_, v)| v.clone());
                 let rhs = args.get(1).map_or(RVal::Null, |(_, v)| v.clone());
                 Ok(EvalOutput::vis(if matches!(lhs, RVal::Null) {
@@ -355,8 +371,44 @@ impl Vm {
                 }))
             }
             "declare" => Ok(EvalOutput::invis(RVal::Null)),
-            "Tailcall" => self.eval_tailcall_builtin(args, env_id),
-            "sort_by" => self.eval_sort_by_builtin(args, env_id),
+            "Tailcall" => {
+                if !self
+                    .lang_version
+                    .supports(rook_core::RLanguageVersion::R4_4)
+                {
+                    return Err(crate::value::EvalFlow::Error(
+                        rook_error::RookError::FeatureRequiresNewerRVersion {
+                            feature: "base 'Tailcall()'",
+                            required: rook_core::RLanguageVersion::R4_4,
+                            selected: self.lang_version,
+                            span: rook_core::Span::point(
+                                rook_core::FileId::MIN,
+                                rook_core::BytePos::ZERO,
+                            ),
+                        },
+                    ));
+                }
+                self.eval_tailcall_builtin(args, env_id)
+            }
+            "sort_by" => {
+                if !self
+                    .lang_version
+                    .supports(rook_core::RLanguageVersion::R4_4)
+                {
+                    return Err(crate::value::EvalFlow::Error(
+                        rook_error::RookError::FeatureRequiresNewerRVersion {
+                            feature: "base 'sort_by()'",
+                            required: rook_core::RLanguageVersion::R4_4,
+                            selected: self.lang_version,
+                            span: rook_core::Span::point(
+                                rook_core::FileId::MIN,
+                                rook_core::BytePos::ZERO,
+                            ),
+                        },
+                    ));
+                }
+                self.eval_sort_by_builtin(args, env_id)
+            }
             "data.frame"
             | "is.data.frame"
             | "as.data.frame"

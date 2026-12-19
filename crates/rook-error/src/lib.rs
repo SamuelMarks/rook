@@ -9,12 +9,15 @@
 
 /// Stable diagnostic error codes (`E0001`..).
 pub mod code;
+/// Chronologically ordered R 4.0–4.6 language standard selector (`RLanguageVersion`).
+pub mod r_version;
 /// Multi-span pure-Rust diagnostic snippet rendering.
 pub mod render;
 /// Source coordinate and span primitives shared across all crates.
 pub mod span_types;
 
 pub use code::DiagnosticCode;
+pub use r_version::RLanguageVersion;
 pub use render::{
     EmptySourceProvider, ResolvedLine, SourceProvider, render_diagnostic, render_span_label,
 };
@@ -554,6 +557,19 @@ pub enum RookError {
         span: Option<Span>,
     },
 
+    /// Language syntax or base library feature requires a newer R 4.x target standard than selected.
+    #[display("[E1005] {feature} requires {required}, but target standard is {selected}")]
+    FeatureRequiresNewerRVersion {
+        /// Human-readable description of the gated feature (e.g., `"native pipe operator '|>'"`).
+        feature: &'static str,
+        /// Minimum [`RLanguageVersion`] that introduced `feature`.
+        required: RLanguageVersion,
+        /// User-selected target [`RLanguageVersion`].
+        selected: RLanguageVersion,
+        /// Primary source span of the gated syntax or call.
+        span: Span,
+    },
+
     /// `data.frame` columns had incompatible row lengths (`!= 1` and `!= expected_rows`).
     #[display(
         "arguments imply differing number of rows: expected {expected_rows}, column '{column}' has {actual_rows}"
@@ -882,6 +898,9 @@ impl RookError {
             Self::DeclareConstraintMismatch { .. } => DiagnosticCode::DeclareConstraintMismatch,
             Self::StrictR46AntiPattern { .. } => DiagnosticCode::StrictR46AntiPattern,
             Self::TailcallNonCallable { .. } => DiagnosticCode::TailcallNonCallable,
+            Self::FeatureRequiresNewerRVersion { .. } => {
+                DiagnosticCode::FeatureRequiresNewerRVersion
+            }
             Self::DataFrameRowLengthMismatch { .. } => DiagnosticCode::DataFrameRowLengthMismatch,
             Self::TemporalParseInvalid { .. } => DiagnosticCode::TemporalParseInvalid,
             Self::EncodingConversionFailed { .. } => DiagnosticCode::EncodingConversionFailed,
@@ -927,7 +946,10 @@ impl RookError {
             | Self::UnparserRoundTripMismatch { span, .. }
             | Self::Sema { span, .. }
             | Self::PipeExtractionInvalid { span, .. }
-            | Self::StrictR46AntiPattern { span, .. } => vec![SpanLabel::primary(*span, "here")],
+            | Self::StrictR46AntiPattern { span, .. }
+            | Self::FeatureRequiresNewerRVersion { span, .. } => {
+                vec![SpanLabel::primary(*span, "here")]
+            }
             Self::LexerUnterminatedLiteral { kind, span } => {
                 vec![SpanLabel::primary(
                     *span,
@@ -1084,6 +1106,9 @@ impl RookError {
             ),
             Self::StrictR46AntiPattern { .. } => Some(
                 "adopt R 4.6 best practices (`seq_along`/`seq_len`, `TRUE`/`FALSE`, `vapply`, `stringsAsFactors = FALSE`, `use()`)",
+            ),
+            Self::FeatureRequiresNewerRVersion { .. } => Some(
+                "select a newer R 4.x target standard (e.g., '--std r4.6') or rewrite using compatible syntax",
             ),
             Self::InvalidSpanBounds { .. }
             | Self::SpanFileMismatch { .. }

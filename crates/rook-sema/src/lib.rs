@@ -32,9 +32,12 @@ pub use analyzer::SemaModule;
 pub use lattice::{CowState, NaState, ObjectState, RDataType, RTypeLattice, ShapeDims, ShapeState};
 pub use purity::{
     BaseBuiltinClass, FrameEscapeClass, GuardedPrimitive, PrimitiveGuardStatus, RecursionSummary,
-    ScopePurity,
+    ScopePurity, base_symbol_required_version,
 };
-pub use r46_lints::{R46BestPracticeRule, R46LintDiagnostic, check_r46_best_practices};
+pub use r46_lints::{
+    R46BestPracticeRule, R46LintDiagnostic, check_r46_best_practices,
+    check_r46_best_practices_for_version, enforce_strict_r46_for_version,
+};
 pub use replacement::{
     CanonicalReplacement, ReplacementAccessor, ReplacementArg, ReplacementRequest, ReplacementStep,
     ReplacementTempGen, ReplacementTempId, canonicalize_replacement,
@@ -49,12 +52,12 @@ pub use strictness::{DemandClass, EffectSummary, PromiseEvalMode, decide_promise
 use analyzer::SemaBuilder;
 use core::fmt::Write as _;
 use rook_ast::AstModule;
-use rook_core::{Resolved, Unresolved};
+use rook_core::{RLanguageVersion, Resolved, Unresolved};
 use rook_error::RookResult;
 use rook_source::SymbolInterner;
 
 /// Performs full semantic analysis on a typestate-tagged `Unresolved<AstModule>`, producing a
-/// typestate-verified `Resolved<SemaModule>`.
+/// typestate-verified `Resolved<SemaModule>` targeting [`RLanguageVersion::R4_6`].
 ///
 /// # Arguments
 /// * `module` - Unresolved [`AstModule`] wrapped in [`Unresolved`].
@@ -70,7 +73,28 @@ pub fn analyze_module(
     module: Unresolved<AstModule>,
     interner: &mut SymbolInterner,
 ) -> RookResult<Resolved<SemaModule>> {
-    let sema = SemaBuilder::run(module.into_inner(), interner, &[])?;
+    analyze_module_for_version(module, interner, RLanguageVersion::R4_6)
+}
+
+/// Performs full semantic analysis on `Unresolved<AstModule>` gated against `lang_version`.
+///
+/// # Arguments
+/// * `module` - Unresolved [`AstModule`] wrapped in [`Unresolved`].
+/// * `interner` - Mutable [`SymbolInterner`] populated with builtins and setter symbols.
+/// * `lang_version` - Selected [`RLanguageVersion`] (`R 4.0`..`R 4.6`).
+///
+/// # Returns
+/// Typestate-upgraded [`Resolved<SemaModule>`].
+///
+/// # Errors
+/// Returns [`rook_error::RookError`] on invalid AST handles, malformed replacement targets,
+/// standard-version feature mismatches (`E1005`), or symbol interner exhaustion.
+pub fn analyze_module_for_version(
+    module: Unresolved<AstModule>,
+    interner: &mut SymbolInterner,
+    lang_version: RLanguageVersion,
+) -> RookResult<Resolved<SemaModule>> {
+    let sema = SemaBuilder::run_with_version(module.into_inner(), interner, &[], lang_version)?;
     Ok(Resolved::new(sema))
 }
 
@@ -91,7 +115,29 @@ pub fn resolve_ast_with_imports(
     interner: &mut SymbolInterner,
     imports: &[(&str, &[&str])],
 ) -> RookResult<SemaModule> {
-    SemaBuilder::run(module, interner, imports)
+    resolve_ast_with_imports_and_version(module, interner, imports, RLanguageVersion::R4_6)
+}
+
+/// Resolves an [`AstModule`] with optional package `imports` gated against `lang_version`.
+///
+/// # Arguments
+/// * `module` - Parsed [`AstModule`].
+/// * `interner` - Mutable [`SymbolInterner`].
+/// * `imports` - Slice of `(package_name, exported_callable_symbols)` pairs.
+/// * `lang_version` - Selected [`RLanguageVersion`] (`R 4.0`..`R 4.6`).
+///
+/// # Returns
+/// Completed [`SemaModule`].
+///
+/// # Errors
+/// Propagates semantic, standard-version (`E1005`), arena, or interner errors.
+pub fn resolve_ast_with_imports_and_version(
+    module: AstModule,
+    interner: &mut SymbolInterner,
+    imports: &[(&str, &[&str])],
+    lang_version: RLanguageVersion,
+) -> RookResult<SemaModule> {
+    SemaBuilder::run_with_version(module, interner, imports, lang_version)
 }
 
 /// Convenience entrypoint resolving an [`AstModule`] directly with standard `base` builtins.
@@ -106,7 +152,27 @@ pub fn resolve_ast_with_imports(
 /// # Errors
 /// Propagates semantic, arena, or interner errors.
 pub fn resolve_ast(module: AstModule, interner: &mut SymbolInterner) -> RookResult<SemaModule> {
-    SemaBuilder::run(module, interner, &[])
+    resolve_ast_for_version(module, interner, RLanguageVersion::R4_6)
+}
+
+/// Resolves an [`AstModule`] directly with standard `base` builtins gated against `lang_version`.
+///
+/// # Arguments
+/// * `module` - Parsed [`AstModule`].
+/// * `interner` - Mutable [`SymbolInterner`].
+/// * `lang_version` - Selected [`RLanguageVersion`] (`R 4.0`..`R 4.6`).
+///
+/// # Returns
+/// Completed [`SemaModule`].
+///
+/// # Errors
+/// Propagates semantic, standard-version (`E1005`), arena, or interner errors.
+pub fn resolve_ast_for_version(
+    module: AstModule,
+    interner: &mut SymbolInterner,
+    lang_version: RLanguageVersion,
+) -> RookResult<SemaModule> {
+    SemaBuilder::run_with_version(module, interner, &[], lang_version)
 }
 
 /// Formats a deterministic textual summary of `sema` suitable for `--emit-sema` and `FileCheck`.

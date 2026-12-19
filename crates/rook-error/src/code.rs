@@ -111,6 +111,8 @@ pub enum DiagnosticCode {
     StrictR46AntiPattern,
     /// `E1004`: `Tailcall(FUN, ...)` received a non-callable first argument.
     TailcallNonCallable,
+    /// `E1005`: Syntax or base library feature requires a newer R 4.x language standard than selected.
+    FeatureRequiresNewerRVersion,
     /// `E1101`: `data.frame` column lengths were incompatible for recycling.
     DataFrameRowLengthMismatch,
     /// `E1102`: `Date`, `POSIXct`, or `POSIXlt` timestamp string failed parsing.
@@ -226,6 +228,7 @@ impl DiagnosticCode {
             Self::DeclareConstraintMismatch => "E1002",
             Self::StrictR46AntiPattern => "E1003",
             Self::TailcallNonCallable => "E1004",
+            Self::FeatureRequiresNewerRVersion => "E1005",
             Self::DataFrameRowLengthMismatch => "E1101",
             Self::TemporalParseInvalid => "E1102",
             Self::EncodingConversionFailed => "E1103",

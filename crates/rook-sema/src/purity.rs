@@ -2,7 +2,7 @@
 //! Scope purity classification and `base` primitive shadowing guards (`rook-sema::purity`).
 
 use core::fmt;
-use rook_core::BindingId;
+use rook_core::{BindingId, RLanguageVersion};
 
 /// Lexical frame discipline determining whether local variables may be promoted to SSA registers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -298,7 +298,7 @@ impl GuardedPrimitive {
             "c" => Some(Self::Combine),
             "sum" => Some(Self::Sum),
             "length" => Some(Self::Length),
-            "%|%" => Some(Self::NullCoalesce),
+            "%|%" | "%||%" => Some(Self::NullCoalesce),
             _ => None,
         }
     }
@@ -402,21 +402,21 @@ pub fn classify_base_symbol(name: &str) -> Option<BaseBuiltinClass> {
         | "numeric" | "double" | "integer" | "logical" | "character" | "complex" | "raw"
         | "typeof" | "mode" | "storage.mode" | "nrow" | "ncol" | "rowSums" | "colSums"
         | "rowMeans" | "colMeans" | "diag" | "crossprod" | "tcrossprod" | "outer" | "solve"
-        | "%|%" | "declare" | "sort_by" | "data.frame" | "is.data.frame" | "as.data.frame"
-        | "row.names" | "row.names<-" | ".row_names_info" | "NROW" | "NCOL" | "make.names"
-        | "make.unique" | "summary" | "is.factor" | "is.ordered" | "ordered" | "as.factor"
-        | "as.ordered" | "droplevels" | "interaction" | "split" | "unsplit" | "tapply" | "by"
-        | "ave" | "table" | "is.table" | "as.table" | "ftable" | "margin.table" | "marginSums"
-        | "prop.table" | "proportions" | "addmargins" | "merge" | "cut" | "findInterval"
-        | "as.Date" | "weekdays" | "months" | "quarters" | "julian" | "as.POSIXct"
-        | "as.POSIXlt" | "strptime" | "strftime" | "difftime" | "as.difftime" | "units"
-        | "units<-" | "Sys.timezone" | "simplify2array" | "union" | "intersect" | "setdiff"
-        | "setequal" | "is.element" | "append" | "replace" | "rle" | "inverse.rle" | "diff"
-        | "scale" | "expand.grid" | "combn" | "max.col" | "row" | "col" | "slice.index"
-        | "bitwNot" | "bitwAnd" | "bitwOr" | "bitwXor" | "bitwShiftL" | "bitwShiftR"
-        | "R.Version" | "capabilities" | "extSoftVersion" | "grep" | "grepl" | "grepv" | "sub"
-        | "gsub" | "regexpr" | "gregexpr" | "regexec" | "gregexec" | "regmatches"
-        | "regmatches<-" | "strsplit" => Some(BaseBuiltinClass::StrictPureOrWarn),
+        | "%|%" | "%||%" | "declare" | "sort_by" | "data.frame" | "is.data.frame"
+        | "as.data.frame" | "row.names" | "row.names<-" | ".row_names_info" | "NROW" | "NCOL"
+        | "make.names" | "make.unique" | "summary" | "is.factor" | "is.ordered" | "ordered"
+        | "as.factor" | "as.ordered" | "droplevels" | "interaction" | "split" | "unsplit"
+        | "tapply" | "by" | "ave" | "table" | "is.table" | "as.table" | "ftable"
+        | "margin.table" | "marginSums" | "prop.table" | "proportions" | "addmargins" | "merge"
+        | "cut" | "findInterval" | "as.Date" | "weekdays" | "months" | "quarters" | "julian"
+        | "as.POSIXct" | "as.POSIXlt" | "strptime" | "strftime" | "difftime" | "as.difftime"
+        | "units" | "units<-" | "Sys.timezone" | "simplify2array" | "union" | "intersect"
+        | "setdiff" | "setequal" | "is.element" | "append" | "replace" | "rle" | "inverse.rle"
+        | "diff" | "scale" | "expand.grid" | "combn" | "max.col" | "row" | "col"
+        | "slice.index" | "bitwNot" | "bitwAnd" | "bitwOr" | "bitwXor" | "bitwShiftL"
+        | "bitwShiftR" | "R.Version" | "capabilities" | "extSoftVersion" | "grep" | "grepl"
+        | "grepv" | "sub" | "gsub" | "regexpr" | "gregexpr" | "regexec" | "gregexec"
+        | "regmatches" | "regmatches<-" | "strsplit" => Some(BaseBuiltinClass::StrictPureOrWarn),
         "match.call" | "missing" | "sys.call" | "sys.nframe" => {
             Some(BaseBuiltinClass::FrameMetadataReader)
         }
@@ -455,7 +455,31 @@ pub fn classify_base_symbol(name: &str) -> Option<BaseBuiltinClass> {
         | "Negate"
         | "Vectorize"
         | "options"
-        | "getOption" => Some(BaseBuiltinClass::EffectfulRuntime),
+        | "getOption"
+        | "use" => Some(BaseBuiltinClass::EffectfulRuntime),
+        _ => None,
+    }
+}
+
+/// Returns `(feature_description, minimum_version)` if `base` symbol `name` was introduced after `R 4.0`.
+///
+/// # Arguments
+/// * `name` - Resolved `base` package symbol name.
+///
+/// # Returns
+/// `Some((feature_label, required_version))` for post-`R 4.0` `base` builtins (`%||%`, `Tailcall`,
+/// `sort_by`, `use`, `grepv`), or `None` for baseline `R 4.0` symbols.
+#[must_use]
+pub fn base_symbol_required_version(name: &str) -> Option<(&'static str, RLanguageVersion)> {
+    match name {
+        "%||%" | "%|%" => Some(("null-coalescing operator '%||%'", RLanguageVersion::R4_4)),
+        "Tailcall" => Some(("base 'Tailcall()'", RLanguageVersion::R4_4)),
+        "sort_by" => Some(("base 'sort_by()'", RLanguageVersion::R4_4)),
+        "use" => Some((
+            "base 'use()' fine-grained package import",
+            RLanguageVersion::R4_5,
+        )),
+        "grepv" => Some(("base 'grepv()'", RLanguageVersion::R4_5)),
         _ => None,
     }
 }

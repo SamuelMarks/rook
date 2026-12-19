@@ -11,8 +11,8 @@ use crate::lattice::ShapeState;
 use crate::scope::SymbolResolution;
 use core::fmt;
 use rook_ast::{ArgLabel, AssignOp, BinaryOp, ExprKind, ParamName};
-use rook_core::{ArgId, ExprId, ParamId, RLogical, Span};
-use rook_error::RookError;
+use rook_core::{ArgId, BytePos, ExprId, ParamId, RLanguageVersion, RLogical, Span};
+use rook_error::{RookError, RookResult};
 use rook_source::SymbolInterner;
 
 /// Strongly-typed R 4.6 best-practice lint rule category.
@@ -167,6 +167,69 @@ pub fn check_r46_best_practices(
         }
     }
     out
+}
+
+/// Scans `sema` for [`R46BestPracticeRule`] anti-patterns gated on `lang_version == RLanguageVersion::R4_6`.
+///
+/// Under `R 4.0`–`R 4.5` target standards, R 4.6 best-practice lint advisories are suppressed.
+///
+/// # Arguments
+/// * `sema` - Resolved [`SemaModule`].
+/// * `interner` - [`SymbolInterner`] populated during parsing and semantic analysis.
+/// * `lang_version` - Active [`RLanguageVersion`].
+///
+/// # Returns
+/// Ordered vector of [`R46LintDiagnostic`] findings when `lang_version >= RLanguageVersion::R4_6`,
+/// or an empty vector for `R 4.0`–`R 4.5`.
+#[must_use]
+pub fn check_r46_best_practices_for_version(
+    sema: &SemaModule,
+    interner: &SymbolInterner,
+    lang_version: RLanguageVersion,
+) -> Vec<R46LintDiagnostic> {
+    if lang_version.supports(RLanguageVersion::R4_6) {
+        check_r46_best_practices(sema, interner)
+    } else {
+        Vec::new()
+    }
+}
+
+/// Enforces `--strict-r46` static lint checks, rejecting `--strict-r46` when `lang_version < RLanguageVersion::R4_6`.
+///
+/// # Arguments
+/// * `sema` - Resolved [`SemaModule`].
+/// * `interner` - [`SymbolInterner`].
+/// * `lang_version` - Selected [`RLanguageVersion`].
+///
+/// # Returns
+/// `Ok(())` when `lang_version == RLanguageVersion::R4_6` and zero anti-patterns were found.
+///
+/// # Errors
+/// Returns [`RookError::FeatureRequiresNewerRVersion`] (`E1005`) if `lang_version < RLanguageVersion::R4_6`,
+/// or [`RookError::StrictR46AntiPattern`] (`E1003`) on the first detected anti-pattern.
+pub fn enforce_strict_r46_for_version(
+    sema: &SemaModule,
+    interner: &SymbolInterner,
+    lang_version: RLanguageVersion,
+) -> RookResult<()> {
+    if !lang_version.supports(RLanguageVersion::R4_6) {
+        let span = sema
+            .ast
+            .tokens
+            .first()
+            .map_or_else(|| Span::point(sema.ast.file, BytePos::ZERO), |tok| tok.span);
+        return Err(RookError::FeatureRequiresNewerRVersion {
+            feature: "'--strict-r46' R 4.6 static lint advisories",
+            required: RLanguageVersion::R4_6,
+            selected: lang_version,
+            span,
+        });
+    }
+    let mut lints = check_r46_best_practices(sema, interner).into_iter();
+    if let Some(first_lint) = lints.next() {
+        return Err(first_lint.into_rook_error());
+    }
+    Ok(())
 }
 
 /// Flags assignments targeting `T` or `F` (`T <- ...`, `... -> F`).

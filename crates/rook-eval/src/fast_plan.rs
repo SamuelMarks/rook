@@ -1257,6 +1257,7 @@ pub fn is_guarded_base_primitive(name: &str) -> bool {
             | "$<-"
             | "%*%"
             | "%|%"
+            | "%||%"
             | "c"
             | "list"
             | "sum"

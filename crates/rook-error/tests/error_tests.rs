@@ -986,5 +986,42 @@ fn r46_toolchain_expansion_error_variants_cover_all_arms() -> RookResult<()> {
         ensure(err.hint().is_none(), "unhinted E1xxx returns None")?;
         ensure(err.labels().is_empty(), "unspanned E1xxx has 0 labels")?;
     }
-    verify_error_batch(&unspanned_batch, &mock)
+    verify_error_batch(&unspanned_batch, &mock)?;
+
+    let ver_err = RookError::FeatureRequiresNewerRVersion {
+        feature: "native pipe operator '|>'",
+        required: rook_error::RLanguageVersion::R4_1,
+        selected: rook_error::RLanguageVersion::R4_0,
+        span,
+    };
+    ensure(
+        ver_err.code() == rook_error::DiagnosticCode::FeatureRequiresNewerRVersion
+            && ver_err.code().as_str() == "E1005"
+            && ver_err.hint().is_some()
+            && ver_err.labels().len() == 1
+            && ver_err.render(&mock).contains("requires R 4.1"),
+        "E1005 FeatureRequiresNewerRVersion metadata and rendering",
+    )?;
+    for tier in rook_error::RLanguageVersion::ALL {
+        let parsed = rook_error::RLanguageVersion::from_token(tier.as_token())?;
+        let parsed_disp = rook_error::RLanguageVersion::from_token(tier.display_name())?;
+        ensure(
+            parsed == tier
+                && parsed_disp == tier
+                && tier.to_string() == tier.display_name()
+                && !tier.minor_patch_str().is_empty()
+                && !tier.release_ymd().0.is_empty()
+                && tier.version_banner().contains("4.")
+                && tier.supports(rook_error::RLanguageVersion::R4_0),
+            "RLanguageVersion round-trip across all 7 tiers",
+        )?;
+    }
+    ensure(
+        rook_error::RLanguageVersion::default() == rook_error::RLanguageVersion::R4_6
+            && rook_error::RLanguageVersion::from_token("4.3")?
+                == rook_error::RLanguageVersion::R4_3
+            && !rook_error::RLanguageVersion::R4_0.supports(rook_error::RLanguageVersion::R4_1)
+            && rook_error::RLanguageVersion::from_token("r3.6").is_err(),
+        "RLanguageVersion default, bare minor token, ordering, and rejection",
+    )
 }

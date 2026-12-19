@@ -13,9 +13,9 @@ use rook_ast::format_ast_sexp;
 use rook_codegen::{
     AotCompiler, CodegenContext, JitEngine, LlvmToolDriver, MlirModule, OptLevel, OsWasmProbe,
     TargetConfig, lower_mlir_to_wasm, lower_mlir_to_wasm_with_bundle, lower_rir_to_mlir,
-    print_mlir, run_mlir_passes, run_wasm_opt_pass,
+    lower_rir_to_mlir_with_sources, print_mlir, run_mlir_passes, run_wasm_opt_pass,
 };
-use rook_core::{Unresolved, Verified};
+use rook_core::{RLanguageVersion, Unresolved, Verified};
 use rook_error::{RookError, RookResult};
 use rook_eval::{OptLevelTag, PreloweredBundle, RSession};
 use rook_hlrir::{
@@ -23,10 +23,10 @@ use rook_hlrir::{
     verify_hlrir,
 };
 use rook_lexer::{format_token_stream, lex_source};
-use rook_parser::parse_source;
+use rook_parser::{parse_source, parse_source_for_version};
 use rook_rir::{RirModule, bufferize_hlrir, optimize_rir, parse_rir, print_rir, verify_rir};
 use rook_rt::RtHeap;
-use rook_sema::{analyze_module, check_r46_best_practices, format_sema_summary};
+use rook_sema::{analyze_module_for_version, enforce_strict_r46_for_version, format_sema_summary};
 use rook_source::{SourceMap, SymbolInterner};
 use rook_unparser::{unparse_canonical, unparse_lossless, verify_ast_roundtrip};
 use std::fs;
@@ -99,6 +99,7 @@ fn extract_rir_payload(raw: &str) -> &str {
 /// * `file_id` - Registered [`rook_core::FileId`].
 /// * `src` - UTF-8 source buffer.
 /// * `stage` - [`PassStage::Raw`] vs [`PassStage::Optimized`].
+/// * `lang_version` - Active [`RLanguageVersion`] (`R 4.0`..`R 4.6`).
 /// * `interner` - Mutable [`SymbolInterner`].
 ///
 /// # Returns
@@ -111,11 +112,14 @@ fn lower_to_hlrir(
     file_id: rook_core::FileId,
     src: &str,
     stage: PassStage,
+    lang_version: RLanguageVersion,
     interner: &mut SymbolInterner,
 ) -> RookResult<Verified<HlModule>> {
     let raw_hl = match fmt {
-        InputFormat::RSource => parse_source(file_id, src, interner)
-            .and_then(|ast| analyze_module(Unresolved::new(ast), interner))
+        InputFormat::RSource => parse_source_for_version(file_id, src, interner, lang_version)
+            .and_then(|ast| {
+                analyze_module_for_version(Unresolved::new(ast), interner, lang_version)
+            })
             .and_then(|sema| lower_sema_module(&sema, interner))?,
         InputFormat::HlrirText => parse_hlrir(src, interner).and_then(verify_hlrir)?,
         InputFormat::RirText => {
@@ -138,6 +142,7 @@ fn lower_to_hlrir(
 /// * `file_id` - Registered [`rook_core::FileId`].
 /// * `src` - UTF-8 source buffer.
 /// * `stage` - [`PassStage::Raw`] vs [`PassStage::Optimized`].
+/// * `lang_version` - Active [`RLanguageVersion`] (`R 4.0`..`R 4.6`).
 /// * `interner` - Mutable [`SymbolInterner`].
 ///
 /// # Returns
@@ -150,13 +155,19 @@ fn lower_to_rir(
     file_id: rook_core::FileId,
     src: &str,
     stage: PassStage,
+    lang_version: RLanguageVersion,
     interner: &mut SymbolInterner,
 ) -> RookResult<Verified<RirModule>> {
     let raw_rir = match fmt {
-        InputFormat::RSource | InputFormat::HlrirText => {
-            lower_to_hlrir(fmt, file_id, src, PassStage::Optimized, interner)
-                .and_then(|opt_hl| bufferize_hlrir(&opt_hl, interner))?
-        }
+        InputFormat::RSource | InputFormat::HlrirText => lower_to_hlrir(
+            fmt,
+            file_id,
+            src,
+            PassStage::Optimized,
+            lang_version,
+            interner,
+        )
+        .and_then(|opt_hl| bufferize_hlrir(&opt_hl, interner))?,
         InputFormat::RirText => {
             parse_rir(extract_rir_payload(src), interner).and_then(verify_rir)?
         }
@@ -171,8 +182,10 @@ fn lower_to_rir(
 ///
 /// # Arguments
 /// * `fmt` - [`InputFormat`].
+/// * `display_name` - Display filename attached to `loc("<file>":<line>:<col>)` coordinates.
 /// * `file_id` - Registered [`rook_core::FileId`].
 /// * `src` - UTF-8 source buffer.
+/// * `lang_version` - Active [`RLanguageVersion`] (`R 4.0`..`R 4.6`).
 /// * `ctx` - Initialized [`CodegenContext`].
 ///
 /// # Returns
@@ -182,27 +195,46 @@ fn lower_to_rir(
 /// Propagates frontend, IR, or MLIR lowering/pass errors.
 fn lower_to_optimized_mlir(
     fmt: InputFormat,
+    display_name: &str,
     file_id: rook_core::FileId,
     src: &str,
+    lang_version: RLanguageVersion,
     ctx: &CodegenContext,
 ) -> RookResult<MlirModule> {
     let mut interner = SymbolInterner::new();
     let opt_lvl = ctx.opt_level;
     let opt_rir = if fmt == InputFormat::RirText {
-        lower_to_rir(fmt, file_id, src, PassStage::Raw, &mut interner)?
+        lower_to_rir(
+            fmt,
+            file_id,
+            src,
+            PassStage::Raw,
+            lang_version,
+            &mut interner,
+        )?
     } else {
-        lower_to_hlrir(fmt, file_id, src, PassStage::Optimized, &mut interner)
-            .and_then(|hl| {
-                if opt_lvl >= OptLevel::O2 {
-                    scalarize_small_vectors(hl)
-                } else {
-                    Ok(hl)
-                }
-            })
-            .and_then(|opt_hl| bufferize_hlrir(&opt_hl, &mut interner))
-            .and_then(optimize_rir)?
+        lower_to_hlrir(
+            fmt,
+            file_id,
+            src,
+            PassStage::Optimized,
+            lang_version,
+            &mut interner,
+        )
+        .and_then(|hl| {
+            if opt_lvl >= OptLevel::O2 {
+                scalarize_small_vectors(hl)
+            } else {
+                Ok(hl)
+            }
+        })
+        .and_then(|opt_hl| bufferize_hlrir(&opt_hl, &mut interner))
+        .and_then(optimize_rir)?
     };
-    lower_rir_to_mlir(ctx, &opt_rir, &interner).and_then(|raw_mlir| run_mlir_passes(ctx, &raw_mlir))
+    let mut smap = SourceMap::new();
+    let _ = smap.add_virtual_file(display_name, src);
+    lower_rir_to_mlir_with_sources(ctx, &opt_rir, &interner, &smap)
+        .and_then(|raw_mlir| run_mlir_passes(ctx, &raw_mlir))
 }
 
 /// Ensures frontend-only flags (`--emit-tokens`, `--emit-ast`, `--unparse`, `--emit-sema`) receive `.R` input.
@@ -248,6 +280,9 @@ pub fn execute_fc1(opts: &Fc1Options, llvm_driver: &dyn LlvmToolDriver) -> RookR
     }
     let (file_id, src) = load_disk_source(&opts.input)?;
     let fmt = InputFormat::from_path(&opts.input);
+    let disp = opts.input.to_string_lossy();
+
+    let lang_ver = opts.target.lang_version;
 
     match opts.action {
         Fc1Action::EmitTokens => {
@@ -259,13 +294,13 @@ pub fn execute_fc1(opts: &Fc1Options, llvm_driver: &dyn LlvmToolDriver) -> RookR
         Fc1Action::EmitAst => {
             require_r_source(fmt)?;
             let mut interner = SymbolInterner::new();
-            let module = parse_source(file_id, &src, &mut interner)?;
+            let module = parse_source_for_version(file_id, &src, &mut interner, lang_ver)?;
             format_ast_sexp(&module, &interner)
         }
         Fc1Action::Unparse { lossless } => {
             require_r_source(fmt)?;
             let mut interner = SymbolInterner::new();
-            let module = parse_source(file_id, &src, &mut interner)?;
+            let module = parse_source_for_version(file_id, &src, &mut interner, lang_ver)?;
             if lossless {
                 Ok(unparse_lossless(&src, &module))
             } else {
@@ -275,36 +310,38 @@ pub fn execute_fc1(opts: &Fc1Options, llvm_driver: &dyn LlvmToolDriver) -> RookR
         Fc1Action::EmitSema => {
             require_r_source(fmt)?;
             let mut interner = SymbolInterner::new();
-            parse_source(file_id, &src, &mut interner)
-                .and_then(|module| analyze_module(Unresolved::new(module), &mut interner))
+            parse_source_for_version(file_id, &src, &mut interner, lang_ver)
+                .and_then(|module| {
+                    analyze_module_for_version(Unresolved::new(module), &mut interner, lang_ver)
+                })
                 .and_then(|resolved| format_sema_summary(resolved.inner(), &interner))
         }
         Fc1Action::EmitHlrir { stage } => {
             let mut interner = SymbolInterner::new();
-            let hl = lower_to_hlrir(fmt, file_id, &src, stage, &mut interner)?;
+            let hl = lower_to_hlrir(fmt, file_id, &src, stage, lang_ver, &mut interner)?;
             print_hlrir(hl.inner(), &interner)
         }
         Fc1Action::EmitRir { stage } => {
             let mut interner = SymbolInterner::new();
-            let rir = lower_to_rir(fmt, file_id, &src, stage, &mut interner)?;
+            let rir = lower_to_rir(fmt, file_id, &src, stage, lang_ver, &mut interner)?;
             print_rir(rir.inner(), &interner)
         }
         Fc1Action::EmitMlir => {
-            let opt_mlir = lower_to_optimized_mlir(fmt, file_id, &src, &ctx)?;
+            let opt_mlir = lower_to_optimized_mlir(fmt, &disp, file_id, &src, lang_ver, &ctx)?;
             Ok(print_mlir(&opt_mlir))
         }
         Fc1Action::EmitLlvm => {
-            let opt_mlir = lower_to_optimized_mlir(fmt, file_id, &src, &ctx)?;
+            let opt_mlir = lower_to_optimized_mlir(fmt, &disp, file_id, &src, lang_ver, &ctx)?;
             AotCompiler::new(&ctx, llvm_driver).emit_llvm_ir(&opt_mlir)
         }
         Fc1Action::EmitAsm => {
-            let opt_mlir = lower_to_optimized_mlir(fmt, file_id, &src, &ctx)?;
+            let opt_mlir = lower_to_optimized_mlir(fmt, &disp, file_id, &src, lang_ver, &ctx)?;
             AotCompiler::new(&ctx, llvm_driver).emit_assembly(&opt_mlir)
         }
-        Fc1Action::EmitWat => lower_to_optimized_mlir(fmt, file_id, &src, &ctx)
+        Fc1Action::EmitWat => lower_to_optimized_mlir(fmt, &disp, file_id, &src, lang_ver, &ctx)
             .and_then(|opt_mlir| lower_mlir_to_wasm(&ctx, &opt_mlir))
             .map(|wasm| wasm.print_wat()),
-        Fc1Action::EmitWasm => lower_to_optimized_mlir(fmt, file_id, &src, &ctx)
+        Fc1Action::EmitWasm => lower_to_optimized_mlir(fmt, &disp, file_id, &src, lang_ver, &ctx)
             .and_then(|opt_mlir| lower_mlir_to_wasm(&ctx, &opt_mlir))
             .and_then(|wasm| write_or_summarize_fc1_wasm(opts, &wasm.encode_binary())),
     }
@@ -383,6 +420,7 @@ pub(crate) fn jit_prepare_r_module(
         file_id,
         src,
         PassStage::Optimized,
+        session.language_version(),
         &mut interner,
     )?;
     heap.envs.base_guard_epoch = session.vm.base_guard_epoch().raw();
@@ -417,6 +455,7 @@ const fn opt_level_to_tag(opt_level: OptLevel) -> OptLevelTag {
 /// # Arguments
 /// * `file_id` - Registered [`rook_core::FileId`].
 /// * `src` - UTF-8 R source text.
+/// * `lang_version` - Active [`RLanguageVersion`] (`R 4.0`..`R 4.6`).
 /// * `ctx` - Initialized [`CodegenContext`].
 ///
 /// # Returns
@@ -427,17 +466,18 @@ const fn opt_level_to_tag(opt_level: OptLevel) -> OptLevelTag {
 fn compile_aot_bundle_and_mlir(
     file_id: rook_core::FileId,
     src: &str,
+    lang_version: RLanguageVersion,
     ctx: &CodegenContext,
 ) -> RookResult<(Vec<u8>, MlirModule)> {
     let mut interner = SymbolInterner::new();
-    parse_source(file_id, src, &mut interner).and_then(|ast| {
+    parse_source_for_version(file_id, src, &mut interner, lang_version).and_then(|ast| {
         rook_eval::lower_ast::lower_ast_module(&ast, &interner)
             .map(|mut stmts| {
                 rook_eval::precompile_bundle_closures(&mut stmts);
                 PreloweredBundle::new(opt_level_to_tag(ctx.opt_level), stmts)
             })
             .and_then(|bundle| {
-                analyze_module(Unresolved::new(ast), &mut interner)
+                analyze_module_for_version(Unresolved::new(ast), &mut interner, lang_version)
                     .and_then(|sema| lower_sema_module(&sema, &mut interner))
                     .and_then(optimize_hlrir)
                     .and_then(|hl| {
@@ -548,7 +588,8 @@ fn execute_build_command(
     }
     let ctx = CodegenContext::from_validated_target(target.resolve()?, opt_level);
     let (file_id, src) = load_disk_source(input)?;
-    let (bundle_bytes, opt_mlir) = compile_aot_bundle_and_mlir(file_id, &src, &ctx)?;
+    let (bundle_bytes, opt_mlir) =
+        compile_aot_bundle_and_mlir(file_id, &src, target.lang_version, &ctx)?;
     if target.wasm_linker == WasmLinkerMode::AutoPureRust
         && (ctx.target.triple == "wasm32-unknown-unknown"
             || ctx.target.triple == "wasm64-unknown-unknown")
@@ -643,6 +684,7 @@ pub fn execute_rook_command(
             let mut jit = JitEngine::new(ctx);
             let mut heap = RtHeap::default();
             let mut session = RSession::new(trailing_args.clone());
+            session.set_language_version(target.lang_version);
             jit_prepare_r_module(file_id, &src, &mut jit, &mut heap, &mut session)?;
             let _ = session.eval_source(file_id, &src)?;
             let stdout = session.take_stdout();
@@ -650,19 +692,24 @@ pub fn execute_rook_command(
                 .write_all(stdout.as_bytes())
                 .map_err(RookError::from)
         }
-        RookCommand::Check { input, strict_r46 } => {
+        RookCommand::Check {
+            input,
+            strict_r46,
+            lang_version,
+        } => {
             let (file_id, src) = load_disk_source(input)?;
             let mut interner = SymbolInterner::new();
-            let summary = parse_source(file_id, &src, &mut interner)
-                .and_then(|module| analyze_module(Unresolved::new(module), &mut interner))
+            let summary = parse_source_for_version(file_id, &src, &mut interner, *lang_version)
+                .and_then(|module| {
+                    analyze_module_for_version(
+                        Unresolved::new(module),
+                        &mut interner,
+                        *lang_version,
+                    )
+                })
                 .and_then(|resolved| {
-                    if *strict_r46
-                        && let Some(first_lint) =
-                            check_r46_best_practices(resolved.inner(), &interner)
-                                .into_iter()
-                                .next()
-                    {
-                        return Err(first_lint.into_rook_error());
+                    if *strict_r46 {
+                        enforce_strict_r46_for_version(resolved.inner(), &interner, *lang_version)?;
                     }
                     format_sema_summary(resolved.inner(), &interner)
                 })?;

@@ -4,19 +4,22 @@
 use rook_error::{RookError, RookResult, ensure};
 use rook_wasm::{
     DEFAULT_MAX_ARENA_SLOTS, GenerationalArena, HostClockState, MAX_WASM_SINGLE_BUF_BYTES,
-    MemoryVfs, ROOK_WASM_ABI_VERSION, WasmBufferId, WasmSessionId, WasmStatusCode, WasmValueId,
-    WasmValueTag, classify_error_status, next_generation, normalize_vfs_path, pack_handle,
-    rook_wasm_abi_version, rook_wasm_bind_f64_vec, rook_wasm_bind_i32_vec, rook_wasm_buf_alloc,
-    rook_wasm_buf_free, rook_wasm_buf_len, rook_wasm_buf_ptr, rook_wasm_check_utf8,
-    rook_wasm_clock_micros, rook_wasm_compile_kernel_wasm, rook_wasm_compile_rookb,
-    rook_wasm_eval_rookb, rook_wasm_eval_utf8, rook_wasm_finalize_f64_vec, rook_wasm_format_utf8,
+    MemoryVfs, ROOK_WASM_ABI_VERSION, ShowcaseDebugCommand, WasmBufferId, WasmDebugSession,
+    WasmDebugSessionId, WasmSessionId, WasmStatusCode, WasmValueId, WasmValueTag,
+    classify_error_status, next_generation, normalize_vfs_path, pack_handle, passglass_abi_version,
+    passglass_alloc, passglass_compile_json, passglass_debug_json, passglass_free,
+    passglass_result_len, passglass_result_ptr, passglass_run_json, rook_wasm_abi_version,
+    rook_wasm_bind_f64_vec, rook_wasm_bind_i32_vec, rook_wasm_buf_alloc, rook_wasm_buf_free,
+    rook_wasm_buf_len, rook_wasm_buf_ptr, rook_wasm_check_utf8, rook_wasm_clock_micros,
+    rook_wasm_compile_kernel_wasm, rook_wasm_compile_rookb, rook_wasm_eval_rookb,
+    rook_wasm_eval_utf8, rook_wasm_finalize_f64_vec, rook_wasm_format_utf8,
     rook_wasm_last_error_code, rook_wasm_last_error_rendered, rook_wasm_session_free,
     rook_wasm_session_heap_bytes, rook_wasm_session_new, rook_wasm_session_reset,
     rook_wasm_session_trim_memory, rook_wasm_set_clock_micros, rook_wasm_set_max_arena_slots,
     rook_wasm_take_canvas_stream, rook_wasm_take_stdout, rook_wasm_val_f64_ptr,
     rook_wasm_val_format_utf8, rook_wasm_val_free, rook_wasm_val_i32_ptr, rook_wasm_val_len,
     rook_wasm_val_type_tag, rook_wasm_vfs_list, rook_wasm_vfs_read, rook_wasm_vfs_remove,
-    rook_wasm_vfs_write, unpack_handle,
+    rook_wasm_vfs_write, traceback_frame_to_json, unpack_handle,
 };
 
 /// Allocates a WASM linear-memory buffer initialized with `bytes` and returns its `u32` handle.
@@ -171,6 +174,12 @@ fn ffi_buffers_sessions_vfs_and_clock_cover_all_branches() -> RookResult<()> {
             && classify_error_status(&RookError::Codegen {
                 message: "cg".to_owned(),
             }) == WasmStatusCode::CodegenError
+            && classify_error_status(&RookError::FeatureRequiresNewerRVersion {
+                feature: "native pipe operator '|>'",
+                required: rook_core::RLanguageVersion::R4_1,
+                selected: rook_core::RLanguageVersion::R4_0,
+                span: rook_core::Span::point(rook_core::FileId::MIN, rook_core::BytePos::ZERO),
+            }) == WasmStatusCode::SyntaxOrSemaError
             && classify_error_status(&RookError::Runtime {
                 message: "rt".to_owned(),
                 span: None,
@@ -674,5 +683,602 @@ fn ffi_zero_copy_f64_and_i32_typed_array_bridge_covers_all_branches() -> RookRes
         reused_sess != 0 && rook_wasm_session_free(reused_sess) == WasmStatusCode::Ok,
         "session arena free-list reuse",
     )?;
+    Ok(())
+}
+
+/// Calls a `passglass_*_json` export using `passglass_alloc`/`passglass_free` and decodes the JSON result.
+///
+/// # Arguments
+/// * `call_fn` - Unsafe `extern "C"` showcase entrypoint.
+/// * `req` - UTF-8 JSON request text.
+///
+/// # Returns
+/// Pair `(status_code, parsed_json_value)`.
+///
+/// # Errors
+/// Returns [`RookError`] if `passglass_alloc` fails or response JSON fails to parse.
+fn invoke_passglass_json(
+    call_fn: unsafe extern "C" fn(*const u8, u32) -> u32,
+    req: &str,
+) -> RookResult<(u32, serde_json::Value)> {
+    let bytes = req.as_bytes();
+    let len = u32::try_from(bytes.len()).unwrap_or(0);
+    let ptr = passglass_alloc(len);
+    ensure(!ptr.is_null(), "passglass_alloc succeeded")?;
+    if !bytes.is_empty() {
+        // SAFETY: `passglass_alloc(len)` returned at least `bytes.len()` writable bytes at `ptr`.
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
+    }
+    // SAFETY: `[ptr..ptr + len]` is initialized and readable.
+    let status = unsafe { call_fn(ptr, len) };
+    passglass_free(ptr, len);
+
+    let out_ptr = passglass_result_ptr();
+    let out_len = usize::try_from(passglass_result_len()).unwrap_or(0);
+    ensure(
+        !out_ptr.is_null() && out_len > 0,
+        "passglass_result non-empty",
+    )?;
+    // SAFETY: `[out_ptr..out_ptr + out_len]` is owned by `passglass_result_buf`.
+    let out_slice = unsafe { core::slice::from_raw_parts(out_ptr, out_len) };
+    let val: serde_json::Value =
+        serde_json::from_slice(out_slice).map_err(|e| RookError::Codegen {
+            message: format!("invalid passglass JSON response: {e}"),
+        })?;
+    Ok((status, val))
+}
+
+/// Verifies 100% line and branch coverage across `rook-wasm::showcase` and all `passglass_*` C-ABI exports.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn passglass_showcase_compile_run_debug_and_c_abi_cover_all_branches() -> RookResult<()> {
+    use rook_codegen::OptLevel;
+    use rook_core::RLanguageVersion;
+    use rook_eval::debugger::TracebackFrame;
+    use std::collections::BTreeSet;
+
+    // 1. `WasmStatusCode::code()`, `WasmDebugSessionId`, `ShowcaseDebugCommand::parse_token`, `traceback_frame_to_json`
+    ensure(
+        WasmStatusCode::Ok.code() == 0
+            && WasmStatusCode::InvalidHandle.code() == 1
+            && WasmStatusCode::SyntaxOrSemaError.code() == 2
+            && WasmStatusCode::RuntimeError.code() == 3
+            && WasmStatusCode::CodegenError.code() == 4
+            && WasmStatusCode::MemoryLimitExceeded.code() == 5
+            && WasmStatusCode::InvalidUtf8.code() == 6
+            && WasmStatusCode::BundleCorrupt.code() == 7,
+        "WasmStatusCode::code exhaustively maps 0..=7",
+    )?;
+    let dbg_handle = WasmDebugSessionId(core::num::NonZeroU32::MIN);
+    ensure(
+        dbg_handle.0.get() == 1,
+        "WasmDebugSessionId transparent NonZeroU32",
+    )?;
+
+    for (tok, expected) in [
+        ("Start", ShowcaseDebugCommand::Start),
+        ("continue", ShowcaseDebugCommand::Continue),
+        ("cont", ShowcaseDebugCommand::Continue),
+        ("StepInto", ShowcaseDebugCommand::StepInto),
+        ("step_into", ShowcaseDebugCommand::StepInto),
+        ("StepOver", ShowcaseDebugCommand::StepOver),
+        ("step_over", ShowcaseDebugCommand::StepOver),
+        ("StepOut", ShowcaseDebugCommand::StepOut),
+        ("step_out", ShowcaseDebugCommand::StepOut),
+        ("StepBack", ShowcaseDebugCommand::StepBack),
+        ("step_back", ShowcaseDebugCommand::StepBack),
+        ("SyncBreakpoints", ShowcaseDebugCommand::SyncBreakpoints),
+        ("sync_breakpoints", ShowcaseDebugCommand::SyncBreakpoints),
+        ("Dispose", ShowcaseDebugCommand::Dispose),
+        ("stop", ShowcaseDebugCommand::Dispose),
+    ] {
+        ensure(ShowcaseDebugCommand::parse_token(tok)? == expected, tok)?;
+    }
+    ensure(
+        ShowcaseDebugCommand::parse_token("unknown_action").is_err(),
+        "unknown ShowcaseDebugCommand rejected",
+    )?;
+
+    let tf_valid = traceback_frame_to_json(&TracebackFrame {
+        call_lines: vec!["inc(1L)".to_owned()],
+        srcref_loc: Some("demo.R#12".to_owned()),
+    });
+    let tf_nonnum = traceback_frame_to_json(&TracebackFrame {
+        call_lines: vec!["inc(1L)".to_owned()],
+        srcref_loc: Some("demo.R#nan".to_owned()),
+    });
+    let tf_nohash = traceback_frame_to_json(&TracebackFrame {
+        call_lines: vec!["inc(1L)".to_owned()],
+        srcref_loc: Some("raw_loc".to_owned()),
+    });
+    let tf_none = traceback_frame_to_json(&TracebackFrame {
+        call_lines: vec!["inc(1L)".to_owned()],
+        srcref_loc: None,
+    });
+    ensure(
+        tf_valid.get("srcref").and_then(serde_json::Value::as_str) == Some("demo.R:12")
+            && tf_valid.get("line").and_then(serde_json::Value::as_u64) == Some(12)
+            && tf_nonnum
+                .get("line")
+                .is_some_and(serde_json::Value::is_null)
+            && tf_nohash.get("srcref").and_then(serde_json::Value::as_str) == Some("raw_loc")
+            && tf_none
+                .get("srcref")
+                .is_some_and(serde_json::Value::is_null),
+        "traceback_frame_to_json covers all srcref shapes",
+    )?;
+
+    // 2. C-ABI pointer/length edge cases (`passglass_abi_version`, `passglass_alloc`, `passglass_free`, null/oversized/bad-utf8/arena-full)
+    // Run on a dedicated OS thread first to test initial `None` `passglass_result_ptr` / `passglass_result_len` cleanly!
+    let init_ok = std::thread::spawn(|| {
+        passglass_abi_version() == ROOK_WASM_ABI_VERSION
+            && passglass_result_ptr().is_null()
+            && passglass_result_len() == 0
+    })
+    .join()
+    .unwrap_or(false);
+    ensure(
+        init_ok,
+        "fresh thread passglass_result_ptr is null and len is 0",
+    )?;
+
+    ensure(
+        passglass_alloc(MAX_WASM_SINGLE_BUF_BYTES.saturating_add(1)).is_null(),
+        "oversized passglass_alloc returns null",
+    )?;
+    passglass_free(core::ptr::null_mut(), 0);
+    let p_tmp = passglass_alloc(16);
+    ensure(!p_tmp.is_null(), "16-byte passglass_alloc")?;
+    passglass_free(p_tmp, 16);
+    passglass_free(p_tmp, 16); // freeing unknown/already-freed pointer is a safe no-op
+
+    // Safety: null/oversized/empty/invalid-UTF-8 inputs to `passglass_compile_json`
+    unsafe {
+        ensure(
+            passglass_compile_json(core::ptr::null(), 5) == WasmStatusCode::InvalidHandle.code()
+                && passglass_compile_json(
+                    b"{}".as_ptr(),
+                    MAX_WASM_SINGLE_BUF_BYTES.saturating_add(1),
+                ) == WasmStatusCode::InvalidHandle.code()
+                && passglass_compile_json(core::ptr::null(), 0)
+                    == WasmStatusCode::SyntaxOrSemaError.code(),
+            "null, oversized, and zero-len passglass_compile_json inputs",
+        )?;
+        let bad_utf8 = [0xFF_u8, 0xFE_u8];
+        ensure(
+            passglass_compile_json(bad_utf8.as_ptr(), 2) == WasmStatusCode::InvalidUtf8.code(),
+            "invalid UTF-8 rejected with InvalidUtf8",
+        )?;
+    }
+
+    // Buffer arena exhaustion on `passglass_alloc` and `replace_passglass_result`
+    let cap_thread_ok = std::thread::spawn(|| {
+        rook_wasm_set_max_arena_slots(1);
+        let held = rook_wasm_buf_alloc(8, 1);
+        let alloc_null = passglass_alloc(8).is_null();
+        // SAFETY: `b"{}"` is a valid 2-byte slice.
+        let compile_oom = unsafe { passglass_compile_json(b"{}".as_ptr(), 2) }
+            == WasmStatusCode::MemoryLimitExceeded.code();
+        let _ = rook_wasm_buf_free(held);
+        rook_wasm_set_max_arena_slots(0);
+        alloc_null && compile_oom
+    })
+    .join()
+    .unwrap_or(false);
+    ensure(
+        cap_thread_ok,
+        "arena cap triggers null alloc and MemoryLimitExceeded",
+    )?;
+
+    // 3. `passglass_compile_json`: all option variants, R 4.0..4.6 gating, strictR46 lints, O0..O3, and correlated outputs
+    for bad_compile_req in [
+        "{malformed",
+        "[1, 2, 3]",
+        "{}",
+        r#"{"source": 42}"#,
+        r#"{"source": "1+1", "std": "r3.6"}"#,
+        r#"{"source": "1+1", "std": true}"#,
+        r#"{"source": "1+1", "optLevel": 9}"#,
+        r#"{"source": "1+1", "optLevel": "O9"}"#,
+        r#"{"source": "1+1", "optLevel": false}"#,
+        r#"{"source": "1:length(x)", "std": "r4.6", "strictR46": true}"#,
+        r#"{"source": "1 |> identity()", "langVersion": "r4.0"}"#,
+    ] {
+        let (st, body) = invoke_passglass_json(passglass_compile_json, bad_compile_req)?;
+        ensure(
+            st != WasmStatusCode::Ok.code()
+                && body.get("ok") == Some(&serde_json::Value::Bool(false)),
+            bad_compile_req,
+        )?;
+    }
+
+    for opt_json in [
+        "null", "0", "1", "2", "3", r#""O0""#, r#""O1""#, r#""O2""#, r#""O3""#,
+    ] {
+        let req = format!(
+            r#"{{"source":"x <- c(1, 2, 3)\nfor (i in 1:length(x)) x[i] <- x[i] * 2\nx","filename":"kern.R","std":null,"optLevel":{opt_json},"strictR46":false}}"#
+        );
+        let (st, body) = invoke_passglass_json(passglass_compile_json, &req)?;
+        ensure(st == WasmStatusCode::Ok.code(), &req)?;
+        ensure(
+            body.get("mlir")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| s.contains("loc(\"kern.R\":"))
+                && body
+                    .get("llvmIr")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|s| s.contains("!dbg"))
+                && body
+                    .get("wat")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|s| s.contains("(module"))
+                && body
+                    .get("wasmSizeBytes")
+                    .and_then(serde_json::Value::as_u64)
+                    .is_some_and(|n| n > 8)
+                && body
+                    .get("x86_64Asm")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+                && body
+                    .get("aarch64Asm")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+                && body
+                    .get("lints")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|a| !a.is_empty())
+                && body
+                    .get("lineCorrelations")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|a| !a.is_empty()),
+            "compile response populates all IR, ASM, lints, and lineCorrelations",
+        )?;
+    }
+
+    // 4. `passglass_run_json`: normal execution, fuel exhaustion, syntax errors, and runtime tracebacks
+    for bad_run_req in [
+        "{}",
+        r#"{"source": "1+1", "std": "bad"}"#,
+        r#"{"source": "x <- (1 +"}"#,
+        r#"{"source": "boom <- function(z) stop('run_boom')\nboom(1L)", "filename": "boom.R"}"#,
+    ] {
+        let (st, body) = invoke_passglass_json(passglass_run_json, bad_run_req)?;
+        ensure(
+            st != WasmStatusCode::Ok.code()
+                && body.get("ok") == Some(&serde_json::Value::Bool(false)),
+            bad_run_req,
+        )?;
+    }
+    let (run_st, run_ok) = invoke_passglass_json(
+        passglass_run_json,
+        r#"{"source":"vals <- c(2, 4, 6)\ncat('sum=', sum(vals), '\n', sep='')\ndata.frame(v = vals)","std":"r4.6"}"#,
+    )?;
+    ensure(
+        run_st == WasmStatusCode::Ok.code()
+            && run_ok.get("fuelExhausted") == Some(&serde_json::Value::Bool(false))
+            && run_ok
+                .get("stdout")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| s.contains("sum=12"))
+            && run_ok
+                .get("globalBindings")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|a| !a.is_empty()),
+        "passglass_run_json executes RSession and summarizes .GlobalEnv",
+    )?;
+    let (fuel_st, fuel_body) = invoke_passglass_json(
+        passglass_run_json,
+        r#"{"source":"k <- 0L\nwhile (TRUE) k <- k + 1L","fuel":4}"#,
+    )?;
+    ensure(
+        fuel_st == WasmStatusCode::Ok.code()
+            && fuel_body.get("fuelExhausted") == Some(&serde_json::Value::Bool(true)),
+        "passglass_run_json halts runaway loop on fuel exhaustion",
+    )?;
+
+    // 5. `passglass_debug_json` & `WasmDebugSession`: full step-through debugger lifecycle + edge cases
+    let (mut direct_dbg, _) = WasmDebugSession::start_new(
+        "direct.R".to_owned(),
+        "x <- 1L",
+        RLanguageVersion::R4_6,
+        OptLevel::O1,
+        BTreeSet::new(),
+        100,
+    )?;
+    ensure(
+        direct_dbg
+            .apply_step_command(ShowcaseDebugCommand::Start, None, 100)?
+            .is_empty(),
+        "apply_step_command(Start) no-op arm",
+    )?;
+
+    for bad_dbg_req in [
+        "{bad",
+        "{}",
+        r#"{"command": "bogus"}"#,
+        r#"{"command": "Start"}"#,
+        r#"{"command": "Start", "source": "1+1", "std": "bad"}"#,
+        r#"{"command": "Start", "source": "1+1", "optLevel": 99}"#,
+        r#"{"command": "Start", "source": "x <- ("}"#,
+        r#"{"command": "Dispose"}"#,
+        r#"{"command": "Dispose", "sessionId": 999999}"#,
+        r#"{"command": "StepOver"}"#,
+        r#"{"command": "StepOver", "sessionId": 999999}"#,
+    ] {
+        let (st, _) = invoke_passglass_json(passglass_debug_json, bad_dbg_req)?;
+        ensure(st != WasmStatusCode::Ok.code(), bad_dbg_req)?;
+    }
+
+    // Empty script completes immediately on `Start` and handles `StepBack` / `Continue` when already completed
+    let (emp_st, emp_body) =
+        invoke_passglass_json(passglass_debug_json, r#"{"command":"Start","source":""}"#)?;
+    let emp_sid = emp_body
+        .get("sessionId")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    ensure(
+        emp_st == WasmStatusCode::Ok.code()
+            && emp_body.get("state").and_then(serde_json::Value::as_str) == Some("completed"),
+        "empty script completes on Start",
+    )?;
+    let _ = invoke_passglass_json(
+        passglass_debug_json,
+        &format!(r#"{{"command":"StepBack","sessionId":{emp_sid}}}"#),
+    )?;
+    let _ = invoke_passglass_json(
+        passglass_debug_json,
+        &format!(r#"{{"command":"Continue","sessionId":{emp_sid}}}"#),
+    )?;
+    let (disp_st, _) = invoke_passglass_json(
+        passglass_debug_json,
+        &format!(r#"{{"command":"Dispose","sessionId":{emp_sid}}}"#),
+    )?;
+    ensure(
+        disp_st == WasmStatusCode::Ok.code(),
+        "Dispose empty session",
+    )?;
+
+    // Full multi-statement script with closures, S3 dispatch, loop, breakpoints, StepInto/Over/Out/Back, and incremental stdout
+    let dbg_script = [
+        "inc <- function(v) {",
+        "  w <- v + 1L",
+        "  w * 2L",
+        "}",
+        "fmt.box <- function(x) paste0('box:', unclass(x))",
+        "fmt <- function(x) UseMethod('fmt')",
+        "acc <- 0L",
+        "for (k in 1:3) {",
+        "  acc <- acc + inc(k)",
+        "}",
+        "msg <- fmt(structure(acc, class = 'box'))",
+        "cat(msg, '\\n', sep = '')",
+        "df <- data.frame(k = 1:2, v = c(acc, acc + 1L))",
+    ]
+    .join("\n");
+    let start_req = serde_json::json!({
+        "command": "Start",
+        "filename": "step.R",
+        "source": dbg_script,
+        "breakpoints": [0, "ignore", 9],
+    })
+    .to_string();
+    let (st0, b0) = invoke_passglass_json(passglass_debug_json, &start_req)?;
+    let sid = b0
+        .get("sessionId")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    ensure(
+        st0 == WasmStatusCode::Ok.code()
+            && b0.get("state").and_then(serde_json::Value::as_str) == Some("paused")
+            && b0.get("stepOrdinal").and_then(serde_json::Value::as_u64) == Some(0)
+            && b0.get("canStepBack") == Some(&serde_json::Value::Bool(false)),
+        "Start paused at ordinal 0",
+    )?;
+
+    // StepBack at ordinal 0 stays at ordinal 0
+    let (_, b_back0) = invoke_passglass_json(
+        passglass_debug_json,
+        &format!(r#"{{"command":"StepBack","sessionId":{sid}}}"#),
+    )?;
+    ensure(
+        b_back0
+            .get("stepOrdinal")
+            .and_then(serde_json::Value::as_u64)
+            == Some(0),
+        "StepBack at ordinal 0 stays at 0",
+    )?;
+
+    // SyncBreakpoints
+    let (_, b_sync) = invoke_passglass_json(
+        passglass_debug_json,
+        &format!(r#"{{"command":"SyncBreakpoints","sessionId":{sid},"breakpoints":[9,12]}}"#),
+    )?;
+    ensure(
+        b_sync
+            .get("breakpoints")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|a| a.len() == 2),
+        "SyncBreakpoints updated line breakpoints",
+    )?;
+
+    // Continue -> hits breakpoint at line 9 (`acc <- acc + inc(k)`)
+    let (_, b_bp9) = invoke_passglass_json(
+        passglass_debug_json,
+        &format!(r#"{{"command":"Continue","sessionId":{sid}}}"#),
+    )?;
+    ensure(
+        b_bp9.get("sourceLine").and_then(serde_json::Value::as_u64) == Some(9),
+        "Continue hit breakpoint at line 9",
+    )?;
+
+    // StepInto -> enters closure `inc(k)` at line 2 (`w <- v + 1L`)
+    let (_, b_in_inc) = invoke_passglass_json(
+        passglass_debug_json,
+        &format!(r#"{{"command":"StepInto","sessionId":{sid}}}"#),
+    )?;
+    ensure(
+        b_in_inc
+            .get("sourceLine")
+            .and_then(serde_json::Value::as_u64)
+            == Some(2)
+            && b_in_inc
+                .get("frameBindings")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|fb| !fb.is_empty())
+            && b_in_inc
+                .get("callStack")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|cs| !cs.is_empty()),
+        "StepInto entered inc(k) with frameBindings and callStack",
+    )?;
+
+    // StepOut of `inc(k)`, then StepOut of `for` loop (`cur_loop_depth > 0`) -> lands on line 11 (`msg <- fmt(...)`)
+    let _ = invoke_passglass_json(
+        passglass_debug_json,
+        &format!(r#"{{"command":"StepOut","sessionId":{sid},"breakpoints":[12]}}"#),
+    )?;
+    let (_, b_after_loop) = invoke_passglass_json(
+        passglass_debug_json,
+        &format!(r#"{{"command":"StepOut","sessionId":{sid}}}"#),
+    )?;
+    ensure(
+        b_after_loop
+            .get("sourceLine")
+            .and_then(serde_json::Value::as_u64)
+            == Some(11),
+        "StepOut exited enclosing for loop to line 11",
+    )?;
+
+    // StepInto S3 generic `fmt` -> StepInto S3 method `fmt.box` -> StepOut
+    let _ = invoke_passglass_json(
+        passglass_debug_json,
+        &format!(r#"{{"command":"StepInto","sessionId":{sid}}}"#),
+    )?;
+    let (_, b_s3) = invoke_passglass_json(
+        passglass_debug_json,
+        &format!(r#"{{"command":"StepInto","sessionId":{sid}}}"#),
+    )?;
+    ensure(
+        b_s3.get("sourceLine").and_then(serde_json::Value::as_u64) == Some(5),
+        "StepInto entered S3 method fmt.box on line 5",
+    )?;
+
+    // Continue to breakpoint 12 (`cat(...)`), StepOver `cat(...)` to verify incremental `stdoutDelta`, then StepOver `df <- ...` to completion
+    let (_, b_bp12) = invoke_passglass_json(
+        passglass_debug_json,
+        &format!(r#"{{"command":"Continue","sessionId":{sid}}}"#),
+    )?;
+    ensure(
+        b_bp12.get("sourceLine").and_then(serde_json::Value::as_u64) == Some(12),
+        "Continue paused at breakpoint line 12",
+    )?;
+    let (_, b_after_cat) = invoke_passglass_json(
+        passglass_debug_json,
+        &format!(r#"{{"command":"StepOver","sessionId":{sid}}}"#),
+    )?;
+    ensure(
+        b_after_cat
+            .get("stdoutDelta")
+            .and_then(serde_json::Value::as_str)
+            == Some("box:18\n"),
+        "StepOver streamed exact stdoutDelta",
+    )?;
+    let (_, b_done) = invoke_passglass_json(
+        passglass_debug_json,
+        &format!(r#"{{"command":"Continue","sessionId":{sid}}}"#),
+    )?;
+    ensure(
+        b_done.get("state").and_then(serde_json::Value::as_str) == Some("completed")
+            && b_done
+                .get("stdoutDelta")
+                .and_then(serde_json::Value::as_str)
+                == Some("")
+            && b_done
+                .get("stdoutTotal")
+                .and_then(serde_json::Value::as_str)
+                == Some("box:18\n"),
+        "session completed with preserved stdoutTotal and empty delta",
+    )?;
+
+    // StepBack from `completed`, StepBack across periodic snapshots, then Continue forward again
+    let (_, b_rewind1) = invoke_passglass_json(
+        passglass_debug_json,
+        &format!(r#"{{"command":"StepBack","sessionId":{sid},"breakpoints":[]}}"#),
+    )?;
+    ensure(
+        b_rewind1.get("state").and_then(serde_json::Value::as_str) == Some("paused")
+            && b_rewind1
+                .get("sourceLine")
+                .and_then(serde_json::Value::as_u64)
+                == Some(13),
+        "StepBack from completed rewound to final statement on line 13",
+    )?;
+    for _ in 0..5 {
+        let _ = invoke_passglass_json(
+            passglass_debug_json,
+            &format!(r#"{{"command":"StepBack","sessionId":{sid}}}"#),
+        )?;
+    }
+    let (_, b_recont) = invoke_passglass_json(
+        passglass_debug_json,
+        &format!(r#"{{"command":"Continue","sessionId":{sid}}}"#),
+    )?;
+    ensure(
+        b_recont.get("state").and_then(serde_json::Value::as_str) == Some("completed"),
+        "Continue after multi-checkpoint StepBack completed deterministically",
+    )?;
+    let _ = invoke_passglass_json(
+        passglass_debug_json,
+        &format!(r#"{{"command":"Dispose","sessionId":{sid}}}"#),
+    )?;
+
+    // Fuel exhaustion and uncaught runtime error inside `passglass_debug_json`
+    let (_, b_loop_start) = invoke_passglass_json(
+        passglass_debug_json,
+        r#"{"command":"Start","source":"while (TRUE) 1L"}"#,
+    )?;
+    let loop_sid = b_loop_start
+        .get("sessionId")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let (_, b_loop_fuel) = invoke_passglass_json(
+        passglass_debug_json,
+        &format!(r#"{{"command":"Continue","sessionId":{loop_sid},"fuel":3}}"#),
+    )?;
+    ensure(
+        b_loop_fuel.get("state").and_then(serde_json::Value::as_str) == Some("fuel_exhausted"),
+        "debug session reports fuel_exhausted on runaway loop",
+    )?;
+    let _ = invoke_passglass_json(
+        passglass_debug_json,
+        &format!(r#"{{"command":"Dispose","sessionId":{loop_sid}}}"#),
+    )?;
+
+    let (_, b_err_start) = invoke_passglass_json(
+        passglass_debug_json,
+        r#"{"command":"Start","source":"fail_fn <- function() stop('dbg_boom')\nfail_fn()"}"#,
+    )?;
+    let err_sid = b_err_start
+        .get("sessionId")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let (err_step_st, err_step_body) = invoke_passglass_json(
+        passglass_debug_json,
+        &format!(r#"{{"command":"Continue","sessionId":{err_sid}}}"#),
+    )?;
+    ensure(
+        err_step_st == WasmStatusCode::RuntimeError.code()
+            && err_step_body
+                .get("traceback")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|tb| !tb.is_empty()),
+        "debug session captures runtime error traceback",
+    )?;
+    let _ = invoke_passglass_json(
+        passglass_debug_json,
+        &format!(r#"{{"command":"Dispose","sessionId":{err_sid}}}"#),
+    )?;
+
     Ok(())
 }

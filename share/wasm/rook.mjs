@@ -476,6 +476,80 @@ export class RookWasm {
   clockMicros() {
     return this.exports.rook_wasm_clock_micros();
   }
+
+  /**
+   * Returns the exported `passglass_*` showcase C-ABI protocol version.
+   *
+   * @returns {number} Showcase ABI protocol version (`1`).
+   */
+  passglassAbiVersion() {
+    return this.exports.passglass_abi_version() >>> 0;
+  }
+
+  /**
+   * Marshals a JSON request object through `passglass_alloc` / `passglass_free` into `exportFn`
+   * and parses the UTF-8 JSON response from `passglass_result_ptr` / `passglass_result_len`.
+   *
+   * @param {(ptr: number, len: number) => number} exportFn - Exported `passglass_*_json` C-ABI function.
+   * @param {Record<string, unknown>} requestObj - JSON-serializable request payload.
+   * @returns {Record<string, unknown>} Parsed JSON response payload.
+   */
+  callPassglassJson(exportFn, requestObj) {
+    const reqBytes = TEXT_ENCODER.encode(JSON.stringify(requestObj));
+    const reqPtr = this.exports.passglass_alloc(reqBytes.byteLength) >>> 0;
+    if (reqPtr === 0) {
+      throw new RookWasmError(
+        "passglass_alloc failed",
+        WASM_STATUS.MEMORY_LIMIT_EXCEEDED,
+        "E0906",
+      );
+    }
+    let status = 0;
+    try {
+      new Uint8Array(this.memoryBuffer(), reqPtr, reqBytes.byteLength).set(reqBytes);
+      status = exportFn(reqPtr, reqBytes.byteLength) >>> 0;
+    } finally {
+      this.exports.passglass_free(reqPtr, reqBytes.byteLength);
+    }
+    const resPtr = this.exports.passglass_result_ptr() >>> 0;
+    const resLen = this.exports.passglass_result_len() >>> 0;
+    const resJson = TEXT_DECODER.decode(new Uint8Array(this.memoryBuffer(), resPtr, resLen));
+    const parsed = JSON.parse(resJson);
+    if (status !== WASM_STATUS.OK) {
+      throw new RookWasmError(parsed.rendered, status, parsed.diagnosticCode);
+    }
+    return parsed;
+  }
+
+  /**
+   * Compiles R source code through all `rook` IR, WebAssembly `SIMD128`, and native assembly stages.
+   *
+   * @param {Record<string, unknown>} request - Showcase compile request options.
+   * @returns {Record<string, unknown>} Correlated multi-stage compilation artifacts.
+   */
+  passglassCompile(request) {
+    return this.callPassglassJson(this.exports.passglass_compile_json, request);
+  }
+
+  /**
+   * Executes R source code in a fuel-bounded `RSession` returning `stdout` and `.GlobalEnv` summaries.
+   *
+   * @param {Record<string, unknown>} request - Showcase run request options.
+   * @returns {Record<string, unknown>} Fuel-bounded execution summary.
+   */
+  passglassRun(request) {
+    return this.callPassglassJson(this.exports.passglass_run_json, request);
+  }
+
+  /**
+   * Executes a non-blocking checkpointing step-debugger command (`Start`, `StepInto`, `StepOver`, `StepOut`, `StepBack`, `Continue`, `SyncBreakpoints`, `Dispose`).
+   *
+   * @param {Record<string, unknown>} request - Step-debugger command payload.
+   * @returns {Record<string, unknown>} Updated debugger snapshot.
+   */
+  passglassDebug(request) {
+    return this.callPassglassJson(this.exports.passglass_debug_json, request);
+  }
 }
 
 /**

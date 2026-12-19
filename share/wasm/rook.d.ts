@@ -269,6 +269,37 @@ export declare class RookWasm {
    * @returns Monotonic microsecond reading.
    */
   clockMicros(): bigint;
+
+  /**
+   * Returns the exported `passglass_*` showcase C-ABI protocol version.
+   *
+   * @returns Showcase ABI protocol version (`1`).
+   */
+  passglassAbiVersion(): number;
+
+  /**
+   * Compiles R source code through all `rook` IR, WebAssembly `SIMD128`, and native assembly stages.
+   *
+   * @param request - Showcase compile request options.
+   * @returns Correlated multi-stage compilation artifacts.
+   */
+  passglassCompile(request: PassglassCompileRequest): PassglassCompileResponse;
+
+  /**
+   * Executes R source code in a fuel-bounded `RSession` returning `stdout` and `.GlobalEnv` summaries.
+   *
+   * @param request - Showcase run request options.
+   * @returns Fuel-bounded execution summary.
+   */
+  passglassRun(request: PassglassRunRequest): PassglassRunResponse;
+
+  /**
+   * Executes a non-blocking checkpointing step-debugger command (`Start`, `StepInto`, `StepOver`, `StepOut`, `StepBack`, `Continue`, `SyncBreakpoints`, `Dispose`).
+   *
+   * @param request - Step-debugger command payload.
+   * @returns Updated debugger snapshot.
+   */
+  passglassDebug(request: PassglassDebugRequest): PassglassDebugResponse;
 }
 
 /**
@@ -485,3 +516,271 @@ export declare function replayCanvasStream(
   packetBytes: Uint8Array,
   ctx2d: unknown,
 ): RookCanvasFrameSummary;
+
+/**
+ * Supported R 4.x target language standard identifiers (`R 4.0` through `R 4.6`).
+ */
+export type RLanguageStandard = "r4.0" | "r4.1" | "r4.2" | "r4.3" | "r4.4" | "r4.5" | "r4.6";
+
+/**
+ * Inclusive 1-based line interval in a lowered IR or assembly listing.
+ */
+export interface PassglassLineRange {
+  /** Inclusive 1-based starting output line. */
+  readonly startLine: number;
+  /** Inclusive 1-based ending output line. */
+  readonly endLine: number;
+}
+
+/**
+ * Correlated output line spans across `MLIR`, `LLVM IR`, `WAT`, `x86_64`, and `AArch64` for one R source line.
+ */
+export interface PassglassLineCorrelation {
+  /** One-based R source line number. */
+  readonly sourceLine: number;
+  /** Primary `MLIR` line range or `null`. */
+  readonly mlirRange: PassglassLineRange | null;
+  /** Primary `LLVM IR` line range or `null`. */
+  readonly llvmRange: PassglassLineRange | null;
+  /** Primary `.wat` line range or `null`. */
+  readonly watRange: PassglassLineRange | null;
+  /** Primary `x86_64` assembly line range or `null`. */
+  readonly asmRange: PassglassLineRange | null;
+  /** Primary `x86_64` assembly line range or `null`. */
+  readonly x86_64AsmRange: PassglassLineRange | null;
+  /** Primary `AArch64` assembly line range or `null`. */
+  readonly aarch64AsmRange: PassglassLineRange | null;
+  /** All correlated `MLIR` line ranges. */
+  readonly mlirRanges: readonly PassglassLineRange[];
+  /** All correlated `LLVM IR` line ranges. */
+  readonly llvmRanges: readonly PassglassLineRange[];
+  /** All correlated `.wat` line ranges. */
+  readonly watRanges: readonly PassglassLineRange[];
+  /** All correlated `x86_64` assembly line ranges. */
+  readonly x86_64AsmRanges: readonly PassglassLineRange[];
+  /** All correlated `AArch64` assembly line ranges. */
+  readonly aarch64AsmRanges: readonly PassglassLineRange[];
+}
+
+/**
+ * Static R 4.6 best-practice advisory returned by `passglassCompile`.
+ */
+export interface PassglassLintItem {
+  /** Canonical R 4.6 lint rule identifier. */
+  readonly rule: string;
+  /** One-based source line number. */
+  readonly line: number;
+  /** One-based UTF-8 column number. */
+  readonly col: number;
+  /** Actionable advisory message. */
+  readonly message: string;
+}
+
+/**
+ * Request payload accepted by `RookWasm.passglassCompile`.
+ */
+export interface PassglassCompileRequest {
+  /** UTF-8 R source text. */
+  readonly source: string;
+  /** Optional display filename attached to source locations. */
+  readonly filename?: string;
+  /** Optional target R 4.x standard (`"r4.0"`..`"r4.6"`). */
+  readonly std?: RLanguageStandard;
+  /** Optional optimization tier (`0..=3` or `"O0"`..`"O3"`). */
+  readonly optLevel?: number | "O0" | "O1" | "O2" | "O3";
+  /** Promote R 4.6 lints to hard errors under `"r4.6"`. */
+  readonly strictR46?: boolean;
+}
+
+/**
+ * Multi-stage correlated compiler output returned by `RookWasm.passglassCompile`.
+ */
+export interface PassglassCompileResponse {
+  /** Always `true` on successful compilation. */
+  readonly ok: true;
+  /** Numeric `WASM_STATUS.OK` (`0`). */
+  readonly statusCode: 0;
+  /** Active R 4.x target standard token. */
+  readonly std: RLanguageStandard;
+  /** Active optimization tier label. */
+  readonly optLevel: "O0" | "O1" | "O2" | "O3";
+  /** Canonically formatted R source. */
+  readonly formatted: string;
+  /** S-expression AST dump. */
+  readonly ast: string;
+  /** Lexical scope, purity, and lattice summary. */
+  readonly sema: string;
+  /** Static R 4.6 best-practice advisories. */
+  readonly lints: readonly PassglassLintItem[];
+  /** Optimized High-Level R IR text. */
+  readonly hlrir: string;
+  /** Bufferized Low-Level R IR text. */
+  readonly rir: string;
+  /** Correlated `MLIR` module text. */
+  readonly mlir: string;
+  /** Correlated `LLVM IR` module text. */
+  readonly llvmIr: string;
+  /** Correlated WebAssembly `SIMD128` `.wat` text. */
+  readonly wat: string;
+  /** Encoded `.wasm` binary size in bytes. */
+  readonly wasmSizeBytes: number;
+  /** Pure-Rust `x86_64` (`SysV` AVX2/FMA) assembly preview. */
+  readonly x86_64Asm: string;
+  /** Pure-Rust `AArch64` (`AAPCS64` NEON) assembly preview. */
+  readonly aarch64Asm: string;
+  /** Sorted 1-based source-line correlation table. */
+  readonly lineCorrelations: readonly PassglassLineCorrelation[];
+}
+
+/**
+ * Summary of an R binding in `.GlobalEnv` or an active closure frame.
+ */
+export interface PassglassBindingSummary {
+  /** Variable symbol name. */
+  readonly name: string;
+  /** R type/class tag (`"logical"`, `"integer"`, `"double"`, `"character"`, `"data.frame"`, `"closure"`, etc.). */
+  readonly typeTag: string;
+  /** Logical element count. */
+  readonly length: number;
+  /** Optional matrix/array/`data.frame` dimensions. */
+  readonly dims: readonly number[] | null;
+  /** Copy-On-Modify (`COW`) reference-count summary. */
+  readonly cowSummary: string;
+  /** Compact formatted value preview. */
+  readonly preview: string;
+}
+
+/**
+ * Active call-stack frame captured during debugging or unhandled runtime errors.
+ */
+export interface PassglassTracebackFrame {
+  /** Deparsed call expression. */
+  readonly call: string;
+  /** Individual deparsed call lines. */
+  readonly callLines: readonly string[];
+  /** Normalized `"file:line"` source coordinate or `null`. */
+  readonly srcref: string | null;
+  /** Source filename or `null`. */
+  readonly file: string | null;
+  /** One-based source line number or `null`. */
+  readonly line: number | null;
+}
+
+/**
+ * Request payload accepted by `RookWasm.passglassRun`.
+ */
+export interface PassglassRunRequest {
+  /** UTF-8 R source text. */
+  readonly source: string;
+  /** Optional display filename. */
+  readonly filename?: string;
+  /** Optional target R 4.x standard (`"r4.0"`..`"r4.6"`). */
+  readonly std?: RLanguageStandard;
+  /** Optional execution fuel budget (`1..=5_000_000`). */
+  readonly fuel?: number;
+}
+
+/**
+ * Execution summary returned by `RookWasm.passglassRun`.
+ */
+export interface PassglassRunResponse {
+  /** Always `true` on clean or fuel-bounded completion. */
+  readonly ok: true;
+  /** Numeric `WASM_STATUS.OK` (`0`). */
+  readonly statusCode: 0;
+  /** Active R 4.x target standard token. */
+  readonly std: RLanguageStandard;
+  /** `true` when halted cleanly due to fuel exhaustion. */
+  readonly fuelExhausted: boolean;
+  /** Optional 1-based source line where fuel expired. */
+  readonly sourceLine?: number | null;
+  /** Captured UTF-8 `stdout`. */
+  readonly stdout: string;
+  /** Formatted final top-level R value. */
+  readonly value: string;
+  /** Total Copy-On-Modify (`COW`) vector clones observed. */
+  readonly cowCopies: number;
+  /** User bindings in `.GlobalEnv`. */
+  readonly globalBindings: readonly PassglassBindingSummary[];
+  /** Call stack at fuel exhaustion (empty on normal completion). */
+  readonly callStack: readonly PassglassTracebackFrame[];
+}
+
+/**
+ * Supported step-debugger commands accepted by `RookWasm.passglassDebug`.
+ */
+export type PassglassDebugCommand =
+  | "Start"
+  | "Continue"
+  | "StepInto"
+  | "StepOver"
+  | "StepOut"
+  | "StepBack"
+  | "SyncBreakpoints"
+  | "Dispose";
+
+/**
+ * Request payload accepted by `RookWasm.passglassDebug`.
+ */
+export interface PassglassDebugRequest {
+  /** Debugger command action. */
+  readonly command: PassglassDebugCommand;
+  /** Generational debug session handle (required for all commands except `"Start"`). */
+  readonly sessionId?: number;
+  /** UTF-8 R source code (required for `"Start"`). */
+  readonly source?: string;
+  /** Optional display filename for `"Start"`. */
+  readonly filename?: string;
+  /** Optional target R 4.x standard for `"Start"`. */
+  readonly std?: RLanguageStandard;
+  /** Optional optimization tier for `"Start"` IR highlight correlations. */
+  readonly optLevel?: number | "O0" | "O1" | "O2" | "O3";
+  /** Optional 1-based source line breakpoints. */
+  readonly breakpoints?: readonly number[];
+  /** Optional statement/loop fuel budget for this step. */
+  readonly fuel?: number;
+}
+
+/**
+ * Debugger state snapshot returned by `RookWasm.passglassDebug`.
+ */
+export interface PassglassDebugResponse {
+  /** Always `true` when the command succeeded. */
+  readonly ok: true;
+  /** Numeric `WASM_STATUS.OK` (`0`). */
+  readonly statusCode: 0;
+  /** Generational `WasmDebugSessionId` handle. */
+  readonly sessionId: number;
+  /** Active session lifecycle state. */
+  readonly state: "paused" | "completed" | "fuel_exhausted" | "disposed";
+  /** `true` once all top-level statements have finished. */
+  readonly completed?: boolean;
+  /** `true` when the step stopped because fuel expired. */
+  readonly fuelExhausted?: boolean;
+  /** Zero-based monotonic statement ordinal. */
+  readonly stepOrdinal?: number;
+  /** `true` when `"StepBack"` can rewind to an earlier statement ordinal. */
+  readonly canStepBack?: boolean;
+  /** Active source filename. */
+  readonly sourceFile?: string;
+  /** Active 1-based source line number (`null` when completed). */
+  readonly sourceLine?: number | null;
+  /** Sorted 1-based line breakpoints. */
+  readonly breakpoints?: readonly number[];
+  /** Local variable bindings in the innermost active closure/method frame. */
+  readonly frameBindings?: readonly PassglassBindingSummary[];
+  /** User variable bindings in `.GlobalEnv`. */
+  readonly globalBindings?: readonly PassglassBindingSummary[];
+  /** Active call-stack frames with `"file:line"` `srcref` coordinates. */
+  readonly callStack?: readonly PassglassTracebackFrame[];
+  /** Incremental UTF-8 `stdout` emitted during this step. */
+  readonly stdoutDelta?: string;
+  /** Cumulative UTF-8 `stdout` up to the current step ordinal. */
+  readonly stdoutTotal?: string;
+  /** Formatted value of the most recently completed top-level statement. */
+  readonly lastValue?: string;
+  /** Cumulative Copy-On-Modify (`COW`) clone count. */
+  readonly cowCopies?: number;
+  /** Correlated IR and native assembly highlight ranges for `sourceLine`. */
+  readonly highlight?: PassglassLineCorrelation | null;
+}

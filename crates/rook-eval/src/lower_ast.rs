@@ -7,10 +7,10 @@
 
 use crate::value::{ListBox, RAttrs, RVal};
 use rook_ast::{ArgLabel, ArgNode, AstModule, ExprKind, MemberField, ParamName, SubsetKind};
-use rook_core::{ArgId, ExprId, FileId, RComplex, RDouble, StmtId};
+use rook_core::{ArgId, ExprId, FileId, RComplex, RDouble, RLanguageVersion, StmtId};
 use rook_error::RookResult;
 use rook_lexer::TokenKind;
-use rook_parser::parse_source;
+use rook_parser::parse_source_for_version;
 use rook_source::SymbolInterner;
 use std::rc::Rc;
 
@@ -26,8 +26,28 @@ use std::rc::Rc;
 /// # Errors
 /// Propagates lexical, syntax, or symbol-resolution [`rook_error::RookError`]s.
 pub fn parse_and_lower_r(file: FileId, source: &str) -> RookResult<Vec<RVal>> {
+    parse_and_lower_r_for_version(file, source, RLanguageVersion::R4_6)
+}
+
+/// Parses UTF-8 R `source` gated against `lang_version` and lowers top-level statements into [`RVal`]s.
+///
+/// # Arguments
+/// * `file` - Originating [`FileId`].
+/// * `source` - Full UTF-8 R source text.
+/// * `lang_version` - Selected [`RLanguageVersion`] (`R 4.0`..`R 4.6`).
+///
+/// # Returns
+/// Ordered vector of lowered top-level [`RVal`] expressions.
+///
+/// # Errors
+/// Propagates lexical, syntax, standard-version (`E1005`), or symbol-resolution [`rook_error::RookError`]s.
+pub fn parse_and_lower_r_for_version(
+    file: FileId,
+    source: &str,
+    lang_version: RLanguageVersion,
+) -> RookResult<Vec<RVal>> {
     let mut interner = SymbolInterner::new();
-    let module = parse_source(file, source, &mut interner)?;
+    let module = parse_source_for_version(file, source, &mut interner, lang_version)?;
     lower_ast_module(&module, &interner)
 }
 

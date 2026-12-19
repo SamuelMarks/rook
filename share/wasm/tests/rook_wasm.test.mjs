@@ -394,3 +394,83 @@ test("wasmCanvasDevice takeCanvasStream and replayCanvasStream cover all RKCV op
   sess.dispose();
   assert.throws(() => sess.takeCanvasStream(), RookWasmError);
 });
+
+test("Passglass showcase compile, fuel-bounded run, and checkpointing step debugger cover all branches", async () => {
+  const wasmBytes = new Uint8Array(fs.readFileSync(resolveRookWasmPath()));
+  const rw = await RookWasm.instantiate(wasmBytes);
+
+  assert.equal(rw.passglassAbiVersion(), 1);
+
+  // 1. Multi-stage correlated compilation & R 4.0..4.6 target standard gating
+  const compiled = rw.passglassCompile({
+    source: "scale_vec <- function(x) x * 2.0\nscale_vec(c(1.0, 2.0))",
+    filename: "showcase.R",
+    std: "r4.6",
+    optLevel: "O2",
+  });
+  assert.equal(compiled.ok, true);
+  assert.equal(compiled.std, "r4.6");
+  assert.ok(String(compiled.mlir).includes('loc("showcase.R":'));
+  assert.ok(String(compiled.llvmIr).includes("!dbg"));
+  assert.ok(String(compiled.wat).includes("(module"));
+  assert.ok(String(compiled.x86_64Asm).length > 0);
+  assert.ok(String(compiled.aarch64Asm).length > 0);
+  assert.ok(Array.isArray(compiled.lineCorrelations) && compiled.lineCorrelations.length > 0);
+
+  // Standard gating error (`|>` rejected under `r4.0` with E1005)
+  assert.throws(
+    () => rw.passglassCompile({ source: "1 |> identity()", std: "r4.0" }),
+    (err) => err instanceof RookWasmError && err.diagnosticCode === "E1005",
+  );
+
+  // `passglass_alloc` exhaustion branch (`reqPtr === 0`; `passglass_result_buf` already occupies 1 slot)
+  rw.exports.rook_wasm_set_max_arena_slots(1);
+  try {
+    assert.throws(
+      () => rw.passglassCompile({ source: "1L + 1L" }),
+      (err) => err instanceof RookWasmError && err.statusCode === WASM_STATUS.MEMORY_LIMIT_EXCEEDED,
+    );
+  } finally {
+    rw.exports.rook_wasm_set_max_arena_slots(0);
+  }
+
+  // 2. Fuel-bounded showcase runner
+  const runRes = rw.passglassRun({
+    source: 'vals <- c(10L, 20L)\ncat("total=", sum(vals), "\\n", sep="")\nvals',
+    std: "r4.6",
+  });
+  assert.equal(runRes.ok, true);
+  assert.equal(runRes.fuelExhausted, false);
+  assert.match(String(runRes.stdout), /total=30/);
+
+  // 3. Checkpointing step-through debugger (`Start`, `StepInto`, `StepOver`, `StepBack`, `Continue`, `Dispose`)
+  const dbgStart = rw.passglassDebug({
+    command: "Start",
+    filename: "dbg_showcase.R",
+    source: "inc <- function(v) {\n  v + 1L\n}\nout <- inc(4L)\ncat('out=', out, '\\n', sep='')",
+    breakpoints: [4],
+  });
+  const sid = Number(dbgStart.sessionId);
+  assert.equal(dbgStart.state, "paused");
+  assert.equal(dbgStart.sourceLine, 1);
+
+  const atBp = rw.passglassDebug({ command: "Continue", sessionId: sid });
+  assert.equal(atBp.sourceLine, 4);
+
+  const insideFn = rw.passglassDebug({ command: "StepInto", sessionId: sid });
+  assert.equal(insideFn.sourceLine, 2);
+  assert.ok(Array.isArray(insideFn.frameBindings) && insideFn.frameBindings.length === 1);
+
+  const afterFn = rw.passglassDebug({ command: "StepOut", sessionId: sid });
+  assert.equal(afterFn.sourceLine, 5);
+
+  const steppedBack = rw.passglassDebug({ command: "StepBack", sessionId: sid, breakpoints: [] });
+  assert.equal(steppedBack.state, "paused");
+
+  const done = rw.passglassDebug({ command: "Continue", sessionId: sid });
+  assert.equal(done.state, "completed");
+  assert.equal(done.stdoutTotal, "out=5\n");
+
+  const disposed = rw.passglassDebug({ command: "Dispose", sessionId: sid });
+  assert.equal(disposed.state, "disposed");
+});

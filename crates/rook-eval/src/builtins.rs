@@ -41,6 +41,7 @@ const BASE_BUILTIN_NAMES: &[&str] = &[
     "%x%",
     "%in%",
     "%|%",
+    "%||%",
     "!",
     "&",
     "|",

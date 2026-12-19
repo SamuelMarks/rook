@@ -497,6 +497,7 @@ fn execution_parallelism_sequential_and_arch_selection() -> RookResult<()> {
 
 /// Verifies substitutions, single-file outcomes, timeouts, spawn errors, and parallel suite runs.
 #[test]
+#[allow(clippy::too_many_lines)]
 fn lit_runner_substitutions_timeouts_and_parallel_suite() -> RookResult<()> {
     let base = std::env::temp_dir().join("rook_lit_runner_test_dir");
     let _ = fs::remove_dir_all(&base);
@@ -607,6 +608,51 @@ fn lit_runner_substitutions_timeouts_and_parallel_suite() -> RookResult<()> {
     ensure(
         matches!(run_lit_file(&t_pass, &t_pass, &cfg), Err(RookError::Io(_))),
         "blocked sandbox_dir Io error",
+    )?;
+
+    // Built-in `not` negation command: succeeds on non-zero child exit, fails on zero exit or missing subcommand.
+    ensure(
+        run_internal_tokens(
+            &t_pass,
+            "not",
+            &["not".to_owned()],
+            &base,
+            Duration::from_secs(5),
+        )
+        .is_err(),
+        "empty 'not' command fails",
+    )?;
+    let not_fail_ok = run_internal_tokens(
+        &t_pass,
+        "not sh -c 'echo boom; exit 1'",
+        &[
+            "not".to_owned(),
+            "sh".to_owned(),
+            "-c".to_owned(),
+            "echo boom; exit 1".to_owned(),
+        ],
+        &base,
+        Duration::from_secs(5),
+    )?;
+    ensure(
+        not_fail_ok.contains("boom"),
+        "'not' captures non-zero output",
+    )?;
+    ensure(
+        run_internal_tokens(
+            &t_pass,
+            "not sh -c 'exit 0'",
+            &[
+                "not".to_owned(),
+                "sh".to_owned(),
+                "-c".to_owned(),
+                "exit 0".to_owned(),
+            ],
+            &base,
+            Duration::from_secs(5),
+        )
+        .is_err(),
+        "'not' fails when child exits 0",
     )?;
 
     let _ = fs::remove_dir_all(&base);

@@ -434,3 +434,102 @@ fn r46_pipe_extraction_chains_and_placeholder_rules() -> RookResult<()> {
     }
     Ok(())
 }
+
+/// Verifies chronological syntax gating across `R 4.0`, `R 4.1`, `R 4.2`, and `R 4.3`..`R 4.6`.
+#[test]
+fn r_language_version_syntax_gating_covers_all_tiers() -> RookResult<()> {
+    use rook_core::RLanguageVersion;
+    use rook_parser::parse_source_for_version;
+
+    // R 4.0 allows raw strings and `function(...)`, but rejects `|>` and `\(...)`.
+    let mut int = SymbolInterner::new();
+    let r40_ok = parse_source_for_version(
+        FileId::MIN,
+        r#"s <- r"(hello)"; f <- function(x) x + 1L"#,
+        &mut int,
+        RLanguageVersion::R4_0,
+    )?;
+    ensure(r40_ok.top_stmts.len() == 2, "R 4.0 valid baseline")?;
+
+    for r40_reject in ["1L |> identity()", r"f <- \(x) x + 1L"] {
+        let mut i = SymbolInterner::new();
+        let err = parse_source_for_version(FileId::MIN, r40_reject, &mut i, RLanguageVersion::R4_0);
+        ensure(
+            matches!(
+                err,
+                Err(RookError::FeatureRequiresNewerRVersion {
+                    required: RLanguageVersion::R4_1,
+                    selected: RLanguageVersion::R4_0,
+                    ..
+                })
+            ),
+            "R 4.0 rejects |> and \\(...)",
+        )?;
+    }
+
+    // R 4.1 allows `|>` and `\(...)`, but rejects `_` placeholder in `|>` RHS.
+    let mut i41 = SymbolInterner::new();
+    let r41_ok = parse_source_for_version(
+        FileId::MIN,
+        r"10L |> (\(x) x * 2L)() |> identity()",
+        &mut i41,
+        RLanguageVersion::R4_1,
+    )?;
+    ensure(r41_ok.top_stmts.len() == 1, "R 4.1 allows |> and \\(...)")?;
+
+    let mut i41_ph = SymbolInterner::new();
+    ensure(
+        matches!(
+            parse_source_for_version(
+                FileId::MIN,
+                "10L |> seq(from = 1L, to = _)",
+                &mut i41_ph,
+                RLanguageVersion::R4_1,
+            ),
+            Err(RookError::FeatureRequiresNewerRVersion {
+                required: RLanguageVersion::R4_2,
+                selected: RLanguageVersion::R4_1,
+                ..
+            })
+        ),
+        "R 4.1 rejects named '_' placeholder",
+    )?;
+
+    // R 4.2 allows named `_` placeholder, but rejects `_$col` / `_[i]` / `_[[i]]` / `_@slot`.
+    let mut i42 = SymbolInterner::new();
+    let r42_ok = parse_source_for_version(
+        FileId::MIN,
+        "10L |> seq(from = 1L, to = _)",
+        &mut i42,
+        RLanguageVersion::R4_2,
+    )?;
+    ensure(r42_ok.top_stmts.len() == 1, "R 4.2 allows named '_'")?;
+
+    for ext_chain in ["x |> _$col", "x |> _[1L]", "x |> _[[1L]]", "x |> _@slot"] {
+        let mut ie = SymbolInterner::new();
+        ensure(
+            matches!(
+                parse_source_for_version(FileId::MIN, ext_chain, &mut ie, RLanguageVersion::R4_2),
+                Err(RookError::FeatureRequiresNewerRVersion {
+                    required: RLanguageVersion::R4_3,
+                    selected: RLanguageVersion::R4_2,
+                    ..
+                })
+            ),
+            "R 4.2 rejects pipe extraction chains",
+        )?;
+    }
+
+    // R 4.3..R 4.6 all accept pipe extraction chains.
+    for ver in [
+        RLanguageVersion::R4_3,
+        RLanguageVersion::R4_4,
+        RLanguageVersion::R4_5,
+        RLanguageVersion::R4_6,
+    ] {
+        let mut iv = SymbolInterner::new();
+        let m = parse_source_for_version(FileId::MIN, "x |> _$col[[1L]][1L]", &mut iv, ver)?;
+        ensure(m.top_stmts.len() == 1, "R 4.3+ accepts pipe extraction")?;
+    }
+    Ok(())
+}

@@ -897,7 +897,7 @@ impl<'m, 'a> FuncLowerCtx<'m, 'a> {
             return self.lower_short_circuit_logic(op, lhs, rhs, lat, sp);
         }
         if let BinaryOp::Special(sym) = op
-            && self.ml.resolve_sym(sym) == "%|%"
+            && matches!(self.ml.resolve_sym(sym).as_str(), "%||%" | "%|%")
             && self.is_unshadowed(rook_sema::GuardedPrimitive::NullCoalesce)
         {
             return self.lower_null_coalesce(lhs, rhs, lat, sp);

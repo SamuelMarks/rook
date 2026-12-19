@@ -17,6 +17,7 @@ path = "src/lib.rs"
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
+rook-ast.workspace = true
 rook-codegen.workspace = true
 rook-core.workspace = true
 rook-error.workspace = true
@@ -28,6 +29,7 @@ rook-rt.workspace = true
 rook-sema.workspace = true
 rook-source.workspace = true
 rook-unparser.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

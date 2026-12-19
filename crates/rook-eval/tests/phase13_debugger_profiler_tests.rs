@@ -1109,3 +1109,646 @@ fn remaining_debugger_and_profiler_edge_branches_cover_100_percent() -> RookResu
 
     Ok(())
 }
+
+/// Verifies 100% line and branch coverage of [`rook_eval::step_checkpoint`] (`NonBlockingStepProbe`,
+/// `VmPeriodicCheckpoint`, `DebugBindingSummary`, loop fuel/step hooks, and `RSession::eval_single_top_statement`).
+#[test]
+#[allow(clippy::too_many_lines)]
+fn step_checkpoint_nonblocking_probe_and_periodic_restore_cover_all_branches() -> RookResult<()> {
+    use rook_eval::{
+        NonBlockingStepProbe, StepYieldReason, StepYieldRule,
+        hooks_srcref::parse_and_lower_r_with_srcref,
+        step_checkpoint::{compact_print_preview, is_nonempty_brace_block, summarize_rval_cow},
+        vm::VarSlot,
+    };
+    use std::collections::BTreeSet;
+
+    // 1. `NonBlockingStepProbe::new` (fuel == 0 vs fuel > 0) and `should_pause` across all rules
+    let p_zero_fuel = NonBlockingStepProbe::new(BTreeSet::new(), StepYieldRule::StepInto, 2, 0, 0);
+    ensure(
+        p_zero_fuel.remaining_fuel == 1,
+        "fuel=0 clamps to 1 in NonBlockingStepProbe::new",
+    )?;
+    ensure(
+        !p_zero_fuel.should_pause(1, Some(1), 0, 0),
+        "ord < min_trigger_ordinal does not pause",
+    )?;
+    ensure(
+        p_zero_fuel.should_pause(2, None, 0, 0),
+        "StepInto pauses once ord >= min_trigger_ordinal",
+    )?;
+
+    let mut bps = BTreeSet::new();
+    let _ = bps.insert(10);
+
+    let p_replay = NonBlockingStepProbe::new(
+        bps.clone(),
+        StepYieldRule::ReplayToOrdinal { target_ordinal: 5 },
+        0,
+        0,
+        100,
+    );
+    ensure(
+        !p_replay.should_pause(3, Some(10), 0, 0),
+        "ReplayToOrdinal ignores breakpoints before target",
+    )?;
+    ensure(
+        p_replay.should_pause(5, None, 0, 0),
+        "ReplayToOrdinal pauses at target_ordinal",
+    )?;
+
+    let p_cont = NonBlockingStepProbe::new(bps.clone(), StepYieldRule::Continue, 0, 0, 100);
+    ensure(
+        !p_cont.should_pause(0, None, 0, 0),
+        "Continue without line does not pause",
+    )?;
+    ensure(
+        !p_cont.should_pause(0, Some(9), 0, 0),
+        "Continue on non-bp line does not pause",
+    )?;
+    ensure(
+        p_cont.should_pause(0, Some(10), 0, 0),
+        "Continue on breakpoint line pauses",
+    )?;
+
+    let p_over = NonBlockingStepProbe::new(
+        bps.clone(),
+        StepYieldRule::StepOver { max_call_depth: 1 },
+        0,
+        0,
+        100,
+    );
+    ensure(
+        p_over.should_pause(0, None, 1, 0),
+        "StepOver pauses at call_depth <= max_call_depth",
+    )?;
+    ensure(
+        !p_over.should_pause(0, Some(9), 2, 0),
+        "StepOver skips deeper frame without bp",
+    )?;
+    ensure(
+        p_over.should_pause(0, Some(10), 2, 0),
+        "StepOver pauses in deeper frame on bp",
+    )?;
+
+    let p_out_fn = NonBlockingStepProbe::new(
+        bps.clone(),
+        StepYieldRule::StepOut {
+            origin_call_depth: 2,
+            target_loop_depth: None,
+        },
+        0,
+        0,
+        100,
+    );
+    ensure(
+        !p_out_fn.should_pause(0, None, 2, 0),
+        "StepOut stays running at origin_call_depth",
+    )?;
+    ensure(
+        p_out_fn.should_pause(0, Some(10), 2, 0),
+        "StepOut pauses on breakpoint",
+    )?;
+    ensure(
+        p_out_fn.should_pause(0, None, 1, 0),
+        "StepOut pauses once call_depth < origin_call_depth",
+    )?;
+
+    let p_out_loop = NonBlockingStepProbe::new(
+        bps,
+        StepYieldRule::StepOut {
+            origin_call_depth: 1,
+            target_loop_depth: Some(0),
+        },
+        0,
+        0,
+        100,
+    );
+    ensure(
+        p_out_loop.should_pause(0, None, 0, 2),
+        "StepOut loop pauses when call exits",
+    )?;
+    ensure(
+        !p_out_loop.should_pause(0, None, 2, 0),
+        "StepOut loop skips deeper call",
+    )?;
+    ensure(
+        !p_out_loop.should_pause(0, None, 1, 1),
+        "StepOut loop waits while still in loop",
+    )?;
+    ensure(
+        p_out_loop.should_pause(0, None, 1, 0),
+        "StepOut loop pauses when loop exits",
+    )?;
+
+    // 2. `is_nonempty_brace_block`, `compact_print_preview`, and `summarize_rval_cow`
+    ensure(
+        !is_nonempty_brace_block(&RVal::Null),
+        "Null is not brace block",
+    )?;
+    ensure(
+        !is_nonempty_brace_block(&RVal::make_call(RVal::Null, Vec::new())),
+        "non-symbol head call is not brace block",
+    )?;
+    ensure(
+        !is_nonempty_brace_block(&RVal::make_call(
+            RVal::Symbol("f".to_owned()),
+            vec![(None, RVal::Null)],
+        )),
+        "regular call is not brace block",
+    )?;
+    ensure(
+        !is_nonempty_brace_block(&RVal::make_call(RVal::Symbol("{".to_owned()), Vec::new())),
+        "empty brace block is false",
+    )?;
+    ensure(
+        is_nonempty_brace_block(&RVal::make_call(
+            RVal::Symbol("{".to_owned()),
+            vec![(None, RVal::Null)],
+        )),
+        "non-empty brace block is true",
+    )?;
+
+    ensure(
+        compact_print_preview("  [1]   42 \n") == "[1] 42",
+        "short preview collapses whitespace",
+    )?;
+    let long_txt = "x".repeat(120);
+    ensure(
+        compact_print_preview(&long_txt).ends_with("..."),
+        "long preview truncates with ellipsis",
+    )?;
+
+    let uniq_atom = RVal::scalar_str("hello");
+    ensure(
+        summarize_rval_cow(&uniq_atom) == "unique (rc=1)",
+        "unique atomic rc=1",
+    )?;
+    let shared_atom = uniq_atom.clone();
+    ensure(
+        summarize_rval_cow(&uniq_atom) == "shared (rc=2)"
+            && summarize_rval_cow(&shared_atom) == "shared (rc=2)",
+        "shared atomic rc=2",
+    )?;
+    let uniq_list = RVal::list_with_names(vec![RVal::Null], None);
+    ensure(
+        summarize_rval_cow(&uniq_list) == "unique (rc=1)",
+        "unique list rc=1",
+    )?;
+    let _shared_list = uniq_list.clone();
+    ensure(
+        summarize_rval_cow(&uniq_list) == "shared (rc=2)",
+        "shared list rc=2",
+    )?;
+    ensure(
+        summarize_rval_cow(&RVal::Null) == "immediate",
+        "Null is immediate",
+    )?;
+
+    // 3. Binding summaries (`data.frame`, `factor`, `S4`, `matrix`, `closure`, `AltRep`, `CompactSeq`, `Call`, promises, missing, dots, active, invalid env/promise)
+    let mut sess = RSession::with_in_memory_io(Vec::new());
+    ensure(
+        sess.vm.summarize_env_bindings(u32::MAX).is_empty(),
+        "out-of-bounds env_id returns empty bindings",
+    )?;
+    let _ = sess.eval_source(
+        FileId::MIN,
+        r#"
+        setClass("DbgPt", slots = c(x = "numeric"))
+        df_v <- data.frame(a = 1:2, b = c(3, 4))
+        fac_v <- factor(c("lo", "hi"))
+        s4_v <- new("DbgPt", x = 2.5)
+        mat_v <- matrix(1:4, nrow = 2L, ncol = 2L)
+        seq_v <- 1:10
+        alt_v <- rep(7L, 2048L)
+        call_v <- quote(a + b)
+        fn_v <- function(a, b = a + 1L, c, ...) { a }
+        makeActiveBinding("act_v", function() 99L, .GlobalEnv)
+        .Last.value <- 123L
+        "#,
+    )?;
+    let alt_val = sess.eval_source(FileId::MIN, "alt_v")?.value;
+    ensure(
+        summarize_rval_cow(&alt_val).starts_with("altrep"),
+        "AltRep COW tag",
+    )?;
+    let seq_val = sess.eval_source(FileId::MIN, "1:10")?.value;
+    ensure(
+        summarize_rval_cow(&seq_val) == "compact_seq (O(1))",
+        "CompactSeq COW tag",
+    )?;
+    let call_val = sess.eval_source(FileId::MIN, "call_v")?.value;
+    ensure(
+        summarize_rval_cow(&call_val).starts_with("call"),
+        "Call COW tag",
+    )?;
+    let s4_val = sess.eval_source(FileId::MIN, "s4_v")?.value;
+    ensure(summarize_rval_cow(&s4_val).starts_with("s4"), "S4 COW tag")?;
+    let fn_val = sess.eval_source(FileId::MIN, "fn_v")?.value;
+    ensure(
+        summarize_rval_cow(&fn_val).starts_with("closure"),
+        "Closure COW tag",
+    )?;
+
+    let g_summaries = sess.vm.summarize_env_bindings(Vm::GLOBAL_ENV);
+    ensure(
+        !g_summaries
+            .iter()
+            .any(|b| b.name == ".Last.value" || b.name == ".Random.seed"),
+        "internal hidden globals omitted from .GlobalEnv summary",
+    )?;
+    ensure(
+        g_summaries
+            .iter()
+            .any(|b| b.name == "df_v" && b.type_tag == "data.frame" && b.dims == Some(vec![2, 2])),
+        "data.frame summary includes [nrow, ncol]",
+    )?;
+    ensure(
+        g_summaries
+            .iter()
+            .any(|b| b.name == "fac_v" && b.type_tag == "factor"),
+        "factor summary tag",
+    )?;
+    ensure(
+        g_summaries
+            .iter()
+            .any(|b| b.name == "s4_v" && b.type_tag == "S4(DbgPt)"),
+        "S4 summary tag",
+    )?;
+    ensure(
+        g_summaries
+            .iter()
+            .any(|b| b.name == "mat_v" && b.dims == Some(vec![2, 2])),
+        "matrix dims summary",
+    )?;
+    ensure(
+        g_summaries
+            .iter()
+            .any(|b| b.name == "act_v" && b.type_tag == "active_binding"),
+        "active binding summary without forcing hook",
+    )?;
+
+    // Inspect closure frame bindings (`Evaluated` promise, `Unevaluated` promise, `Invalid` promise, `Missing`, `Dots`)
+    let (fn_stmts, srcfile_pin, fn_top_srs) = parse_and_lower_r_with_srcref(
+        &mut sess.vm,
+        FileId::MIN,
+        "dbg.R",
+        "probe_fn <- function(e_arg, lazy_arg, miss_arg, ...) {\n  forced <- e_arg + 1L\n  forced\n}\nprobe_fn(identity(10L), identity(50L), , d1 = 1L, d2 = 2L)\n",
+    )?;
+    sess.vm.gc_pinned_rvals.push(srcfile_pin);
+    let _ = sess
+        .eval_single_top_statement(fn_stmts.first().unwrap_or(&RVal::Null), fn_top_srs.first())?;
+    // Pause at statement 2 inside `probe_fn` (`forced` after `e_arg` has been evaluated, while `lazy_arg` is still unevaluated!)
+    sess.vm.debugger.step_probe = Some(NonBlockingStepProbe::new(
+        BTreeSet::new(),
+        StepYieldRule::ReplayToOrdinal { target_ordinal: 2 },
+        0,
+        0,
+        100,
+    ));
+    let paused_res =
+        sess.eval_single_top_statement(fn_stmts.get(1).unwrap_or(&RVal::Null), fn_top_srs.get(1))?;
+    ensure(paused_res.is_none(), "probe_fn yielded at ordinal 2")?;
+    let cap = sess
+        .vm
+        .debugger
+        .step_probe
+        .as_ref()
+        .and_then(|p| p.captured.clone())
+        .ok_or_else(|| RookError::ToolQualityGate {
+            tool: "step_checkpoint_test",
+            message: "expected captured PausedVmCapture".to_owned(),
+        })?;
+    ensure(
+        cap.reason == StepYieldReason::Paused,
+        "yield reason is Paused",
+    )?;
+    ensure(
+        cap.source_file.as_deref() == Some("dbg.R"),
+        "captured source_file dbg.R",
+    )?;
+    ensure(
+        cap.source_line == Some(3),
+        "captured line 3 inside probe_fn",
+    )?;
+    ensure(
+        cap.frame_bindings
+            .iter()
+            .any(|b| b.name == "e_arg" && b.type_tag == "integer")
+            && cap
+                .frame_bindings
+                .iter()
+                .any(|b| b.name == "lazy_arg" && b.type_tag == "promise")
+            && cap
+                .frame_bindings
+                .iter()
+                .any(|b| b.name == "miss_arg" && b.type_tag == "missing")
+            && cap
+                .frame_bindings
+                .iter()
+                .any(|b| b.name == "..." && b.type_tag == "dots"),
+        "frame_bindings captures evaluated promise, lazy promise, missing, and dots",
+    )?;
+    sess.vm.debugger.step_probe = None;
+
+    // Cover corrupt/out-of-range promise `pid` in `summarize_env_bindings`
+    let scratch_env = sess.vm.alloc_env(Some(Vm::GLOBAL_ENV));
+    if let Ok(eidx) = usize::try_from(scratch_env)
+        && let Some(slot) = sess.vm.envs.get_mut(eidx)
+    {
+        let _ = slot.bindings.insert(
+            "bad_prom".to_owned(),
+            VarSlot::Promise {
+                pid: u32::MAX,
+                is_default: false,
+            },
+        );
+    }
+    let bad_p_sum = sess.vm.summarize_env_bindings(scratch_env);
+    ensure(
+        bad_p_sum
+            .iter()
+            .any(|b| b.name == "bad_prom" && b.cow_summary == "invalid promise"),
+        "out-of-range promise pid summarized safely",
+    )?;
+
+    // Cover `on_step_probe_boundary` and `on_loop_body_step_probe` early-exit guards (`suspended_hooks` and `step_probe == None`)
+    ensure(
+        sess.vm.on_step_probe_boundary(None, Vm::GLOBAL_ENV).is_ok(),
+        "on_step_probe_boundary ok when step_probe is None",
+    )?;
+    ensure(
+        sess.vm
+            .on_loop_body_step_probe(&RVal::Null, Vm::GLOBAL_ENV)
+            .is_ok(),
+        "on_loop_body_step_probe ok when step_probe is None",
+    )?;
+    sess.vm.debugger.suspended_hooks = true;
+    ensure(
+        sess.vm.on_step_probe_boundary(None, Vm::GLOBAL_ENV).is_ok()
+            && sess
+                .vm
+                .on_loop_body_step_probe(&RVal::Null, Vm::GLOBAL_ENV)
+                .is_ok(),
+        "step probe hooks no-op while suspended_hooks is true",
+    )?;
+    sess.vm.debugger.suspended_hooks = false;
+
+    // Cover `build_paused_vm_capture` fallback when `srcref_opt` is `None` (no frames vs frame with srcref)
+    let cap_no_sr =
+        sess.vm
+            .build_paused_vm_capture(StepYieldReason::Paused, 0, None, Vm::GLOBAL_ENV);
+    ensure(
+        cap_no_sr.source_line.is_none() && cap_no_sr.frame_bindings.is_empty(),
+        "top-level capture without srcref has None source_line and empty frame_bindings",
+    )?;
+
+    // 4. Periodic checkpoint capture & restore + single-expression closures (with and without body srcref) + `on.exit` suppression on yield
+    let mut cp_sess = RSession::with_in_memory_io(Vec::new());
+    let (cp_stmts, cp_pin, cp_srs) = parse_and_lower_r_with_srcref(
+        &mut cp_sess.vm,
+        FileId::MIN,
+        "cp.R",
+        "counter <- 1L\nadd_one <- function(v) v + 1L\nwith_cleanup <- function(v) {\n  on.exit(counter <<- 999L)\n  step_a <- v + 2L\n  step_a\n}\n",
+    )?;
+    cp_sess.vm.gc_pinned_rvals.push(cp_pin);
+    for (st, sr) in cp_stmts.iter().zip(cp_srs.iter()) {
+        let out = cp_sess.eval_single_top_statement(st, Some(sr))?;
+        ensure(out.is_some(), "definition statement completed")?;
+    }
+    // Also define a closure without srcref annotations so `cl_body.attrs()` has no `"srcref"`
+    let _ = cp_sess.eval_source(FileId::MIN, "bare_fn <- function(z) z * 2L")?;
+    let _ = cp_sess.eval_source(
+        FileId::MIN,
+        r#"trace("with_cleanup", exit = quote(counter <<- 888L), print = FALSE)"#,
+    )?;
+
+    let saved_cp = cp_sess.vm.capture_periodic_checkpoint();
+
+    // Pause immediately at a top-level non-brace statement
+    let (call_stmts, call_pin, call_srs) = parse_and_lower_r_with_srcref(
+        &mut cp_sess.vm,
+        FileId::MIN,
+        "run.R",
+        "add_one(counter)\nbare_fn(counter)\nwith_cleanup(counter)\n{ a <- 10L; b <- 20L }\n1L + 2L\n",
+    )?;
+    cp_sess.vm.gc_pinned_rvals.push(call_pin);
+
+    cp_sess.vm.debugger.step_probe = Some(NonBlockingStepProbe::new(
+        BTreeSet::new(),
+        StepYieldRule::StepInto,
+        0,
+        0,
+        100,
+    ));
+    ensure(
+        cp_sess
+            .eval_single_top_statement(call_stmts.first().unwrap_or(&RVal::Null), call_srs.first())?
+            .is_none(),
+        "paused at top-level statement ordinal 0",
+    )?;
+
+    // Step into `add_one(counter)` (ordinal 1 = inside single-expression closure with body srcref!)
+    cp_sess.vm.debugger.step_probe = Some(NonBlockingStepProbe::new(
+        BTreeSet::new(),
+        StepYieldRule::StepInto,
+        1,
+        0,
+        100,
+    ));
+    ensure(
+        cp_sess
+            .eval_single_top_statement(call_stmts.first().unwrap_or(&RVal::Null), call_srs.first())?
+            .is_none(),
+        "paused inside single-expression closure add_one",
+    )?;
+
+    // Run `add_one(counter)` to completion with active `Continue` probe (no breakpoints)
+    cp_sess.vm.debugger.step_probe = Some(NonBlockingStepProbe::new(
+        BTreeSet::new(),
+        StepYieldRule::Continue,
+        0,
+        0,
+        100,
+    ));
+    ensure(
+        cp_sess
+            .eval_single_top_statement(call_stmts.first().unwrap_or(&RVal::Null), call_srs.first())?
+            .is_some(),
+        "add_one completed under Continue probe",
+    )?;
+
+    // Step into `bare_fn(counter)` (single-expression closure without body srcref -> falls back to call frame srcref!)
+    cp_sess.vm.debugger.step_probe = Some(NonBlockingStepProbe::new(
+        BTreeSet::new(),
+        StepYieldRule::StepInto,
+        1,
+        0,
+        100,
+    ));
+    ensure(
+        cp_sess
+            .eval_single_top_statement(call_stmts.get(1).unwrap_or(&RVal::Null), call_srs.get(1))?
+            .is_none(),
+        "paused inside bare_fn falling back to call_stack srcref",
+    )?;
+    // Also invoke `bare_fn` from an unannotated call so both body_sr and frame.srcref are `None`
+    let bare_call = rook_eval::lower_ast::parse_and_lower_r(FileId::MIN, "bare_fn(3L)")?;
+    cp_sess.vm.debugger.step_probe = Some(NonBlockingStepProbe::new(
+        BTreeSet::new(),
+        StepYieldRule::StepInto,
+        1,
+        0,
+        100,
+    ));
+    ensure(
+        cp_sess
+            .eval_single_top_statement(bare_call.first().unwrap_or(&RVal::Null), None)?
+            .is_none(),
+        "paused inside bare_fn with no srcrefs anywhere",
+    )?;
+
+    // Pause mid-body inside `with_cleanup(counter)` (`ordinal 2`: `step_a`) and confirm `on.exit` & exit-trace did NOT mutate `counter`!
+    cp_sess.vm.debugger.step_probe = Some(NonBlockingStepProbe::new(
+        BTreeSet::new(),
+        StepYieldRule::ReplayToOrdinal { target_ordinal: 2 },
+        0,
+        0,
+        100,
+    ));
+    ensure(
+        cp_sess
+            .eval_single_top_statement(call_stmts.get(2).unwrap_or(&RVal::Null), call_srs.get(2))?
+            .is_none(),
+        "paused mid-body in with_cleanup",
+    )?;
+    cp_sess.vm.debugger.step_probe = None;
+    let counter_val = cp_sess.eval_source(FileId::MIN, "counter")?.value;
+    ensure(
+        rook_eval::format::format_rval_for_print(&counter_val).trim() == "[1] 1",
+        "on.exit and exit trace suppressed when step probe yields",
+    )?;
+
+    // Top-level `{ a <- 10L; b <- 20L }` brace block pausing on 2nd inner statement, plus visible auto-print `1L + 2L`
+    cp_sess.vm.debugger.step_probe = Some(NonBlockingStepProbe::new(
+        BTreeSet::new(),
+        StepYieldRule::ReplayToOrdinal { target_ordinal: 1 },
+        0,
+        0,
+        100,
+    ));
+    ensure(
+        cp_sess
+            .eval_single_top_statement(call_stmts.get(3).unwrap_or(&RVal::Null), call_srs.get(3))?
+            .is_none(),
+        "top-level brace block yielded at inner statement 2",
+    )?;
+    cp_sess.vm.debugger.step_probe = None;
+    let vis_out = cp_sess
+        .eval_single_top_statement(call_stmts.get(4).unwrap_or(&RVal::Null), call_srs.get(4))?;
+    ensure(
+        vis_out.is_some() && cp_sess.take_stdout().contains("[1] 3"),
+        "visible top-level statement auto-printed",
+    )?;
+
+    // Restore `saved_cp` and verify `a` no longer exists and `counter` is `1L`
+    let _ = cp_sess.eval_source(FileId::MIN, "counter <- 500L; extra_var <- 42L")?;
+    cp_sess.vm.restore_periodic_checkpoint(&saved_cp);
+    ensure(
+        cp_sess
+            .eval_source(FileId::MIN, "exists('extra_var', inherits = FALSE)")?
+            .value
+            == RVal::scalar_bool(false),
+        "restore_periodic_checkpoint rolled back extra_var",
+    )?;
+
+    // 5. Loop body probes (`while` braceless, `while` brace fuel=1 & fuel>1, `repeat`, `for` CompactSeq, `for` Character)
+    for (snippet, fuel, expect_yield) in [
+        ("i <- 0L; while (i < 3L) i <- i + 1L", 100_u64, false),
+        ("while (TRUE) 1L", 3_u64, true),
+        ("i <- 0L; while (i < 2L) { i <- i + 1L }", 100_u64, false),
+        ("while (TRUE) { 1L }", 2_u64, true),
+        ("while (TRUE) { 1L }", 1_u64, true),
+        (
+            "i <- 0L; repeat { i <- i + 1L; if (i >= 2L) break }",
+            100_u64,
+            false,
+        ),
+        ("repeat 1L", 2_u64, true),
+        ("s <- 0L; for (k in 1:3) s <- s + k", 100_u64, false),
+        ("for (k in 1:10) k", 2_u64, true),
+        (
+            " out <- ''; for (ch in c('a', 'b')) out <- ch",
+            100_u64,
+            false,
+        ),
+        ("for (ch in c('a', 'b', 'c', 'd')) ch", 2_u64, true),
+    ] {
+        let mut lsess = RSession::with_in_memory_io(Vec::new());
+        let (lstmts, lpin, lsrs) =
+            parse_and_lower_r_with_srcref(&mut lsess.vm, FileId::MIN, "loop.R", snippet)?;
+        lsess.vm.gc_pinned_rvals.push(lpin);
+        lsess.vm.debugger.step_probe = Some(NonBlockingStepProbe::new(
+            BTreeSet::new(),
+            StepYieldRule::Continue,
+            0,
+            0,
+            fuel,
+        ));
+        let mut yielded = false;
+        for (st, sr) in lstmts.iter().zip(lsrs.iter()) {
+            if lsess.eval_single_top_statement(st, Some(sr))?.is_none() {
+                yielded = true;
+                break;
+            }
+        }
+        ensure(yielded == expect_yield, snippet)?;
+        if expect_yield {
+            let reason = lsess
+                .vm
+                .debugger
+                .step_probe
+                .as_ref()
+                .and_then(|p| p.captured.as_ref())
+                .map(|c| c.reason);
+            ensure(
+                reason == Some(StepYieldReason::FuelExhausted),
+                "runaway loop halted with FuelExhausted",
+            )?;
+        }
+    }
+
+    // 6. `eval_single_top_statement` error & `browser()` `Q` abort branches
+    let mut err_sess = RSession::with_in_memory_io(Vec::new());
+    let boom_stmts = rook_eval::lower_ast::parse_and_lower_r(FileId::MIN, "stop('top_boom')")?;
+    ensure(
+        err_sess
+            .eval_single_top_statement(boom_stmts.first().unwrap_or(&RVal::Null), None)
+            .is_err(),
+        "runtime error in eval_single_top_statement propagates",
+    )?;
+    let _ = err_sess.eval_source(
+        FileId::MIN,
+        r#"print.bad_vis_cls <- function(x, ...) stop("print_boom")"#,
+    )?;
+    let bad_vis_stmts = rook_eval::lower_ast::parse_and_lower_r(
+        FileId::MIN,
+        r#"structure(1L, class = "bad_vis_cls")"#,
+    )?;
+    ensure(
+        err_sess
+            .eval_single_top_statement(bad_vis_stmts.first().unwrap_or(&RVal::Null), None)
+            .is_err(),
+        "auto-print error in eval_single_top_statement propagates",
+    )?;
+    err_sess.set_debug_commands(vec!["Q".to_owned()]);
+    let q_stmts = rook_eval::lower_ast::parse_and_lower_r(FileId::MIN, "browser()")?;
+    ensure(
+        err_sess
+            .eval_single_top_statement(q_stmts.first().unwrap_or(&RVal::Null), None)?
+            .is_some(),
+        "browser Q without step_probe unwinds cleanly via unwrap_top_flow",
+    )?;
+
+    Ok(())
+}

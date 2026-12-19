@@ -18,7 +18,7 @@ use rook_core::{
 };
 use rook_error::RookResult;
 use rook_lexer::TokenKind;
-use rook_parser::parse_source;
+use rook_parser::parse_source_for_version;
 use rook_rt::{
     AltRepBacking, AltRepStateDeserializer, ConstantRepScalar, DeferredCoerceAltRep,
     DeferredCoerceTarget, ReadOnlySliceViewAltRep, u64_to_f64_lossless_hi_lo,
@@ -213,6 +213,52 @@ pub fn parse_nonneg_u64_len(val: &RVal) -> RookResult<u64> {
     Ok(format!("{f:.0}").parse::<u64>().unwrap_or(0))
 }
 
+/// Precomputed 0-based line-start byte offsets for O(log L) `srcref` coordinate lookup.
+struct SrcrefLineTable {
+    /// Sorted byte offsets of line starts inside a UTF-8 buffer (always begins with `0`).
+    line_starts: Vec<usize>,
+}
+
+impl SrcrefLineTable {
+    /// Builds a line-start offset index for `source`.
+    ///
+    /// # Arguments
+    /// * `source` - Full UTF-8 R source buffer.
+    ///
+    /// # Returns
+    /// Precomputed [`Self`] containing `0` plus the byte offset immediately after each `'\n'`.
+    fn new(source: &str) -> Self {
+        let mut line_starts = vec![0];
+        for (idx, byte) in source.bytes().enumerate() {
+            if byte == b'\n' {
+                line_starts.push(idx.saturating_add(1));
+            }
+        }
+        Self { line_starts }
+    }
+
+    /// Computes 1-based `(line, byte_in_line, char_col_in_line)` at UTF-8 char boundary `byte_offset`.
+    ///
+    /// # Arguments
+    /// * `source` - UTF-8 source text.
+    /// * `byte_offset` - Validated byte index (`<= source.len()`).
+    ///
+    /// # Returns
+    /// `(line_1, byte_col_1, char_col_1)`.
+    fn line_byte_col_1based(&self, source: &str, byte_offset: usize) -> (i32, i32, i32) {
+        let line_1_usize = self
+            .line_starts
+            .partition_point(|&start| start <= byte_offset);
+        let line_idx_0 = line_1_usize.saturating_sub(1);
+        let line_start_byte = self.line_starts.get(line_idx_0).copied().unwrap_or(0);
+        let line_slice = source.get(line_start_byte..byte_offset).unwrap_or("");
+        let line = i32::try_from(line_1_usize).unwrap_or(1);
+        let byte_col = i32::try_from(line_slice.len().saturating_add(1)).unwrap_or(1);
+        let char_col = i32::try_from(line_slice.chars().count().saturating_add(1)).unwrap_or(1);
+        (line, byte_col, char_col)
+    }
+}
+
 /// Computes R's 8-element `srcref` location vector for `span` inside UTF-8 `source`.
 ///
 /// Produces `c(first_line, first_byte, last_line, last_byte, first_col, last_col, first_parsed, last_parsed)`.
@@ -225,6 +271,24 @@ pub fn parse_nonneg_u64_len(val: &RVal) -> RookResult<u64> {
 /// Eight 1-based [`RInteger`] coordinates.
 #[must_use]
 pub fn compute_srcref_lloc(source: &str, span: Span) -> [RInteger; 8] {
+    let line_table = SrcrefLineTable::new(source);
+    compute_srcref_lloc_with_table(source, &line_table, span)
+}
+
+/// Computes R's 8-element `srcref` location vector using a precomputed [`SrcrefLineTable`].
+///
+/// # Arguments
+/// * `source` - Full UTF-8 R source buffer.
+/// * `line_table` - Precomputed line-start offset index for `source`.
+/// * `span` - Byte-offset [`Span`] within `source`.
+///
+/// # Returns
+/// Eight 1-based [`RInteger`] coordinates.
+fn compute_srcref_lloc_with_table(
+    source: &str,
+    line_table: &SrcrefLineTable,
+    span: Span,
+) -> [RInteger; 8] {
     let bytes = source.as_bytes();
     let total = bytes.len();
     let start_off = usize::try_from(span.start().raw()).unwrap_or(0).min(total);
@@ -242,8 +306,8 @@ pub fn compute_srcref_lloc(source: &str, span: Span) -> [RInteger; 8] {
         start_off
     };
 
-    let (l1, b1, c1) = line_byte_col_1based(source, start_off);
-    let (l2, raw_b2, c2) = line_byte_col_1based(source, end_incl);
+    let (l1, b1, c1) = line_table.line_byte_col_1based(source, start_off);
+    let (l2, raw_b2, c2) = line_table.line_byte_col_1based(source, end_incl);
     let ch_len = source
         .get(end_incl..)
         .and_then(|s| s.chars().next())
@@ -265,30 +329,6 @@ pub fn compute_srcref_lloc(source: &str, span: Span) -> [RInteger; 8] {
         ri(l1),
         ri(l2),
     ]
-}
-
-/// Computes 1-based `(line, byte_in_line, char_col_in_line)` at UTF-8 char boundary `byte_offset`.
-///
-/// # Arguments
-/// * `source` - UTF-8 source text.
-/// * `byte_offset` - Validated byte index (`<= source.len()`).
-///
-/// # Returns
-/// `(line_1, byte_col_1, char_col_1)`.
-fn line_byte_col_1based(source: &str, byte_offset: usize) -> (i32, i32, i32) {
-    let prefix = source.get(..byte_offset).unwrap_or(source);
-    let mut line: i32 = 1;
-    let mut line_start_byte: usize = 0;
-    for (idx, ch) in prefix.char_indices() {
-        if ch == '\n' {
-            line = line.saturating_add(1);
-            line_start_byte = idx.saturating_add(1);
-        }
-    }
-    let line_slice = prefix.get(line_start_byte..).unwrap_or("");
-    let byte_col = i32::try_from(line_slice.len().saturating_add(1)).unwrap_or(1);
-    let char_col = i32::try_from(line_slice.chars().count().saturating_add(1)).unwrap_or(1);
-    (line, byte_col, char_col)
 }
 
 /// Constructs an [`RVal::Atomic`] `integer(8)` carrying `class = "srcref"` and `attr("srcfile") = srcfile`.
@@ -352,16 +392,27 @@ pub fn parse_and_lower_r_with_srcref(
     source: &str,
 ) -> RookResult<(Vec<RVal>, RVal, Vec<RVal>)> {
     let mut interner = SymbolInterner::new();
-    let module = parse_source(file, source, &mut interner)?;
+    let module = parse_source_for_version(file, source, &mut interner, vm.lang_version)?;
     let mut lowered = lower_ast_module(&module, &interner).unwrap_or_default();
     let lines = split_source_lines_for_srcfile(source);
     let srcfile = vm.make_srcfilecopy_env(filename, lines, false);
+    let line_table = SrcrefLineTable::new(source);
 
     let mut top_srcrefs = Vec::with_capacity(module.top_stmts.len());
     for (&stmt_id, lowered_val) in module.top_stmts.iter().zip(lowered.iter_mut()) {
         let _ = module.arena.stmt(stmt_id).map(|stmt| {
-            let sr = make_srcref_rval(srcfile.clone(), compute_srcref_lloc(source, stmt.span));
-            annotate_lowered_expr(&module, source, &srcfile, stmt.expr, lowered_val);
+            let sr = make_srcref_rval(
+                srcfile.clone(),
+                compute_srcref_lloc_with_table(source, &line_table, stmt.span),
+            );
+            annotate_lowered_expr(
+                &module,
+                source,
+                &line_table,
+                &srcfile,
+                stmt.expr,
+                lowered_val,
+            );
             top_srcrefs.push(sr);
         });
     }
@@ -374,6 +425,7 @@ pub fn parse_and_lower_r_with_srcref(
 /// # Arguments
 /// * `module` - Parsed [`AstModule`].
 /// * `source` - Original UTF-8 source text.
+/// * `line_table` - Precomputed line-start offset index for `source`.
 /// * `srcfile` - `"srcfile"` [`RVal::Env`].
 /// * `expr_id` - AST [`ExprId`] corresponding to `val`.
 /// * `val` - Mutable lowered [`RVal`].
@@ -381,6 +433,7 @@ pub fn parse_and_lower_r_with_srcref(
 fn annotate_lowered_expr(
     module: &AstModule,
     source: &str,
+    line_table: &SrcrefLineTable,
     srcfile: &RVal,
     expr_id: ExprId,
     val: &mut RVal,
@@ -389,12 +442,15 @@ fn annotate_lowered_expr(
         return;
     };
     let _ = module.arena.expr(expr_id).map(|node| {
-        let expr_sr = make_srcref_rval(srcfile.clone(), compute_srcref_lloc(source, node.span));
+        let expr_sr = make_srcref_rval(
+            srcfile.clone(),
+            compute_srcref_lloc_with_table(source, line_table, node.span),
+        );
         let lc = Rc::make_mut(rc);
         match &node.kind {
             ExprKind::Lambda { body, .. } => {
                 let _ = lc.args.get_mut(1).map(|(_, body_rval)| {
-                    annotate_lowered_expr(module, source, srcfile, *body, body_rval);
+                    annotate_lowered_expr(module, source, line_table, srcfile, *body, body_rval);
                 });
                 lc.args.push((None, expr_sr.clone()));
                 lc.attrs.custom.insert("srcref".to_owned(), expr_sr);
@@ -411,15 +467,22 @@ fn annotate_lowered_expr(
                 let mut block_srcrefs = Vec::with_capacity(stmts.len().saturating_add(1));
                 block_srcrefs.push(make_srcref_rval(
                     srcfile.clone(),
-                    compute_srcref_lloc(source, brace_span),
+                    compute_srcref_lloc_with_table(source, line_table, brace_span),
                 ));
                 for (&sid, (_, stmt_rval)) in stmts.iter().zip(lc.args.iter_mut()) {
                     let _ = module.arena.stmt(sid).map(|s_node| {
                         block_srcrefs.push(make_srcref_rval(
                             srcfile.clone(),
-                            compute_srcref_lloc(source, s_node.span),
+                            compute_srcref_lloc_with_table(source, line_table, s_node.span),
                         ));
-                        annotate_lowered_expr(module, source, srcfile, s_node.expr, stmt_rval);
+                        annotate_lowered_expr(
+                            module,
+                            source,
+                            line_table,
+                            srcfile,
+                            s_node.expr,
+                            stmt_rval,
+                        );
                     });
                 }
                 lc.attrs.custom.insert(
@@ -434,7 +497,9 @@ fn annotate_lowered_expr(
             ExprKind::Assign { op, lhs, rhs } => {
                 if matches!(&lc.head, RVal::Symbol(h) if h == "(") {
                     let _ = lc.args.first_mut().map(|(_, inner_val)| {
-                        annotate_lowered_expr(module, source, srcfile, expr_id, inner_val);
+                        annotate_lowered_expr(
+                            module, source, line_table, srcfile, expr_id, inner_val,
+                        );
                     });
                 } else {
                     let pair = if op.is_rightward() {
@@ -443,7 +508,7 @@ fn annotate_lowered_expr(
                         [*lhs, *rhs]
                     };
                     for (eid, (_, rv)) in pair.into_iter().zip(lc.args.iter_mut()) {
-                        annotate_lowered_expr(module, source, srcfile, eid, rv);
+                        annotate_lowered_expr(module, source, line_table, srcfile, eid, rv);
                     }
                 }
                 lc.attrs.custom.insert("srcref".to_owned(), expr_sr);
@@ -458,49 +523,53 @@ fn annotate_lowered_expr(
                     .chain(*else_branch)
                     .zip(lc.args.iter_mut())
                 {
-                    annotate_lowered_expr(module, source, srcfile, eid, rv);
+                    annotate_lowered_expr(module, source, line_table, srcfile, eid, rv);
                 }
                 lc.attrs.custom.insert("srcref".to_owned(), expr_sr);
             }
             ExprKind::While { cond, body } => {
                 for (eid, (_, rv)) in [*cond, *body].into_iter().zip(lc.args.iter_mut()) {
-                    annotate_lowered_expr(module, source, srcfile, eid, rv);
+                    annotate_lowered_expr(module, source, line_table, srcfile, eid, rv);
                 }
                 lc.attrs.custom.insert("srcref".to_owned(), expr_sr);
             }
             ExprKind::Repeat { body } => {
                 let _ = lc.args.first_mut().map(|(_, b_rv)| {
-                    annotate_lowered_expr(module, source, srcfile, *body, b_rv);
+                    annotate_lowered_expr(module, source, line_table, srcfile, *body, b_rv);
                 });
                 lc.attrs.custom.insert("srcref".to_owned(), expr_sr);
             }
             ExprKind::For { iter, body, .. } => {
                 for (eid, (_, rv)) in [*iter, *body].into_iter().zip(lc.args.iter_mut().skip(1)) {
-                    annotate_lowered_expr(module, source, srcfile, eid, rv);
+                    annotate_lowered_expr(module, source, line_table, srcfile, eid, rv);
                 }
                 lc.attrs.custom.insert("srcref".to_owned(), expr_sr);
             }
             ExprKind::Call { callee, args } => {
-                annotate_lowered_expr(module, source, srcfile, *callee, &mut lc.head);
+                annotate_lowered_expr(module, source, line_table, srcfile, *callee, &mut lc.head);
                 for (&aid, (_, arg_rv)) in args.iter().zip(lc.args.iter_mut()) {
                     let _ = module
                         .arena
                         .arg(aid)
                         .ok()
                         .and_then(|a| a.value)
-                        .map(|veid| annotate_lowered_expr(module, source, srcfile, veid, arg_rv));
+                        .map(|veid| {
+                            annotate_lowered_expr(
+                                module, source, line_table, srcfile, veid, arg_rv,
+                            );
+                        });
                 }
                 lc.attrs.custom.insert("srcref".to_owned(), expr_sr);
             }
             ExprKind::Unary { operand, .. } => {
                 let _ = lc.args.first_mut().map(|(_, o_rv)| {
-                    annotate_lowered_expr(module, source, srcfile, *operand, o_rv);
+                    annotate_lowered_expr(module, source, line_table, srcfile, *operand, o_rv);
                 });
                 lc.attrs.custom.insert("srcref".to_owned(), expr_sr);
             }
             ExprKind::Binary { lhs, rhs, .. } => {
                 for (eid, (_, rv)) in [*lhs, *rhs].into_iter().zip(lc.args.iter_mut()) {
-                    annotate_lowered_expr(module, source, srcfile, eid, rv);
+                    annotate_lowered_expr(module, source, line_table, srcfile, eid, rv);
                 }
                 lc.attrs.custom.insert("srcref".to_owned(), expr_sr);
             }

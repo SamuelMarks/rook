@@ -3,7 +3,7 @@
 
 use crate::cursor::ParsedExpr;
 use rook_ast::{ArgLabel, AssignOp, AstArena, ExprKind};
-use rook_core::ExprId;
+use rook_core::{ExprId, RLanguageVersion, Span};
 use rook_error::{RookError, RookResult};
 use std::collections::BTreeSet;
 
@@ -196,6 +196,30 @@ pub fn validate_pipe_rhs(
     valid_placeholders: &mut BTreeSet<ExprId>,
     rhs: ParsedExpr,
 ) -> RookResult<()> {
+    validate_pipe_rhs_for_version(arena, valid_placeholders, rhs, RLanguageVersion::R4_6)
+}
+
+/// Validates R 4.1–4.6 native pipe (`|>`) right-hand side syntax gated against `lang_version`.
+///
+/// # Arguments
+/// * `arena` - [`AstArena`] owning `rhs`.
+/// * `valid_placeholders` - Set where a validated `_` [`ExprId`] is registered.
+/// * `rhs` - Parsed right-hand side of `|>`.
+/// * `lang_version` - Active [`RLanguageVersion`] (`R 4.1`..`R 4.6`).
+///
+/// # Returns
+/// `Ok(())` when `rhs` satisfies all pipe invariants supported by `lang_version`.
+///
+/// # Errors
+/// Returns [`RookError::ParserUnexpectedToken`] on invalid RHS or invalid `_` usage,
+/// [`RookError::FeatureRequiresNewerRVersion`] when `_` (`R 4.2+`) or `_$...` (`R 4.3+`) exceeds `lang_version`,
+/// or [`RookError::Ir`] on invalid handles.
+pub fn validate_pipe_rhs_for_version(
+    arena: &AstArena,
+    valid_placeholders: &mut BTreeSet<ExprId>,
+    rhs: ParsedExpr,
+    lang_version: RLanguageVersion,
+) -> RookResult<()> {
     let rhs_node = arena.expr(rhs.id)?;
     if rhs.parenthesized {
         return Err(RookError::ParserUnexpectedToken {
@@ -206,6 +230,14 @@ pub fn validate_pipe_rhs(
         });
     }
     if let Some(head_ph) = extract_pipe_head_placeholder(arena, rhs.id) {
+        if !lang_version.supports(RLanguageVersion::R4_3) {
+            return Err(RookError::FeatureRequiresNewerRVersion {
+                feature: "pipe placeholder extraction chain ('_$...', '_[...]', '_[[...]]', '_@...')",
+                required: RLanguageVersion::R4_3,
+                selected: lang_version,
+                span: rhs_node.span,
+            });
+        }
         let _ = valid_placeholders.insert(head_ph);
         return Ok(());
     }
@@ -217,7 +249,7 @@ pub fn validate_pipe_rhs(
         });
     };
 
-    let mut matched_placeholder: Option<ExprId> = None;
+    let mut matched_placeholder: Option<(ExprId, Span)> = None;
     for &arg_id in args {
         let arg = arena.arg(arg_id)?;
         let Some(val_id) = arg.value else {
@@ -244,10 +276,18 @@ pub fn validate_pipe_rhs(
                 span: val_node.span,
             });
         }
-        matched_placeholder = Some(val_id);
+        matched_placeholder = Some((val_id, val_node.span));
     }
 
-    if let Some(ph_id) = matched_placeholder {
+    if let Some((ph_id, ph_span)) = matched_placeholder {
+        if !lang_version.supports(RLanguageVersion::R4_2) {
+            return Err(RookError::FeatureRequiresNewerRVersion {
+                feature: "pipe placeholder '_'",
+                required: RLanguageVersion::R4_2,
+                selected: lang_version,
+                span: ph_span,
+            });
+        }
         let _ = valid_placeholders.insert(ph_id);
     }
     Ok(())

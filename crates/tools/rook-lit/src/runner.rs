@@ -465,6 +465,19 @@ pub fn run_internal_tokens(
             path: test_path.to_path_buf(),
             message: format!("RUN command `{display_cmd}` failed with status 1"),
         }),
+        "not" => {
+            let Some((sub_prog, sub_rest)) = rest.split_first() else {
+                return Err(RookError::LitCheckFailure {
+                    path: test_path.to_path_buf(),
+                    message: format!(
+                        "RUN command `{display_cmd}` requires a subcommand after 'not'"
+                    ),
+                });
+            };
+            let mut cmd = Command::new(sub_prog);
+            cmd.args(sub_rest);
+            spawn_and_wait_with_expectation(test_path, display_cmd, &mut cmd, cwd, timeout, true)
+        }
         "echo" => Ok(format!("{}\n", rest.join(" "))),
         "exit" => {
             let code = rest
@@ -528,6 +541,32 @@ fn spawn_and_wait_with_timeout(
     cwd: &Path,
     timeout: Duration,
 ) -> RookResult<String> {
+    spawn_and_wait_with_expectation(test_path, display_cmd, cmd, cwd, timeout, false)
+}
+
+/// Spawns `cmd` in `cwd`, draining pipes and checking exit status against `expect_nonzero`.
+///
+/// # Arguments
+/// * `test_path` - Test file path for diagnostics.
+/// * `display_cmd` - Human-readable command label.
+/// * `cmd` - Configured [`Command`] ready to spawn.
+/// * `cwd` - Sandbox working directory.
+/// * `timeout` - Per-command wall-clock timeout.
+/// * `expect_nonzero` - When `true` (`not <cmd>`), expects a non-zero exit code.
+///
+/// # Returns
+/// Combined stdout + stderr UTF-8 text when exit status matches `expect_nonzero`.
+///
+/// # Errors
+/// Returns [`RookError::Io`] if spawning fails, or [`RookError::LitCheckFailure`] on timeout or unexpected exit code.
+fn spawn_and_wait_with_expectation(
+    test_path: &Path,
+    display_cmd: &str,
+    cmd: &mut Command,
+    cwd: &Path,
+    timeout: Duration,
+    expect_nonzero: bool,
+) -> RookResult<String> {
     let mut child = cmd
         .current_dir(cwd)
         .stdin(Stdio::null())
@@ -546,7 +585,7 @@ fn spawn_and_wait_with_timeout(
         if let Some(status) = child.try_wait().ok().flatten() {
             let mut text = out_handle.join().unwrap_or_default();
             text.push_str(&err_handle.join().unwrap_or_default());
-            if status.success() {
+            if status.success() != expect_nonzero {
                 return Ok(text);
             }
             return Err(RookError::LitCheckFailure {

@@ -19,7 +19,7 @@ pub mod validate;
 
 use cursor::ParserState;
 use rook_ast::{AstArena, AstModule};
-use rook_core::FileId;
+use rook_core::{FileId, RLanguageVersion};
 use rook_error::{RookError, RookResult};
 use rook_lexer::{Token, lex_source};
 use rook_source::SymbolInterner;
@@ -50,7 +50,29 @@ pub fn parse_source(
     source: &str,
     interner: &mut SymbolInterner,
 ) -> RookResult<AstModule> {
-    let outcome = parse_source_recovering(file, source, interner)?;
+    parse_source_for_version(file, source, interner, RLanguageVersion::R4_6)
+}
+
+/// Lexes and strictly parses `source` into an [`AstModule`] gated against `lang_version`.
+///
+/// # Arguments
+/// * `file` - Originating [`FileId`].
+/// * `source` - Full UTF-8 R source text.
+/// * `interner` - Mutable [`SymbolInterner`] populated during tokenization.
+/// * `lang_version` - Selected [`RLanguageVersion`] (`R 4.0`..`R 4.6`).
+///
+/// # Returns
+/// Verified [`AstModule`] when `source` contains zero lexical, syntax, or version-gating errors.
+///
+/// # Errors
+/// Returns the first lexical, syntax, or [`RookError::FeatureRequiresNewerRVersion`] diagnostic encountered.
+pub fn parse_source_for_version(
+    file: FileId,
+    source: &str,
+    interner: &mut SymbolInterner,
+    lang_version: RLanguageVersion,
+) -> RookResult<AstModule> {
+    let outcome = parse_source_recovering_for_version(file, source, interner, lang_version)?;
     let mut errs = outcome.errors.into_iter();
     if let Some(first_err) = errs.next() {
         return Err(first_err);
@@ -75,13 +97,36 @@ pub fn parse_source_recovering(
     source: &str,
     interner: &mut SymbolInterner,
 ) -> RookResult<ParseOutcome> {
+    parse_source_recovering_for_version(file, source, interner, RLanguageVersion::R4_6)
+}
+
+/// Lexes `source` and parses all statements with recovery while enforcing `lang_version` syntax gates.
+///
+/// # Arguments
+/// * `file` - Originating [`FileId`].
+/// * `source` - Full UTF-8 R source text.
+/// * `interner` - Mutable [`SymbolInterner`] populated during tokenization.
+/// * `lang_version` - Selected [`RLanguageVersion`] (`R 4.0`..`R 4.6`).
+///
+/// # Returns
+/// [`ParseOutcome`] pairing the recovered [`AstModule`] with all syntax and version-gating [`RookError`]s.
+///
+/// # Errors
+/// Returns lexical [`RookError`] if tokenization fails before a token stream can be formed.
+pub fn parse_source_recovering_for_version(
+    file: FileId,
+    source: &str,
+    interner: &mut SymbolInterner,
+    lang_version: RLanguageVersion,
+) -> RookResult<ParseOutcome> {
     let tokens = lex_source(file, source, interner)?;
-    Ok(parse_tokens_with_arena(
+    Ok(parse_tokens_with_arena_and_version(
         file,
         source,
         tokens,
         interner,
         AstArena::new(),
+        lang_version,
     ))
 }
 
@@ -104,7 +149,38 @@ pub fn parse_tokens_with_arena(
     interner: &SymbolInterner,
     arena: AstArena,
 ) -> ParseOutcome {
-    let mut state = ParserState::new(file, source, &tokens, interner, arena);
+    parse_tokens_with_arena_and_version(
+        file,
+        source,
+        tokens,
+        interner,
+        arena,
+        RLanguageVersion::R4_6,
+    )
+}
+
+/// Parses a pre-lexed `tokens` vector into a [`ParseOutcome`] using `arena` and `lang_version`.
+///
+/// # Arguments
+/// * `file` - Originating [`FileId`].
+/// * `source` - Full UTF-8 R source text backing `tokens`.
+/// * `tokens` - Lossless token stream ending with [`rook_lexer::TokenKind::Eof`].
+/// * `interner` - [`SymbolInterner`] resolving token symbols for diagnostics.
+/// * `arena` - Pre-configured [`AstArena`].
+/// * `lang_version` - Selected [`RLanguageVersion`] (`R 4.0`..`R 4.6`).
+///
+/// # Returns
+/// [`ParseOutcome`] containing the parsed [`AstModule`] and any syntax, version-gating, or capacity diagnostics.
+#[must_use]
+pub fn parse_tokens_with_arena_and_version(
+    file: FileId,
+    source: &str,
+    tokens: Vec<Token>,
+    interner: &SymbolInterner,
+    arena: AstArena,
+    lang_version: RLanguageVersion,
+) -> ParseOutcome {
+    let mut state = ParserState::with_version(file, source, &tokens, interner, arena, lang_version);
     let (top_stmts, errors) = state.parse_program();
     let final_arena = state.into_arena();
     ParseOutcome {

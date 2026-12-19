@@ -2,12 +2,12 @@
 //! 18-tier Pratt expression, control-flow, closure, and call/subset parser (`rook-parser::expr`).
 
 use crate::cursor::{ParsedExpr, ParserState};
-use crate::validate::{validate_assign_target, validate_pipe_rhs};
+use crate::validate::{validate_assign_target, validate_pipe_rhs_for_version};
 use rook_ast::{
     ArgLabel, ArgNode, AssignOp, Associativity, BinaryOp, ExprKind, LambdaFlavor, MemberField,
     MemberKind, ParamNode, SubsetKind, UnaryOp,
 };
-use rook_core::{ArgId, ParamId, Span};
+use rook_core::{ArgId, ParamId, RLanguageVersion, Span};
 use rook_error::{RookError, RookResult};
 use rook_lexer::{Keyword, TokenKind};
 
@@ -373,6 +373,15 @@ impl ParserState<'_> {
         start_span: Span,
     ) -> RookResult<ParsedExpr> {
         let _ = self.bump();
+        if flavor == LambdaFlavor::Shorthand && !self.lang_version.supports(RLanguageVersion::R4_1)
+        {
+            return Err(RookError::FeatureRequiresNewerRVersion {
+                feature: "shorthand function syntax '\\(...)'",
+                required: RLanguageVersion::R4_1,
+                selected: self.lang_version,
+                span: start_span,
+            });
+        }
         let params = self.parse_param_list()?;
         self.skip_newlines();
         let body = self.parse_expr(0, true)?.id;
@@ -711,8 +720,21 @@ impl ParserState<'_> {
                 )
             }
             InfixOp::Pipe => {
+                if !self.lang_version.supports(RLanguageVersion::R4_1) {
+                    return Err(RookError::FeatureRequiresNewerRVersion {
+                        feature: "native pipe operator '|>'",
+                        required: RLanguageVersion::R4_1,
+                        selected: self.lang_version,
+                        span: op_span,
+                    });
+                }
                 let rhs = self.parse_expr(25, false)?;
-                validate_pipe_rhs(&self.arena, &mut self.valid_placeholders, rhs)?;
+                validate_pipe_rhs_for_version(
+                    &self.arena,
+                    &mut self.valid_placeholders,
+                    rhs,
+                    self.lang_version,
+                )?;
                 self.finish_expr(
                     ExprKind::Pipe {
                         lhs: lhs.id,

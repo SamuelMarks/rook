@@ -7,9 +7,12 @@
 //! `vector<8xi32>`), and balanced COW reference-count verification.
 
 use crate::context::{CodegenContext, MlirDialect, OptLevel, codegen_err};
+use crate::line_corr::{
+    LineCorrelationMap, MlirSourceLoc, OutputLineCursor, record_line_correlation,
+};
 use core::fmt::{self, Write as _};
 use rook_core::Verified;
-use rook_error::RookResult;
+use rook_error::{EmptySourceProvider, RookResult, SourceProvider};
 use rook_hlrir::{HlArithOp, HlCallee, HlMathOp, HlReduceKind, HlScalar, HlUnaryOp};
 use rook_rir::{
     RirBlock, RirElemTy, RirFunc, RirInst, RirModule, RirOp, RirRank, RirRegion, RirType, ValId,
@@ -414,6 +417,8 @@ pub struct MlirInst {
     pub result: Option<(MlirVal, MlirType)>,
     /// Operation payload.
     pub op: MlirOp,
+    /// Optional 1-based source file, line, and column provenance (`loc("<file>":<line>:<col>)`).
+    pub loc: Option<MlirSourceLoc>,
 }
 
 /// Sequence of [`MlirInst`] instructions forming a structured region block.
@@ -451,6 +456,8 @@ pub struct MlirModule {
 struct FuncLowerer<'a> {
     /// Shared [`SymbolInterner`].
     interner: &'a SymbolInterner,
+    /// Source map / provider resolving instruction byte spans into 1-based `(file, line, col)`.
+    sources: &'a dyn SourceProvider,
     /// Full [`RirModule`] for region/block/inst lookups.
     rir: &'a RirModule,
     /// Mapping from RIR [`ValId`] to lowered `(MlirVal, MlirType)`.
@@ -552,6 +559,8 @@ impl FuncLowerer<'_> {
     /// * `out` - Destination [`MlirBlock`].
     #[allow(clippy::too_many_lines)]
     fn lower_inst(&mut self, inst: &RirInst, out: &mut MlirBlock) {
+        let start_len = out.insts.len();
+        let loc = MlirSourceLoc::from_span(inst.span, self.sources);
         let res_pair = inst
             .results
             .first()
@@ -603,6 +612,7 @@ impl FuncLowerer<'_> {
                     op: MlirOp::ArithConstant {
                         literal: elements.len().to_string(),
                     },
+                    loc: None,
                 });
                 push_op(
                     out,
@@ -641,6 +651,7 @@ impl FuncLowerer<'_> {
                     op: MlirOp::ArithConstant {
                         literal: z_lit.to_owned(),
                     },
+                    loc: None,
                 });
                 let dst_v = res_pair.map_or(zero_v, |(dv, _)| dv);
                 out.insts.push(MlirInst {
@@ -649,6 +660,7 @@ impl FuncLowerer<'_> {
                         value: zero_v,
                         dst: dst_v,
                     },
+                    loc: None,
                 });
             }
             RirOp::VecLen { input } => {
@@ -863,6 +875,11 @@ impl FuncLowerer<'_> {
             | RirOp::Br { .. }
             | RirOp::CondBr { .. }) => self.lower_runtime_op(other, res_pair, out),
         }
+        if loc.is_some() {
+            for emitted in out.insts.iter_mut().skip(start_len) {
+                emitted.loc.clone_from(&loc);
+            }
+        }
     }
 
     /// Lowers `RirOp::ScfFor`, lifting canonical fast-path elemental loops directly into
@@ -914,6 +931,7 @@ impl FuncLowerer<'_> {
                     output: init_buf,
                     tile_size: None,
                 },
+                loc: None,
             });
             return;
         }
@@ -1116,7 +1134,11 @@ impl FuncLowerer<'_> {
 /// * `result` - Optional `(MlirVal, MlirType)`.
 /// * `op` - [`MlirOp`].
 fn push_op(out: &mut MlirBlock, result: Option<(MlirVal, MlirType)>, op: MlirOp) {
-    out.insts.push(MlirInst { result, op });
+    out.insts.push(MlirInst {
+        result,
+        op,
+        loc: None,
+    });
 }
 
 /// Recognizes a pure unboxed fast-path elemental `scf.for` body (`memref.load`s + `arith`/`math` + `memref.store` + `scf.yield`)
@@ -1229,6 +1251,29 @@ pub fn lower_rir_to_mlir(
     rir: &Verified<RirModule>,
     interner: &SymbolInterner,
 ) -> RookResult<MlirModule> {
+    lower_rir_to_mlir_with_sources(ctx, rir, interner, &EmptySourceProvider)
+}
+
+/// Lowers a verified [`RirModule`] into an upstream [`MlirModule`] while resolving 1-based
+/// `loc("<file>":<line>:<col>)` source coordinates from `sources`.
+///
+/// # Arguments
+/// * `ctx` - Validated [`CodegenContext`] checking required dialects.
+/// * `rir` - Typestate-verified [`RirModule`].
+/// * `interner` - Shared [`SymbolInterner`].
+/// * `sources` - [`SourceProvider`] mapping instruction byte [`rook_core::Span`]s to `(file, line, col)`.
+///
+/// # Returns
+/// Unoptimized [`MlirModule`] with populated [`MlirInst::loc`] provenance.
+///
+/// # Errors
+/// Returns [`rook_error::RookError::Codegen`] if required dialects are missing or an RIR function is malformed.
+pub fn lower_rir_to_mlir_with_sources(
+    ctx: &CodegenContext,
+    rir: &Verified<RirModule>,
+    interner: &SymbolInterner,
+    sources: &dyn SourceProvider,
+) -> RookResult<MlirModule> {
     for d in [
         MlirDialect::Func,
         MlirDialect::Arith,
@@ -1243,7 +1288,7 @@ pub fn lower_rir_to_mlir(
     let funcs = module
         .funcs
         .iter()
-        .map(|f| lower_rir_func(module, f, interner))
+        .map(|f| lower_rir_func(module, f, interner, sources))
         .collect();
     Ok(MlirModule {
         target_triple: ctx.target.triple.clone(),
@@ -1257,12 +1302,19 @@ pub fn lower_rir_to_mlir(
 /// * `module` - Enclosing [`RirModule`].
 /// * `func` - Source [`RirFunc`].
 /// * `interner` - [`SymbolInterner`].
+/// * `sources` - [`SourceProvider`] for resolving instruction source coordinates.
 ///
 /// # Returns
 /// Lowered [`MlirFunc`].
-fn lower_rir_func(module: &RirModule, func: &RirFunc, interner: &SymbolInterner) -> MlirFunc {
+fn lower_rir_func(
+    module: &RirModule,
+    func: &RirFunc,
+    interner: &SymbolInterner,
+    sources: &dyn SourceProvider,
+) -> MlirFunc {
     let mut lowerer = FuncLowerer {
         interner,
+        sources,
         rir: module,
         val_map: BTreeMap::new(),
         next_id: 1,
@@ -1766,7 +1818,22 @@ fn rewrite_inst_operands(op: &mut MlirOp, subst: &BTreeMap<MlirVal, MlirVal>) {
 /// Formatted `.mlir` assembly string.
 #[must_use]
 pub fn print_mlir(module: &MlirModule) -> String {
+    print_mlir_correlated(module).0
+}
+
+/// Emits deterministic upstream MLIR textual assembly for `module` alongside exact
+/// `source_line -> mlir_line_range` correlations.
+///
+/// # Arguments
+/// * `module` - [`MlirModule`] to print.
+///
+/// # Returns
+/// Pair `(mlir_text, line_correlations)` with `loc("<file>":<line>:<col>)` suffixes on located instructions.
+#[must_use]
+pub fn print_mlir_correlated(module: &MlirModule) -> (String, LineCorrelationMap) {
     let mut out = String::new();
+    let mut corr = LineCorrelationMap::new();
+    let mut cursor = OutputLineCursor::new();
     let _ = writeln!(
         out,
         "module attributes {{llvm.target_triple = \"{}\"}} {{",
@@ -1784,23 +1851,37 @@ pub fn print_mlir(module: &MlirModule) -> String {
             "  func.func @{}({}) -> {} {{",
             func.sym_name, params_str, func.ret_ty
         );
-        print_mlir_block(&func.body, 4, &mut out);
+        print_mlir_block(&func.body, 4, &mut out, &mut corr, &mut cursor);
         let _ = writeln!(out, "  }}");
     }
     let _ = writeln!(out, "}}");
-    out
+    (out, corr)
 }
 
-/// Prints an [`MlirBlock`] at `indent` spaces.
+/// Prints an [`MlirBlock`] at `indent` spaces while recording 1-based source-to-MLIR line spans.
 ///
 /// # Arguments
 /// * `block` - [`MlirBlock`] to render.
 /// * `indent` - Leading space count.
 /// * `out` - Destination buffer.
+/// * `corr` - Mutable [`LineCorrelationMap`] accumulator.
+/// * `cursor` - Incremental [`OutputLineCursor`] tracking emitted `'\n'` line numbers.
 #[allow(clippy::too_many_lines)]
-fn print_mlir_block(block: &MlirBlock, indent: usize, out: &mut String) {
+fn print_mlir_block(
+    block: &MlirBlock,
+    indent: usize,
+    out: &mut String,
+    corr: &mut LineCorrelationMap,
+    cursor: &mut OutputLineCursor,
+) {
     let pad = " ".repeat(indent);
     for inst in &block.insts {
+        let start_line = cursor.next_line_1based(out);
+        let loc_sfx = inst
+            .loc
+            .as_ref()
+            .map_or_else(String::new, MlirSourceLoc::format_mlir_suffix);
+        let src_line = inst.loc.as_ref().map_or(0, |l| l.line.raw());
         let lhs = inst
             .result
             .map_or_else(String::new, |(v, _)| format!("{v} = "));
@@ -1808,17 +1889,20 @@ fn print_mlir_block(block: &MlirBlock, indent: usize, out: &mut String) {
         match &inst.op {
             MlirOp::ArithConstant { literal } => {
                 let ty = res_ty.unwrap_or(MlirType::Index);
-                let _ = writeln!(out, "{pad}{lhs}arith.constant {literal} : {ty}");
+                let _ = writeln!(out, "{pad}{lhs}arith.constant {literal} : {ty}{loc_sfx}");
+                record_line_correlation(corr, src_line, start_line, start_line);
             }
             MlirOp::MemRefAlloc { len, elem, no_na } => {
                 let _ = writeln!(
                     out,
-                    "{pad}{lhs}memref.alloc({len}) {{rook.no_na = {no_na}}} : memref<?x{}>",
+                    "{pad}{lhs}memref.alloc({len}) {{rook.no_na = {no_na}}} : memref<?x{}>{loc_sfx}",
                     elem.as_str()
                 );
+                record_line_correlation(corr, src_line, start_line, start_line);
             }
             MlirOp::LinalgFill { value, dst } => {
-                let _ = writeln!(out, "{pad}linalg.fill ins({value}) outs({dst})");
+                let _ = writeln!(out, "{pad}linalg.fill ins({value}) outs({dst}){loc_sfx}");
+                record_line_correlation(corr, src_line, start_line, start_line);
             }
             MlirOp::LinalgGeneric1D {
                 kernel,
@@ -1835,10 +1919,11 @@ fn print_mlir_block(block: &MlirBlock, indent: usize, out: &mut String) {
                 let tile_attr = tile_size.map_or_else(String::new, |t| format!(" {{tile = {t}}}"));
                 let _ = writeln!(
                     out,
-                    "{pad}{lhs}linalg.generic {{kernel = \"{}\"}}{tile_attr} ins({ins_s}) outs({output}) : memref<?x{}>",
+                    "{pad}{lhs}linalg.generic {{kernel = \"{}\"}}{tile_attr} ins({ins_s}) outs({output}) : memref<?x{}>{loc_sfx}",
                     kernel.as_str(),
                     elem.as_str()
                 );
+                record_line_correlation(corr, src_line, start_line, start_line);
             }
             MlirOp::SimdElementalLoop {
                 kernel,
@@ -1867,30 +1952,38 @@ fn print_mlir_block(block: &MlirBlock, indent: usize, out: &mut String) {
                 };
                 let _ = writeln!(
                     out,
-                    "{pad}{lhs}scf.for.simd {{kernel = \"{}\"{tile_s}}} ins({ins_s}) outs({output}) {{ vector.load : {vec_ty}; {vec_op} : {vec_ty}; vector.store : {vec_ty} }}",
+                    "{pad}{lhs}scf.for.simd {{kernel = \"{}\"{tile_s}}} ins({ins_s}) outs({output}) {{ vector.load : {vec_ty}; {vec_op} : {vec_ty}; vector.store : {vec_ty} }}{loc_sfx}",
                     kernel.as_str()
                 );
+                record_line_correlation(corr, src_line, start_line, start_line);
             }
             MlirOp::LinalgMatmul { lhs: a, rhs: b } => {
                 let ty = res_ty.unwrap_or(MlirType::MemRef2D(MlirElemTy::F64));
                 let _ = writeln!(
                     out,
-                    "{pad}{lhs}linalg.matmul ins({a}, {b} : memref<?x?xf64>, memref<?x?xf64>) -> {ty}"
+                    "{pad}{lhs}linalg.matmul ins({a}, {b} : memref<?x?xf64>, memref<?x?xf64>) -> {ty}{loc_sfx}"
                 );
+                record_line_correlation(corr, src_line, start_line, start_line);
             }
             MlirOp::MemRefDim { buffer } => {
-                let _ = writeln!(out, "{pad}{lhs}memref.dim {buffer}, %c0 : index");
+                let _ = writeln!(out, "{pad}{lhs}memref.dim {buffer}, %c0 : index{loc_sfx}");
+                record_line_correlation(corr, src_line, start_line, start_line);
             }
             MlirOp::MemRefLoad { buffer, index } => {
                 let ty = res_ty.unwrap_or(MlirType::F64);
-                let _ = writeln!(out, "{pad}{lhs}memref.load {buffer}[{index}] : {ty}");
+                let _ = writeln!(
+                    out,
+                    "{pad}{lhs}memref.load {buffer}[{index}] : {ty}{loc_sfx}"
+                );
+                record_line_correlation(corr, src_line, start_line, start_line);
             }
             MlirOp::MemRefStore {
                 value,
                 buffer,
                 index,
             } => {
-                let _ = writeln!(out, "{pad}memref.store {value}, {buffer}[{index}]");
+                let _ = writeln!(out, "{pad}memref.store {value}, {buffer}[{index}]{loc_sfx}");
+                record_line_correlation(corr, src_line, start_line, start_line);
             }
             MlirOp::ArithBinary {
                 mnemonic,
@@ -1898,24 +1991,35 @@ fn print_mlir_block(block: &MlirBlock, indent: usize, out: &mut String) {
                 rhs: b,
             } => {
                 let ty = res_ty.unwrap_or(MlirType::F64);
-                let _ = writeln!(out, "{pad}{lhs}{mnemonic} {a}, {b} : {ty}");
+                let _ = writeln!(out, "{pad}{lhs}{mnemonic} {a}, {b} : {ty}{loc_sfx}");
+                record_line_correlation(corr, src_line, start_line, start_line);
             }
             MlirOp::UnaryIntrinsic { mnemonic, input } => {
                 let ty = res_ty.unwrap_or(MlirType::F64);
-                let _ = writeln!(out, "{pad}{lhs}{mnemonic} {input} : {ty}");
+                let _ = writeln!(out, "{pad}{lhs}{mnemonic} {input} : {ty}{loc_sfx}");
+                record_line_correlation(corr, src_line, start_line, start_line);
             }
             MlirOp::Retain { value } => {
-                let _ = writeln!(out, "{pad}func.call @rook_rt_retain({value}) : () -> ()");
+                let _ = writeln!(
+                    out,
+                    "{pad}func.call @rook_rt_retain({value}) : () -> (){loc_sfx}"
+                );
+                record_line_correlation(corr, src_line, start_line, start_line);
             }
             MlirOp::Release { value } => {
-                let _ = writeln!(out, "{pad}func.call @rook_rt_release({value}) : () -> ()");
+                let _ = writeln!(
+                    out,
+                    "{pad}func.call @rook_rt_release({value}) : () -> (){loc_sfx}"
+                );
+                record_line_correlation(corr, src_line, start_line, start_line);
             }
             MlirOp::EnsureUnique { input } => {
                 let ty = res_ty.unwrap_or(MlirType::SexpStruct);
                 let _ = writeln!(
                     out,
-                    "{pad}{lhs}func.call @rook_rt_ensure_unique({input}) : ({ty}) -> {ty}"
+                    "{pad}{lhs}func.call @rook_rt_ensure_unique({input}) : ({ty}) -> {ty}{loc_sfx}"
                 );
+                record_line_correlation(corr, src_line, start_line, start_line);
             }
             MlirOp::RuntimeCall { callee, args } => {
                 let args_s = args
@@ -1924,7 +2028,11 @@ fn print_mlir_block(block: &MlirBlock, indent: usize, out: &mut String) {
                     .collect::<Vec<_>>()
                     .join(", ");
                 let ty_s = res_ty.map_or_else(|| "()".to_owned(), |t| t.to_string());
-                let _ = writeln!(out, "{pad}{lhs}func.call @{callee}({args_s}) -> {ty_s}");
+                let _ = writeln!(
+                    out,
+                    "{pad}{lhs}func.call @{callee}({args_s}) -> {ty_s}{loc_sfx}"
+                );
+                record_line_correlation(corr, src_line, start_line, start_line);
             }
             MlirOp::ScfIf {
                 cond,
@@ -1933,10 +2041,18 @@ fn print_mlir_block(block: &MlirBlock, indent: usize, out: &mut String) {
             } => {
                 let ty_s = res_ty.map_or_else(String::new, |t| format!(" -> ({t})"));
                 let _ = writeln!(out, "{pad}{lhs}scf.if {cond}{ty_s} {{");
-                print_mlir_block(then_body, indent.saturating_add(2), out);
+                record_line_correlation(corr, src_line, start_line, start_line);
+                print_mlir_block(then_body, indent.saturating_add(2), out, corr, cursor);
                 let _ = writeln!(out, "{pad}}} else {{");
-                print_mlir_block(else_body, indent.saturating_add(2), out);
-                let _ = writeln!(out, "{pad}}}");
+                print_mlir_block(else_body, indent.saturating_add(2), out, corr, cursor);
+                let close_line = cursor.next_line_1based(out);
+                let _ = writeln!(out, "{pad}}}{loc_sfx}");
+                record_line_correlation(
+                    corr,
+                    src_line,
+                    close_line,
+                    cursor.last_written_line_1based(out, close_line),
+                );
             }
             MlirOp::ScfFor {
                 iv,
@@ -1954,8 +2070,16 @@ fn print_mlir_block(block: &MlirBlock, indent: usize, out: &mut String) {
                     out,
                     "{pad}{lhs}scf.for {iv} = {lower} to {upper} iter_args({ia_s}) {{"
                 );
-                print_mlir_block(body, indent.saturating_add(2), out);
-                let _ = writeln!(out, "{pad}}}");
+                record_line_correlation(corr, src_line, start_line, start_line);
+                print_mlir_block(body, indent.saturating_add(2), out, corr, cursor);
+                let close_line = cursor.next_line_1based(out);
+                let _ = writeln!(out, "{pad}}}{loc_sfx}");
+                record_line_correlation(
+                    corr,
+                    src_line,
+                    close_line,
+                    cursor.last_written_line_1based(out, close_line),
+                );
             }
             MlirOp::ScfWhile {
                 init_args,
@@ -1968,10 +2092,18 @@ fn print_mlir_block(block: &MlirBlock, indent: usize, out: &mut String) {
                     .collect::<Vec<_>>()
                     .join(", ");
                 let _ = writeln!(out, "{pad}{lhs}scf.while ({ia_s}) {{");
-                print_mlir_block(cond_block, indent.saturating_add(2), out);
+                record_line_correlation(corr, src_line, start_line, start_line);
+                print_mlir_block(cond_block, indent.saturating_add(2), out, corr, cursor);
                 let _ = writeln!(out, "{pad}}} do {{");
-                print_mlir_block(body_block, indent.saturating_add(2), out);
-                let _ = writeln!(out, "{pad}}}");
+                print_mlir_block(body_block, indent.saturating_add(2), out, corr, cursor);
+                let close_line = cursor.next_line_1based(out);
+                let _ = writeln!(out, "{pad}}}{loc_sfx}");
+                record_line_correlation(
+                    corr,
+                    src_line,
+                    close_line,
+                    cursor.last_written_line_1based(out, close_line),
+                );
             }
             MlirOp::ScfYield { values } => {
                 let vs = values
@@ -1979,7 +2111,8 @@ fn print_mlir_block(block: &MlirBlock, indent: usize, out: &mut String) {
                     .map(ToString::to_string)
                     .collect::<Vec<_>>()
                     .join(", ");
-                let _ = writeln!(out, "{pad}scf.yield {vs}");
+                let _ = writeln!(out, "{pad}scf.yield {vs}{loc_sfx}");
+                record_line_correlation(corr, src_line, start_line, start_line);
             }
             MlirOp::ScfCondition { cond, args } => {
                 let vs = args
@@ -1987,10 +2120,12 @@ fn print_mlir_block(block: &MlirBlock, indent: usize, out: &mut String) {
                     .map(ToString::to_string)
                     .collect::<Vec<_>>()
                     .join(", ");
-                let _ = writeln!(out, "{pad}scf.condition({cond}) {vs}");
+                let _ = writeln!(out, "{pad}scf.condition({cond}) {vs}{loc_sfx}");
+                record_line_correlation(corr, src_line, start_line, start_line);
             }
             MlirOp::FuncReturn { value } => {
-                let _ = writeln!(out, "{pad}func.return {value}");
+                let _ = writeln!(out, "{pad}func.return {value}{loc_sfx}");
+                record_line_correlation(corr, src_line, start_line, start_line);
             }
         }
     }

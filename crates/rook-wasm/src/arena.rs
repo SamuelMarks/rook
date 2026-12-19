@@ -44,6 +44,14 @@ pub struct WasmValueId(
     pub NonZeroU32,
 );
 
+/// Strongly-typed generational handle referencing a checkpointing step-debugger session inside `rook-wasm`.
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WasmDebugSessionId(
+    /// Non-zero packed `(gen12 << 20) | slot20` word.
+    pub NonZeroU32,
+);
+
 /// Packs `(generation, slot_idx)` into a guaranteed non-zero 32-bit handle word.
 ///
 /// # Arguments

@@ -364,10 +364,12 @@ const DEFAULT_BASE_SYMBOLS: &[&str] = &[
     "substitute",
     "deparse",
     "%|%",
+    "%||%",
     "Tailcall",
     "declare",
     "identity",
     "sort_by",
+    "use",
     "lapply",
     "sapply",
     "vapply",
@@ -1829,10 +1831,37 @@ impl ScopeGraph {
         prim: GuardedPrimitive,
         interner: &SymbolInterner,
     ) -> PrimitiveGuardStatus {
+        if prim == GuardedPrimitive::NullCoalesce {
+            for candidate in ["%||%", "%|%"] {
+                if let Some(sym) = interner.lookup(candidate) {
+                    let st = self.guard_status_for_symbol(at_scope, sym);
+                    if st != PrimitiveGuardStatus::ProvenUnshadowed {
+                        return st;
+                    }
+                }
+            }
+            return PrimitiveGuardStatus::ProvenUnshadowed;
+        }
         let Some(sym) = interner.lookup(prim.symbol_name()) else {
             return PrimitiveGuardStatus::ProvenUnshadowed;
         };
+        self.guard_status_for_symbol(at_scope, sym)
+    }
 
+    /// Computes [`PrimitiveGuardStatus`] for an interned `base` symbol `sym` at `at_scope`.
+    ///
+    /// # Arguments
+    /// * `at_scope` - Known-valid [`ScopeId`].
+    /// * `sym` - Interned `base` symbol identifier.
+    ///
+    /// # Returns
+    /// [`PrimitiveGuardStatus`] reflecting lexical callable shadowing or `DynamicNseEscape`.
+    #[must_use]
+    pub fn guard_status_for_symbol(
+        &self,
+        at_scope: ScopeId,
+        sym: SymbolId,
+    ) -> PrimitiveGuardStatus {
         let mut cursor = Some(at_scope);
         let mut any_dynamic_escape = false;
 

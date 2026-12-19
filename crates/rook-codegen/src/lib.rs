@@ -18,12 +18,16 @@ pub mod aot;
 pub mod context;
 /// In-process JIT engine with `rook-rt` symbol registration and speculative invalidation.
 pub mod jit;
+/// 1-based source provenance (`MlirSourceLoc`) and IR/assembly `LineCorrelationMap` spans.
+pub mod line_corr;
 /// Translation from optimized MLIR to target-configured LLVM IR (`.ll`).
 pub mod llvm_ir;
 /// Upstream MLIR dialect IR, `RIR` lowering, optimization passes, and printer.
 pub mod mlir;
 /// Zero-`#[cfg]` Windows `MSVC` / `vswhere` / Windows SDK / `clang-cl` / `cl.exe` toolchain resolver.
 pub mod msvc;
+/// Pure-Rust freestanding `x86_64` (AVX2/FMA) and `AArch64` (NEON) assembly preview printers.
+pub mod native_asm_preview;
 /// Strongly-typed target container formats, C-ABI calling conventions, CRT linkage, and SIMD tiers.
 pub mod target_spec;
 /// Pure-Rust `.wasm` / `.wat` `SIMD128` encoder and validator.
@@ -46,16 +50,25 @@ pub use jit::{
     CompiledJitKernel, JitCompiledModule, JitEngine, JitExecOutcome, JitExecutionPort,
     JitKernelBridge, JitKernelKind, JitReduceOp, PureRustWasmJitBackend, RuntimeSymbol,
 };
-pub use llvm_ir::{format_extern_sexp_abi_call, translate_mlir_to_llvm_ir};
+pub use line_corr::{
+    LineCorrelationMap, MlirSourceLoc, OutputLineCursor, OutputLineRange, last_written_line_1based,
+    next_output_line_1based, record_line_correlation, shift_line_correlations,
+};
+pub use llvm_ir::{
+    format_extern_sexp_abi_call, translate_mlir_to_llvm_ir, translate_mlir_to_llvm_ir_correlated,
+};
 pub use mlir::{
     ElementalKernelOp, MlirBlock, MlirElemTy, MlirFunc, MlirInst, MlirModule, MlirOp, MlirType,
-    MlirVal, lower_rir_to_mlir, print_mlir, run_mlir_passes, sanitize_ident,
-    verify_balanced_refcounts,
+    MlirVal, lower_rir_to_mlir, lower_rir_to_mlir_with_sources, print_mlir, print_mlir_correlated,
+    run_mlir_passes, sanitize_ident, verify_balanced_refcounts,
 };
 pub use msvc::{
     MsvcProbePort, MsvcSdkLayout, OsMsvcProbe, PeLinkerKind, ResolvedWindowsToolchain, SdkVersion,
     WindowsCompilerKind, detect_companion_linker, discover_sdk_layout, discover_vs_install_roots,
     parse_vswhere_json, pe_raw_link_flags, resolve_windows_toolchain,
+};
+pub use native_asm_preview::{
+    NativeAsmArch, emit_aarch64_asm_preview, emit_native_asm_preview, emit_x86_64_asm_preview,
 };
 pub use target_spec::{
     BinaryObjectFormat, CallingConvAbi, CrtLinkage, HostCpuCapabilities, MsvcArch, SimdIsaTier,
@@ -68,7 +81,7 @@ pub use wasm_emit::{
     decode_sleb128_i32, decode_sleb128_i64, decode_uleb128_u32, decode_uleb128_u64,
     emit_shared_memory_simd_kernel_wasm, encode_instr, encode_sleb128_i32, encode_sleb128_i64,
     encode_uleb128_u32, encode_uleb128_u64, encode_wasm_module, format_instr_wat, print_wat_module,
-    validate_wasm_binary_header, validate_wasm_module,
+    print_wat_module_correlated, validate_wasm_binary_header, validate_wasm_module,
 };
 pub use wasm_lower::{lower_mlir_to_wasm, lower_mlir_to_wasm_with_bundle, mlir_type_to_wasm};
 pub use wasm_toolchain::{

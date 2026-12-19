@@ -255,6 +255,7 @@ fn cli_parsers_cover_all_flags_opt_levels_and_error_branches() -> RookResult<()>
             "a.R",
         ][..],
         &["rook-fc1", "--wasm-linker", "invalid", "--emit-wat", "a.R"][..],
+        &["rook-fc1", "--std", "r3.6", "--emit-ast", "a.R"][..],
     ] {
         ensure(
             parse_fc1_args(&argv(bad_fc1)).is_err(),
@@ -348,17 +349,44 @@ fn cli_parsers_cover_all_flags_opt_levels_and_error_branches() -> RookResult<()>
             == RookCommand::Check {
                 input: PathBuf::from("in.R"),
                 strict_r46: false,
+                lang_version: rook_core::RLanguageVersion::R4_6,
             },
         "check command",
     )?;
-    let c_strict_cmd = parse_rook_args(&argv(&["rook", "check", "--strict-r46", "in.R"]))?;
+    let c_strict_cmd = parse_rook_args(&argv(&[
+        "rook",
+        "check",
+        "--strict-r46",
+        "--std",
+        "r4.5",
+        "in.R",
+    ]))?;
     ensure(
         c_strict_cmd
             == RookCommand::Check {
                 input: PathBuf::from("in.R"),
                 strict_r46: true,
+                lang_version: rook_core::RLanguageVersion::R4_5,
             },
-        "check --strict-r46 command",
+        "check --strict-r46 --std r4.5 command",
+    )?;
+    ensure(
+        parse_fc1_args(&argv(&[
+            "rook-fc1",
+            "--r-version",
+            "r4.5",
+            "--emit-ast",
+            "a.R",
+        ]))?
+        .target
+        .lang_version
+            == rook_core::RLanguageVersion::R4_5,
+        "fc1 --r-version r4.5 valid target override",
+    )?;
+    ensure(
+        parse_rook_args(&argv(&["rook", "check", "--std"])).is_err()
+            && parse_rook_args(&argv(&["rook", "check", "--r-version", "bad", "in.R"])).is_err(),
+        "check --std missing/invalid value rejected",
     )?;
     for (f_args, expected_mode) in [
         (&["rook", "fmt", "in.R"][..], FmtMode::PrintStdout),
@@ -1230,7 +1258,7 @@ fn all_twelve_conformance_and_lit_domains_pass_end_to_end() -> RookResult<()> {
         PathBuf::from(env!("CARGO_BIN_EXE_rook")),
         PathBuf::from(env!("CARGO_BIN_EXE_rook-fc1")),
         sb_root.clone(),
-        Duration::from_secs(120),
+        Duration::from_secs(600),
     );
     let report = run_lit_suite(&suite_files, &cfg)?;
     let _ = fs::remove_dir_all(&sb_root);

@@ -20,7 +20,8 @@ pub mod scalars;
 pub mod typestate;
 
 pub use domains::{
-    EncodingTag, EpochDays, EpochSeconds, ProbScale, Probability, TailSide, TimeUnit, TimeZoneId,
+    EncodingTag, EpochDays, EpochSeconds, ProbScale, Probability, RLanguageVersion, TailSide,
+    TimeUnit, TimeZoneId,
 };
 pub use ids::{
     ActiveBindingId, AltRepClassId, AltRepInstanceId, ArgId, BindingId, BlockId, BreakpointId,
