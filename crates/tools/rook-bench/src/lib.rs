@@ -22,8 +22,10 @@ pub mod markdown;
 pub mod pgo;
 /// Hexagonal filesystem, subprocess, monotonic clock, and `PATH` discovery ports.
 pub mod ports;
-/// Hybrid self-contained + optional GNU R `4.x` per-target release benchmark runner & `JSON` codec.
+/// Hybrid self-contained + optional GNU R `4.x` per-target release benchmark runner.
 pub mod release;
+/// Strongly-typed `JSON` wire codec for per-target release benchmark reports.
+pub mod release_codec;
 /// Cross-platform 5-target release Markdown matrix & `GitHub` Release body generator.
 pub mod release_markdown;
 /// Strongly typed benchmark domain primitives and measurement records.
@@ -490,9 +492,7 @@ pub fn run_benchmark_suite(
 /// * `default_root` - Default workspace root when omitted on the CLI.
 /// * `llvm_driver` - Toolchain backend used by `run-all` and `release-run` `-O3` audits.
 /// * `env` - [`ToolDiscoveryEnv`] used for binary lookup.
-/// * `fs` - [`BenchFsPort`] filesystem implementation.
-/// * `runner` - [`BenchProcessPort`] subprocess implementation.
-/// * `clock` - [`BenchClockPort`] monotonic microsecond clock implementation.
+/// * `ports` - `(fs, runner, clock)` filesystem, subprocess, and monotonic clock implementations.
 ///
 /// # Returns
 /// Formatted summary text for the completed subcommand.
@@ -504,10 +504,9 @@ pub fn run_bench_cli_with_all_ports(
     default_root: &Path,
     llvm_driver: &dyn LlvmToolDriver,
     env: &ToolDiscoveryEnv,
-    fs: &dyn BenchFsPort,
-    runner: &dyn BenchProcessPort,
-    clock: &dyn BenchClockPort,
+    ports: (&dyn BenchFsPort, &dyn BenchProcessPort, &dyn BenchClockPort),
 ) -> RookResult<String> {
+    let (fs, runner, clock) = ports;
     match parse_bench_cli(args, default_root)? {
         BenchSubcommand::RunAll { workspace_root } => {
             let summary = run_benchmark_suite(&workspace_root, llvm_driver)?;
@@ -597,7 +596,7 @@ pub fn run_bench_cli_with_ports(
     runner: &dyn BenchProcessPort,
 ) -> RookResult<String> {
     let clock = StdBenchClock::default();
-    run_bench_cli_with_all_ports(args, default_root, llvm_driver, env, fs, runner, &clock)
+    run_bench_cli_with_all_ports(args, default_root, llvm_driver, env, (fs, runner, &clock))
 }
 
 /// Parses CLI arguments (`run-all` or `compare`) and executes against host OS ports.

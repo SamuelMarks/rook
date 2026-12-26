@@ -520,7 +520,6 @@ struct InlineDocSummary {
 ///
 /// # Errors
 /// Returns [`RookError`] on any manifest, `NAMESPACE`, undefined symbol, `--strict-r46`, doc coverage, example, or test failure.
-#[allow(clippy::too_many_lines)]
 fn execute_pkg_check(
     pkg_dir: &Path,
     strict_r46: bool,
@@ -549,58 +548,7 @@ fn execute_pkg_check(
         collect_declared_sema_imports(&mut session, manifest, &archive.namespace_spec)
             .map(|imp| (rs, imp))
     })?;
-    let import_refs: Vec<(&str, Vec<&str>)> = sema_imports
-        .iter()
-        .map(|(p, syms)| (p.as_str(), syms.iter().map(String::as_str).collect()))
-        .collect();
-    let import_slices: Vec<(&str, &[&str])> = import_refs
-        .iter()
-        .map(|(p, v)| (*p, v.as_slice()))
-        .collect();
-
-    if strict_r46 {
-        for (_rel, src) in &r_sources {
-            let mut interner = SymbolInterner::new();
-            parse_source(FileId::MIN, src, &mut interner)
-                .and_then(|ast| resolve_ast_with_imports(ast, &mut interner, &import_slices))
-                .and_then(|sema| {
-                    check_r46_best_practices(&sema, &interner)
-                        .into_iter()
-                        .next()
-                        .map_or(Ok(()), |lint| Err(lint.into_rook_error()))
-                })?;
-        }
-    }
-
-    let combined_r = r_sources
-        .iter()
-        .map(|(_, s)| s.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let mut interner = SymbolInterner::new();
-    let fn_formals = parse_source(FileId::MIN, &combined_r, &mut interner)
-        .and_then(|comb_ast| lower_ast_module(&comb_ast, &interner).map(|stmts| (comb_ast, stmts)))
-        .and_then(|(comb_ast, lowered_stmts)| {
-            let (mut defined_pkg_syms, formals) =
-                collect_top_level_defs_and_formals(&lowered_stmts);
-            for (ds_name, _) in &archive.lazy_datasets {
-                defined_pkg_syms.insert(ds_name.clone());
-            }
-            for exp in &archive.namespace_spec.exports {
-                if !defined_pkg_syms.contains(exp) {
-                    return Err(RookError::NamespaceExportMissing {
-                        package: manifest.package.clone(),
-                        symbol: exp.clone(),
-                    });
-                }
-            }
-            resolve_ast_with_imports(comb_ast, &mut interner, &import_slices)
-                .map(|sema| (sema, defined_pkg_syms, formals))
-        })
-        .and_then(|(comb_sema, defined_pkg_syms, formals)| {
-            verify_no_undefined_globals_in_functions(&comb_sema, &interner, &defined_pkg_syms)
-                .map(|()| formals)
-        })?;
+    let fn_formals = verify_pkg_sema_and_exports(&archive, &r_sources, &sema_imports, strict_r46)?;
 
     let temp_lib = session.vm.io_host.vfs.temp_dir(true);
     let temp_lib_path = PathBuf::from(&temp_lib).join("pkg_check_lib");
@@ -646,6 +594,79 @@ fn execute_pkg_check(
         test_count
     )
     .map_err(RookError::from)
+}
+
+/// Runs `--strict-r46` checks, export completeness, and undefined-global analysis over `r_sources`.
+///
+/// # Arguments
+/// * `archive` - Built [`rook_eval::RookPkgArchive`].
+/// * `r_sources` - Ordered `(rel_path, source_text)` pairs under `R/`.
+/// * `sema_imports` - Declared `(pkg_name, exported_symbols)` import list.
+/// * `strict_r46` - Whether to enforce R 4.6 best-practice lints.
+///
+/// # Returns
+/// Map from top-level function name to its ordered formal parameter names.
+///
+/// # Errors
+/// Propagates parse, `--strict-r46`, missing export, or undefined-global [`RookError`]s.
+fn verify_pkg_sema_and_exports(
+    archive: &rook_eval::RookPkgArchive,
+    r_sources: &[(String, String)],
+    sema_imports: &[(String, Vec<String>)],
+    strict_r46: bool,
+) -> RookResult<BTreeMap<String, Vec<String>>> {
+    let import_refs: Vec<(&str, Vec<&str>)> = sema_imports
+        .iter()
+        .map(|(p, syms)| (p.as_str(), syms.iter().map(String::as_str).collect()))
+        .collect();
+    let import_slices: Vec<(&str, &[&str])> = import_refs
+        .iter()
+        .map(|(p, v)| (*p, v.as_slice()))
+        .collect();
+
+    if strict_r46 {
+        for (_rel, src) in r_sources {
+            let mut interner = SymbolInterner::new();
+            parse_source(FileId::MIN, src, &mut interner)
+                .and_then(|ast| resolve_ast_with_imports(ast, &mut interner, &import_slices))
+                .and_then(|sema| {
+                    check_r46_best_practices(&sema, &interner)
+                        .into_iter()
+                        .next()
+                        .map_or(Ok(()), |lint| Err(lint.into_rook_error()))
+                })?;
+        }
+    }
+
+    let combined_r = r_sources
+        .iter()
+        .map(|(_, s)| s.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut interner = SymbolInterner::new();
+    parse_source(FileId::MIN, &combined_r, &mut interner)
+        .and_then(|comb_ast| lower_ast_module(&comb_ast, &interner).map(|stmts| (comb_ast, stmts)))
+        .and_then(|(comb_ast, lowered_stmts)| {
+            let (mut defined_pkg_syms, formals) =
+                collect_top_level_defs_and_formals(&lowered_stmts);
+            for (ds_name, _) in &archive.lazy_datasets {
+                defined_pkg_syms.insert(ds_name.clone());
+            }
+            for exp in &archive.namespace_spec.exports {
+                if !defined_pkg_syms.contains(exp) {
+                    return Err(RookError::NamespaceExportMissing {
+                        package: archive.manifest.package.clone(),
+                        symbol: exp.clone(),
+                    });
+                }
+            }
+            resolve_ast_with_imports(comb_ast, &mut interner, &import_slices)
+                .map(|sema| (sema, defined_pkg_syms, formals))
+        })
+        .and_then(|(comb_sema, defined_pkg_syms, formals)| {
+            verify_no_undefined_globals_in_functions(&comb_sema, &interner, &defined_pkg_syms)
+                .map(|()| formals)
+        })
 }
 
 /// Registers `--lib <dir>` and `<pkg_dir>/..` in `session`'s `.libPaths()`.

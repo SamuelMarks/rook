@@ -131,10 +131,10 @@ pub fn check_r46_best_practices(
                 }
             }
             ExprKind::Assign { op, lhs, rhs } => {
-                check_assign_tf(sema, interner, *op, *lhs, *rhs, node.span, &mut out);
+                check_assign_tf(sema, interner, (*op, *lhs, *rhs), node.span, &mut out);
             }
             ExprKind::Binary { op, lhs, rhs } => {
-                check_binary_r46(sema, interner, *op, *lhs, *rhs, node.span, &mut out);
+                check_binary_r46(sema, interner, (*op, *lhs, *rhs), node.span, &mut out);
             }
             ExprKind::If { cond, .. } | ExprKind::While { cond, .. } => {
                 check_scalar_guard(sema, *cond, node.span, &mut out);
@@ -237,20 +237,17 @@ pub fn enforce_strict_r46_for_version(
 /// # Arguments
 /// * `sema` - Resolved [`SemaModule`].
 /// * `interner` - [`SymbolInterner`].
-/// * `op` - [`AssignOp`].
-/// * `lhs` - Left operand [`ExprId`].
-/// * `rhs` - Right operand [`ExprId`].
+/// * `assign` - `(op, lhs, rhs)` assignment operator and operand [`ExprId`]s.
 /// * `span` - Assignment [`Span`].
 /// * `out` - Diagnostic accumulator.
 fn check_assign_tf(
     sema: &SemaModule,
     interner: &SymbolInterner,
-    op: AssignOp,
-    lhs: ExprId,
-    rhs: ExprId,
+    assign: (AssignOp, ExprId, ExprId),
     span: Span,
     out: &mut Vec<R46LintDiagnostic>,
 ) {
+    let (op, lhs, rhs) = assign;
     let target = if op.is_rightward() { rhs } else { lhs };
     if let Some(ExprKind::Ident { sym, .. }) = sema
         .ast
@@ -275,20 +272,17 @@ fn check_assign_tf(
 /// # Arguments
 /// * `sema` - Resolved [`SemaModule`].
 /// * `interner` - [`SymbolInterner`].
-/// * `op` - [`BinaryOp`].
-/// * `lhs` - Left operand [`ExprId`].
-/// * `rhs` - Right operand [`ExprId`].
+/// * `bin` - `(op, lhs, rhs)` binary operator and operand [`ExprId`]s.
 /// * `span` - Binary expression [`Span`].
 /// * `out` - Diagnostic accumulator.
 fn check_binary_r46(
     sema: &SemaModule,
     interner: &SymbolInterner,
-    op: BinaryOp,
-    lhs: ExprId,
-    rhs: ExprId,
+    bin: (BinaryOp, ExprId, ExprId),
     span: Span,
     out: &mut Vec<R46LintDiagnostic>,
 ) {
+    let (op, lhs, rhs) = bin;
     if op == BinaryOp::Seq && is_literal_one(sema, lhs) {
         if let Some(ExprKind::Call { callee, .. }) = sema
             .ast

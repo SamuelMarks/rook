@@ -9,13 +9,16 @@ readme = "../../README.md"
 repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "Clean-room R runtime library (flang-rt equivalent) with #[repr(C)] Sexp/VecHeader, COW refcounting, cycle collector, NA_real_ kernels, unwind-safe conditions, S3/S4, and BLAS/LAPACK."
+description = "Clean-room R runtime library facade re-exporting rook-rt-{core,linalg,stats,text,io,graphics,ffi}."
 
 [dependencies]
-regex.workspace = true
-rook-core.workspace = true
-rook-error.workspace = true
-rook-source.workspace = true
+rook-rt-core.workspace = true
+rook-rt-ffi.workspace = true
+rook-rt-graphics.workspace = true
+rook-rt-io.workspace = true
+rook-rt-linalg.workspace = true
+rook-rt-stats.workspace = true
+rook-rt-text.workspace = true
 
 [lints]
 workspace = true

@@ -530,56 +530,25 @@ impl AsmFuncEmitter<'_> {
     ///
     /// # Returns
     /// `true` if `inst` is `MlirOp::FuncReturn`.
-    #[allow(clippy::too_many_lines)]
+    /// Emits assembly for a single [`MlirInst`].
+    ///
+    /// # Arguments
+    /// * `inst` - Source [`MlirInst`].
+    /// * `yield_vals` - Destination [`MlirVal`]s for `scf.yield` / `scf.condition`.
+    /// * `cond_off` - Stack offset holding the `scf.condition` predicate.
+    ///
+    /// # Returns
+    /// `true` if `inst` is `MlirOp::FuncReturn`.
     fn emit_inst(&mut self, inst: &MlirInst, yield_vals: &[MlirVal], cond_off: u32) -> bool {
         let res_v = inst.result.map(|(v, _)| v);
         let res_ty = inst.result.map_or(MlirType::Index, |(_, ty)| ty);
         match &inst.op {
-            MlirOp::ArithConstant { literal } => {
-                let imm = parse_asm_imm64(literal);
-                match self.arch {
-                    NativeAsmArch::X86_64 => {
-                        let _ = writeln!(self.out, "\tmovabsq\t${imm}, %rax");
-                    }
-                    NativeAsmArch::Aarch64 => {
-                        let lo = imm & 0xFFFF;
-                        let _ = writeln!(self.out, "\tmovz\tx9, #{lo}");
-                        for shift in [16_u32, 32, 48] {
-                            let chunk = (imm.wrapping_shr(shift)) & 0xFFFF;
-                            if chunk != 0 {
-                                let _ = writeln!(self.out, "\tmovk\tx9, #{chunk}, lsl #{shift}");
-                            }
-                        }
-                    }
-                }
-                self.emit_store_gpr_opt(res_v, "%rax", "x9");
-            }
+            MlirOp::ArithConstant { literal } => self.emit_arith_constant(literal, res_v),
             MlirOp::MemRefAlloc { len, elem, no_na } => {
-                let elem_code: u32 = match elem {
-                    MlirElemTy::I1 => 1,
-                    MlirElemTy::I8 => 2,
-                    MlirElemTy::I32 => 3,
-                    MlirElemTy::I64 => 4,
-                    MlirElemTy::F64 => 5,
-                };
-                let na_bit = u32::from(*no_na);
-                self.emit_load_gpr(*len, "%rdi", "x0");
-                match self.arch {
-                    NativeAsmArch::X86_64 => {
-                        let _ = writeln!(self.out, "\tmovl\t${elem_code}, %esi");
-                        let _ = writeln!(self.out, "\tmovl\t${na_bit}, %edx");
-                    }
-                    NativeAsmArch::Aarch64 => {
-                        let _ = writeln!(self.out, "\tmov\tw1, #{elem_code}");
-                        let _ = writeln!(self.out, "\tmov\tw2, #{na_bit}");
-                    }
-                }
-                self.emit_call_sym("rook_rt_alloc_vec");
-                self.emit_store_gpr_opt(res_v, "%rax", "x0");
+                self.emit_memref_alloc(*len, *elem, *no_na, res_v);
             }
             MlirOp::LinalgFill { dst, .. } => {
-                self.emit_load_gpr(*dst, "%rdi", "x0");
-                self.emit_call_sym("rook_rt_fill_zero");
+                self.emit_unary_rt_sym(*dst, "rook_rt_fill_zero", None);
             }
             MlirOp::LinalgGeneric1D {
                 kernel,
@@ -588,8 +557,13 @@ impl AsmFuncEmitter<'_> {
                 output,
                 ..
             } => {
-                let is_f64 = *elem == MlirElemTy::F64;
-                self.emit_vector_kernel_loop(*kernel, is_f64, inputs, *output, res_v);
+                self.emit_vector_kernel_loop(
+                    *kernel,
+                    *elem == MlirElemTy::F64,
+                    inputs,
+                    *output,
+                    res_v,
+                );
             }
             MlirOp::SimdElementalLoop {
                 kernel,
@@ -614,64 +588,26 @@ impl AsmFuncEmitter<'_> {
                 self.emit_store_gpr_opt(res_v, "%rax", "x0");
             }
             MlirOp::MemRefDim { buffer } => {
-                self.emit_load_gpr(*buffer, "%rdi", "x0");
-                self.emit_call_sym("rook_rt_buf_len");
-                self.emit_store_gpr_opt(res_v, "%rax", "x0");
+                self.emit_unary_rt_sym(*buffer, "rook_rt_buf_len", res_v);
             }
-            MlirOp::MemRefLoad { buffer, index } => {
-                self.emit_load_gpr(*buffer, "%r10", "x9");
-                self.emit_load_gpr(*index, "%r11", "x10");
-                match self.arch {
-                    NativeAsmArch::X86_64 => {
-                        let _ = writeln!(self.out, "\tmovq\t-8(%r10,%r11,8), %rax");
-                    }
-                    NativeAsmArch::Aarch64 => {
-                        let _ = writeln!(self.out, "\tsub\tx10, x10, #1");
-                        let _ = writeln!(self.out, "\tldr\tx9, [x9, x10, lsl #3]");
-                    }
-                }
-                self.emit_store_gpr_opt(res_v, "%rax", "x9");
-            }
+            MlirOp::MemRefLoad { buffer, index } => self.emit_memref_load(*buffer, *index, res_v),
             MlirOp::MemRefStore {
                 value,
                 buffer,
                 index,
-            } => {
-                self.emit_load_gpr(*buffer, "%r10", "x9");
-                self.emit_load_gpr(*index, "%r11", "x10");
-                self.emit_load_gpr(*value, "%rax", "x11");
-                match self.arch {
-                    NativeAsmArch::X86_64 => {
-                        let _ = writeln!(self.out, "\tmovq\t%rax, -8(%r10,%r11,8)");
-                    }
-                    NativeAsmArch::Aarch64 => {
-                        let _ = writeln!(self.out, "\tsub\tx10, x10, #1");
-                        let _ = writeln!(self.out, "\tstr\tx11, [x9, x10, lsl #3]");
-                    }
-                }
-            }
+            } => self.emit_memref_store(*value, *buffer, *index),
             MlirOp::ArithBinary { mnemonic, lhs, rhs } => {
                 self.emit_arith_binary(mnemonic, *lhs, *rhs, res_ty, res_v);
             }
             MlirOp::UnaryIntrinsic { mnemonic, input } => {
                 self.emit_unary_intrinsic(mnemonic, *input, res_v);
             }
-            MlirOp::Retain { value } => {
-                self.emit_load_gpr(*value, "%rdi", "x0");
-                self.emit_call_sym("rook_rt_retain");
-            }
-            MlirOp::Release { value } => {
-                self.emit_load_gpr(*value, "%rdi", "x0");
-                self.emit_call_sym("rook_rt_release");
-            }
+            MlirOp::Retain { value } => self.emit_unary_rt_sym(*value, "rook_rt_retain", None),
+            MlirOp::Release { value } => self.emit_unary_rt_sym(*value, "rook_rt_release", None),
             MlirOp::EnsureUnique { input } => {
-                self.emit_load_gpr(*input, "%rdi", "x0");
-                self.emit_call_sym("rook_rt_ensure_unique");
-                self.emit_store_gpr_opt(res_v, "%rax", "x0");
+                self.emit_unary_rt_sym(*input, "rook_rt_ensure_unique", res_v);
             }
-            MlirOp::RuntimeCall { callee, args } => {
-                self.emit_runtime_call(callee, args, res_v);
-            }
+            MlirOp::RuntimeCall { callee, args } => self.emit_runtime_call(callee, args, res_v),
             MlirOp::ScfIf {
                 cond,
                 then_body,
@@ -683,33 +619,15 @@ impl AsmFuncEmitter<'_> {
                 upper,
                 iter_args,
                 body,
-            } => self.emit_scf_for(*iv, *lower, *upper, iter_args, body, res_v, cond_off),
+            } => self.emit_scf_for((*iv, *lower, *upper), iter_args, body, res_v, cond_off),
             MlirOp::ScfWhile {
                 init_args,
                 cond_block,
                 body_block,
             } => self.emit_scf_while(init_args, cond_block, body_block, res_v, cond_off),
-            MlirOp::ScfYield { values } => {
-                for (&yv, &dst_v) in values.iter().zip(yield_vals.iter()) {
-                    self.emit_load_gpr(yv, "%rax", "x9");
-                    self.emit_store_gpr_opt(Some(dst_v), "%rax", "x9");
-                }
-            }
+            MlirOp::ScfYield { values } => self.emit_scf_yield_vals(values, yield_vals),
             MlirOp::ScfCondition { cond, args } => {
-                self.emit_load_gpr(*cond, "%rax", "x9");
-                let cslot = self.mem_slot(cond_off);
-                match self.arch {
-                    NativeAsmArch::X86_64 => {
-                        let _ = writeln!(self.out, "\tmovq\t%rax, {cslot}");
-                    }
-                    NativeAsmArch::Aarch64 => {
-                        let _ = writeln!(self.out, "\tstr\tx9, {cslot}");
-                    }
-                }
-                for (&av, &dst_v) in args.iter().zip(yield_vals.iter()) {
-                    self.emit_load_gpr(av, "%rax", "x9");
-                    self.emit_store_gpr_opt(Some(dst_v), "%rax", "x9");
-                }
+                self.emit_scf_condition(*cond, args, yield_vals, cond_off);
             }
             MlirOp::FuncReturn { value } => {
                 self.emit_func_return(*value);
@@ -717,6 +635,161 @@ impl AsmFuncEmitter<'_> {
             }
         }
         false
+    }
+
+    /// Loads one GPR argument into `%rdi`/`x0`, calls `sym`, and stores `%rax`/`x0` if `res_v` is `Some`.
+    ///
+    /// # Arguments
+    /// * `arg` - First GPR operand [`MlirVal`].
+    /// * `sym` - External C runtime symbol name.
+    /// * `res_v` - Optional destination [`MlirVal`].
+    fn emit_unary_rt_sym(&mut self, arg: MlirVal, sym: &str, res_v: Option<MlirVal>) {
+        self.emit_load_gpr(arg, "%rdi", "x0");
+        self.emit_call_sym(sym);
+        self.emit_store_gpr_opt(res_v, "%rax", "x0");
+    }
+
+    /// Copies `scf.yield` values into enclosing region `yield_vals` slots.
+    ///
+    /// # Arguments
+    /// * `values` - Yielded [`MlirVal`]s.
+    /// * `yield_vals` - Destination region [`MlirVal`]s.
+    fn emit_scf_yield_vals(&mut self, values: &[MlirVal], yield_vals: &[MlirVal]) {
+        for (&yv, &dst_v) in values.iter().zip(yield_vals.iter()) {
+            self.emit_load_gpr(yv, "%rax", "x9");
+            self.emit_store_gpr_opt(Some(dst_v), "%rax", "x9");
+        }
+    }
+
+    /// Stores the `scf.condition` predicate at `cond_off` and forwards `args` into `yield_vals`.
+    ///
+    /// # Arguments
+    /// * `cond` - Condition [`MlirVal`].
+    /// * `args` - Loop-carried [`MlirVal`]s.
+    /// * `yield_vals` - Destination loop-parameter [`MlirVal`]s.
+    /// * `cond_off` - Stack offset holding the `scf.condition` predicate.
+    fn emit_scf_condition(
+        &mut self,
+        cond: MlirVal,
+        args: &[MlirVal],
+        yield_vals: &[MlirVal],
+        cond_off: u32,
+    ) {
+        self.emit_load_gpr(cond, "%rax", "x9");
+        let cslot = self.mem_slot(cond_off);
+        match self.arch {
+            NativeAsmArch::X86_64 => {
+                let _ = writeln!(self.out, "\tmovq\t%rax, {cslot}");
+            }
+            NativeAsmArch::Aarch64 => {
+                let _ = writeln!(self.out, "\tstr\tx9, {cslot}");
+            }
+        }
+        self.emit_scf_yield_vals(args, yield_vals);
+    }
+
+    /// Emits `MlirOp::ArithConstant` immediate materialization.
+    ///
+    /// # Arguments
+    /// * `literal` - Immediate literal token.
+    /// * `res_v` - Optional result [`MlirVal`].
+    fn emit_arith_constant(&mut self, literal: &str, res_v: Option<MlirVal>) {
+        let imm = parse_asm_imm64(literal);
+        match self.arch {
+            NativeAsmArch::X86_64 => {
+                let _ = writeln!(self.out, "\tmovabsq\t${imm}, %rax");
+            }
+            NativeAsmArch::Aarch64 => {
+                let lo = imm & 0xFFFF;
+                let _ = writeln!(self.out, "\tmovz\tx9, #{lo}");
+                for shift in [16_u32, 32, 48] {
+                    let chunk = (imm.wrapping_shr(shift)) & 0xFFFF;
+                    if chunk != 0 {
+                        let _ = writeln!(self.out, "\tmovk\tx9, #{chunk}, lsl #{shift}");
+                    }
+                }
+            }
+        }
+        self.emit_store_gpr_opt(res_v, "%rax", "x9");
+    }
+
+    /// Emits `MlirOp::MemRefAlloc` calling `rook_rt_alloc_vec`.
+    ///
+    /// # Arguments
+    /// * `len` - Length [`MlirVal`].
+    /// * `elem` - Element [`MlirElemTy`].
+    /// * `no_na` - `no_na` header bit.
+    /// * `res_v` - Optional result [`MlirVal`].
+    fn emit_memref_alloc(
+        &mut self,
+        len: MlirVal,
+        elem: MlirElemTy,
+        no_na: bool,
+        res_v: Option<MlirVal>,
+    ) {
+        let elem_code: u32 = match elem {
+            MlirElemTy::I1 => 1,
+            MlirElemTy::I8 => 2,
+            MlirElemTy::I32 => 3,
+            MlirElemTy::I64 => 4,
+            MlirElemTy::F64 => 5,
+        };
+        let na_bit = u32::from(no_na);
+        self.emit_load_gpr(len, "%rdi", "x0");
+        match self.arch {
+            NativeAsmArch::X86_64 => {
+                let _ = writeln!(self.out, "\tmovl\t${elem_code}, %esi");
+                let _ = writeln!(self.out, "\tmovl\t${na_bit}, %edx");
+            }
+            NativeAsmArch::Aarch64 => {
+                let _ = writeln!(self.out, "\tmov\tw1, #{elem_code}");
+                let _ = writeln!(self.out, "\tmov\tw2, #{na_bit}");
+            }
+        }
+        self.emit_call_sym("rook_rt_alloc_vec");
+        self.emit_store_gpr_opt(res_v, "%rax", "x0");
+    }
+
+    /// Emits 1-based indexed `MlirOp::MemRefLoad`.
+    ///
+    /// # Arguments
+    /// * `buffer` - Base buffer [`MlirVal`].
+    /// * `index` - 1-based index [`MlirVal`].
+    /// * `res_v` - Optional result [`MlirVal`].
+    fn emit_memref_load(&mut self, buffer: MlirVal, index: MlirVal, res_v: Option<MlirVal>) {
+        self.emit_load_gpr(buffer, "%r10", "x9");
+        self.emit_load_gpr(index, "%r11", "x10");
+        match self.arch {
+            NativeAsmArch::X86_64 => {
+                let _ = writeln!(self.out, "\tmovq\t-8(%r10,%r11,8), %rax");
+            }
+            NativeAsmArch::Aarch64 => {
+                let _ = writeln!(self.out, "\tsub\tx10, x10, #1");
+                let _ = writeln!(self.out, "\tldr\tx9, [x9, x10, lsl #3]");
+            }
+        }
+        self.emit_store_gpr_opt(res_v, "%rax", "x9");
+    }
+
+    /// Emits 1-based indexed `MlirOp::MemRefStore`.
+    ///
+    /// # Arguments
+    /// * `value` - Stored [`MlirVal`].
+    /// * `buffer` - Target buffer [`MlirVal`].
+    /// * `index` - 1-based index [`MlirVal`].
+    fn emit_memref_store(&mut self, value: MlirVal, buffer: MlirVal, index: MlirVal) {
+        self.emit_load_gpr(buffer, "%r10", "x9");
+        self.emit_load_gpr(index, "%r11", "x10");
+        self.emit_load_gpr(value, "%rax", "x11");
+        match self.arch {
+            NativeAsmArch::X86_64 => {
+                let _ = writeln!(self.out, "\tmovq\t%rax, -8(%r10,%r11,8)");
+            }
+            NativeAsmArch::Aarch64 => {
+                let _ = writeln!(self.out, "\tsub\tx10, x10, #1");
+                let _ = writeln!(self.out, "\tstr\tx11, [x9, x10, lsl #3]");
+            }
+        }
     }
 
     /// Emits an AVX2/FMA (`x86_64`) or NEON (`AArch64`) hardware vector loop for `kernel`.
@@ -1112,24 +1185,23 @@ impl AsmFuncEmitter<'_> {
     /// Emits structured counted loop assembly for `MlirOp::ScfFor`.
     ///
     /// # Arguments
-    /// * `iv` - Induction variable [`MlirVal`].
-    /// * `lower` - Lower bound [`MlirVal`].
-    /// * `upper` - Upper bound [`MlirVal`].
+    /// Emits structured counted loop assembly for `MlirOp::ScfFor`.
+    ///
+    /// # Arguments
+    /// * `bounds` - `(iv, lower, upper)` induction variable and inclusive range [`MlirVal`]s.
     /// * `iter_args` - `(param_val, init_val, ty)` triples.
     /// * `body` - Loop body [`MlirBlock`].
     /// * `res_v` - Optional result [`MlirVal`].
     /// * `cond_off` - Scratch condition slot offset.
-    #[allow(clippy::too_many_arguments)]
     fn emit_scf_for(
         &mut self,
-        iv: MlirVal,
-        lower: MlirVal,
-        upper: MlirVal,
+        bounds: (MlirVal, MlirVal, MlirVal),
         iter_args: &[(MlirVal, MlirVal, MlirType)],
         body: &MlirBlock,
         res_v: Option<MlirVal>,
         cond_off: u32,
     ) {
+        let (iv, lower, upper) = bounds;
         let lid = self.fresh_label();
         self.emit_load_gpr(lower, "%rax", "x9");
         self.emit_store_gpr_opt(Some(iv), "%rax", "x9");

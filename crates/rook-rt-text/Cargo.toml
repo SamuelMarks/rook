@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+[package]
+name = "rook-rt-text"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+readme = "../../README.md"
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Clean-room R 4.6 character encoding, UCA collation, string kernels, radix/hash indexing, regex engine, and base primitives."
+
+[dependencies]
+regex.workspace = true
+rook-core.workspace = true
+rook-error.workspace = true
+rook-rt-core.workspace = true
+rook-source.workspace = true
+
+[lints]
+workspace = true

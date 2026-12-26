@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+[package]
+name = "rook-rt-io"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+readme = "../../README.md"
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Clean-room R runtime compression codecs, hexagonal host I/O ports, generational connections, CSV/TSV tabular codecs, and RDS/RData serialization."
+
+[dependencies]
+rook-core.workspace = true
+rook-error.workspace = true
+rook-rt-core.workspace = true
+
+[lints]
+workspace = true

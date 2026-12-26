@@ -188,7 +188,6 @@ impl RirPrinter<'_> {
     /// # Arguments
     /// * `op` - [`RirOp`] payload.
     /// * `indent` - Indentation width for nested regions.
-    #[allow(clippy::too_many_lines)]
     fn write_op(&mut self, op: &RirOp, indent: usize) {
         match op {
             RirOp::ConstScalar(s) => self.write_const_scalar(*s),
@@ -221,9 +220,7 @@ impl RirPrinter<'_> {
                 lhs,
                 rhs,
                 checked_i32,
-            } => {
-                self.write_unboxed_arith(*a, *lhs, *rhs, *checked_i32);
-            }
+            } => self.write_unboxed_arith(*a, *lhs, *rhs, *checked_i32),
             RirOp::UnboxedUnary { op: u, input } => self.write_unboxed_unary(*u, *input),
             RirOp::UnboxedMath { op: m, input } => self.write_unboxed_math(*m, *input),
             RirOp::SlowElemental { kernel, inputs } => {
@@ -244,9 +241,7 @@ impl RirPrinter<'_> {
                 base,
                 indices,
                 value,
-            } => {
-                self.write_subset(*kind, *base, indices, Some(*value));
-            }
+            } => self.write_subset(*kind, *base, indices, Some(*value)),
             RirOp::EnvAlloc => self.out.push_str("rir.env.alloc"),
             RirOp::EnvLoad { env, sym } => self.write_env_load(*env, *sym),
             RirOp::EnvStore {
@@ -254,9 +249,7 @@ impl RirPrinter<'_> {
                 sym,
                 value,
                 is_super,
-            } => {
-                self.write_env_store(*env, *sym, *value, *is_super);
-            }
+            } => self.write_env_store(*env, *sym, *value, *is_super),
             RirOp::PromiseCreate { expr_hint, body } => {
                 self.write_promise_create(*expr_hint, *body, indent);
             }
@@ -272,24 +265,18 @@ impl RirPrinter<'_> {
                 cond,
                 then_region,
                 else_region,
-            } => {
-                self.write_scf_if(*cond, *then_region, *else_region, indent);
-            }
+            } => self.write_scf_if(*cond, *then_region, *else_region, indent),
             RirOp::ScfFor {
                 lower,
                 upper,
                 iter_args,
                 body,
-            } => {
-                self.write_scf_for(*lower, *upper, iter_args, *body, indent);
-            }
+            } => self.write_scf_for(*lower, *upper, iter_args, *body, indent),
             RirOp::ScfWhile {
                 init_args,
                 cond_region,
                 body_region,
-            } => {
-                self.write_scf_while(init_args, *cond_region, *body_region, indent);
-            }
+            } => self.write_scf_while(init_args, *cond_region, *body_region, indent),
             RirOp::Return { value } => self.write_single_val("rir.return ", *value),
             RirOp::Yield { values } => self.write_named_tuple("rir.yield ", values),
             RirOp::Condition { cond, args } => self.write_condition(*cond, args),

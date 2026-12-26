@@ -11,9 +11,9 @@ use crate::mlir::{
     MlirVal, sanitize_ident,
 };
 use crate::wasm_emit::{
-    TypedWasmModule, Validated, WasmDataSegment, WasmDefinedFunc, WasmExport, WasmExportKind,
-    WasmFuncType, WasmGlobal, WasmImport, WasmImportKind, WasmInstr, WasmMemoryLimits, WasmModule,
-    WasmValType, append_raw_simd_strip_loop, wasm_mod_err,
+    SimdStripLoopSpec, TypedWasmModule, Validated, WasmDataSegment, WasmDefinedFunc, WasmExport,
+    WasmExportKind, WasmFuncType, WasmGlobal, WasmImport, WasmImportKind, WasmInstr,
+    WasmMemoryLimits, WasmModule, WasmValType, append_raw_simd_strip_loop, wasm_mod_err,
 };
 use rook_error::RookResult;
 use std::collections::BTreeMap;
@@ -616,7 +616,6 @@ impl WasmFuncLowerer<'_> {
     ///
     /// # Returns
     /// `true` if `block` ended with an unconditional `return` or `return_call`.
-    #[allow(clippy::too_many_lines)]
     fn lower_block(
         &mut self,
         block: &MlirBlock,
@@ -680,7 +679,6 @@ impl WasmFuncLowerer<'_> {
     ///
     /// # Returns
     /// `true` if `inst` emitted an unconditional `return`.
-    #[allow(clippy::too_many_lines)]
     fn lower_single_inst_op(
         &mut self,
         inst: &MlirInst,
@@ -695,126 +693,33 @@ impl WasmFuncLowerer<'_> {
                 self.store_result(res_v);
             }
             MlirOp::MemRefAlloc { len, elem, no_na } => {
-                self.push_as_i64(*len);
-                let code: i32 = match elem {
-                    MlirElemTy::I1 => 1,
-                    MlirElemTy::I8 => 2,
-                    MlirElemTy::I32 => 3,
-                    MlirElemTy::I64 => 4,
-                    MlirElemTy::F64 => 5,
-                };
-                self.body.push(WasmInstr::I32Const(code));
-                self.body.push(WasmInstr::I32Const(i32::from(*no_na)));
-                self.body
-                    .push(WasmInstr::Call(self.reg.import_idx("rook_rt", "alloc_vec")));
-                self.store_result(res_v);
+                self.lower_memref_alloc_op(*len, *elem, *no_na, res_v);
             }
-            MlirOp::LinalgFill { dst, .. } => {
-                let (dl, _) = self.local_of(*dst);
-                self.body.push(WasmInstr::LocalGet(dl));
-                self.body
-                    .push(WasmInstr::Call(self.reg.import_idx("rook_rt", "fill_zero")));
-            }
+            MlirOp::LinalgFill { dst, .. } => self.lower_unary_rt_import("fill_zero", *dst, None),
             MlirOp::LinalgGeneric1D {
                 kernel,
                 elem,
                 inputs,
                 output,
                 ..
-            } => {
-                self.lower_simd_or_generic_loop(*kernel, *elem, inputs, *output, res_v);
-            }
+            } => self.lower_simd_or_generic_loop(*kernel, *elem, inputs, *output, res_v),
             MlirOp::SimdElementalLoop {
                 kernel,
                 vec_ty,
                 inputs,
                 output,
                 ..
-            } => {
-                let elem = match vec_ty {
-                    MlirType::Vector { elem, .. } => *elem,
-                    MlirType::I32 => MlirElemTy::I32,
-                    MlirType::Index
-                    | MlirType::I1
-                    | MlirType::I64
-                    | MlirType::F64
-                    | MlirType::MemRef1D(_)
-                    | MlirType::MemRef2D(_)
-                    | MlirType::SexpStruct
-                    | MlirType::LlvmPtr => MlirElemTy::F64,
-                };
-                self.lower_simd_or_generic_loop(*kernel, elem, inputs, *output, res_v);
-            }
-            MlirOp::LinalgMatmul { lhs, rhs } => {
-                let (ll, _) = self.local_of(*lhs);
-                let (rl, _) = self.local_of(*rhs);
-                self.body.push(WasmInstr::LocalGet(ll));
-                self.body.push(WasmInstr::LocalGet(rl));
-                self.body.push(WasmInstr::Call(
-                    self.reg.import_idx("rook_rt", "matmul_blas"),
-                ));
-                self.store_result(res_v);
-            }
-            MlirOp::MemRefDim { buffer } => {
-                let (bl, _) = self.local_of(*buffer);
-                self.body.push(WasmInstr::LocalGet(bl));
-                self.body
-                    .push(WasmInstr::Call(self.reg.import_idx("rook_rt", "buf_len")));
-                self.store_result(res_v);
-            }
+            } => self.lower_simd_elemental_op(*kernel, *vec_ty, inputs, *output, res_v),
+            MlirOp::LinalgMatmul { lhs, rhs } => self.lower_matmul_op(*lhs, *rhs, res_v),
+            MlirOp::MemRefDim { buffer } => self.lower_unary_rt_import("buf_len", *buffer, res_v),
             MlirOp::MemRefLoad { buffer, index } => {
-                self.push_memref_addr(*buffer, *index, res_wty);
-                match res_wty {
-                    WasmValType::F64 => self.body.push(WasmInstr::F64Load {
-                        align: 3,
-                        offset: 0,
-                    }),
-                    WasmValType::I64 => self.body.push(WasmInstr::I64Load {
-                        align: 3,
-                        offset: 0,
-                    }),
-                    WasmValType::V128 => self.body.push(WasmInstr::V128Load {
-                        align: 3,
-                        offset: 0,
-                    }),
-                    WasmValType::I32 | WasmValType::F32 => {
-                        self.body.push(WasmInstr::I32Load {
-                            align: 2,
-                            offset: 0,
-                        });
-                    }
-                }
-                self.store_result(res_v);
+                self.lower_memref_load(*buffer, *index, res_v, res_wty);
             }
             MlirOp::MemRefStore {
                 value,
                 buffer,
                 index,
-            } => {
-                let (vl, vty) = self.local_of(*value);
-                self.push_memref_addr(*buffer, *index, vty);
-                self.body.push(WasmInstr::LocalGet(vl));
-                match vty {
-                    WasmValType::F64 => self.body.push(WasmInstr::F64Store {
-                        align: 3,
-                        offset: 0,
-                    }),
-                    WasmValType::I64 => self.body.push(WasmInstr::I64Store {
-                        align: 3,
-                        offset: 0,
-                    }),
-                    WasmValType::V128 => self.body.push(WasmInstr::V128Store {
-                        align: 3,
-                        offset: 0,
-                    }),
-                    WasmValType::I32 | WasmValType::F32 => {
-                        self.body.push(WasmInstr::I32Store {
-                            align: 2,
-                            offset: 0,
-                        });
-                    }
-                }
-            }
+            } => self.lower_memref_store(*value, *buffer, *index),
             MlirOp::ArithBinary { mnemonic, lhs, rhs } => {
                 self.lower_arith_binary(mnemonic, *lhs, *rhs, res_wty);
                 self.store_result(res_v);
@@ -823,25 +728,10 @@ impl WasmFuncLowerer<'_> {
                 self.lower_unary(mnemonic, *input);
                 self.store_result(res_v);
             }
-            MlirOp::Retain { value } => {
-                let (vl, _) = self.local_of(*value);
-                self.body.push(WasmInstr::LocalGet(vl));
-                self.body
-                    .push(WasmInstr::Call(self.reg.import_idx("rook_rt", "retain")));
-            }
-            MlirOp::Release { value } => {
-                let (vl, _) = self.local_of(*value);
-                self.body.push(WasmInstr::LocalGet(vl));
-                self.body
-                    .push(WasmInstr::Call(self.reg.import_idx("rook_rt", "release")));
-            }
+            MlirOp::Retain { value } => self.lower_unary_rt_import("retain", *value, None),
+            MlirOp::Release { value } => self.lower_unary_rt_import("release", *value, None),
             MlirOp::EnsureUnique { input } => {
-                let (il, _) = self.local_of(*input);
-                self.body.push(WasmInstr::LocalGet(il));
-                self.body.push(WasmInstr::Call(
-                    self.reg.import_idx("rook_rt", "ensure_unique"),
-                ));
-                self.store_result(res_v);
+                self.lower_unary_rt_import("ensure_unique", *input, res_v);
             }
             MlirOp::RuntimeCall { callee, args } => {
                 self.lower_runtime_call(callee, args, res_v, res_wty);
@@ -857,47 +747,241 @@ impl WasmFuncLowerer<'_> {
                 upper,
                 iter_args,
                 body,
-            } => self.lower_scf_for(*iv, *lower, *upper, iter_args, body, res_v),
+            } => self.lower_scf_for((*iv, *lower, *upper), iter_args, body, res_v),
             MlirOp::ScfWhile {
                 init_args,
                 cond_block,
                 body_block,
             } => self.lower_scf_while(init_args, cond_block, body_block, res_v),
-            MlirOp::ScfYield { values } => {
-                for (yv, &dst_loc) in values.iter().zip(yield_locals.iter()) {
-                    let (yl, _) = self.local_of(*yv);
-                    self.body.push(WasmInstr::LocalGet(yl));
-                    self.body.push(WasmInstr::LocalSet(dst_loc));
-                }
-            }
+            MlirOp::ScfYield { values } => self.lower_scf_yield_op(values, yield_locals),
             MlirOp::ScfCondition { cond, args } => {
-                if let Some(cloc) = cond_local {
-                    let (cl, cty) = self.local_of(*cond);
-                    if cty == WasmValType::I32 {
-                        self.body.push(WasmInstr::LocalGet(cl));
-                    } else {
-                        self.body.push(WasmInstr::I32Const(0));
-                    }
-                    self.body.push(WasmInstr::LocalSet(cloc));
-                }
-                for (av, &dst_loc) in args.iter().zip(yield_locals.iter()) {
-                    let (al, _) = self.local_of(*av);
-                    self.body.push(WasmInstr::LocalGet(al));
-                    self.body.push(WasmInstr::LocalSet(dst_loc));
-                }
+                self.lower_scf_condition(*cond, args, yield_locals, cond_local);
             }
-            MlirOp::FuncReturn { value } => {
-                let (vl, vty) = self.local_of(*value);
-                if vty == self.fn_ret_ty {
-                    self.body.push(WasmInstr::LocalGet(vl));
-                } else {
-                    push_zero_for_type(self.fn_ret_ty, &mut self.body);
-                }
-                self.body.push(WasmInstr::Return);
-                return true;
-            }
+            MlirOp::FuncReturn { value } => return self.lower_func_return_op(*value),
         }
         false
+    }
+
+    /// Lowers `MlirOp::MemRefAlloc` into a `(rook_rt, alloc_vec)` WASM import call.
+    ///
+    /// # Arguments
+    /// * `len` - Length [`MlirVal`].
+    /// * `elem` - Element [`MlirElemTy`].
+    /// * `no_na` - `no_na` buffer header invariant.
+    /// * `res_v` - Optional result [`MlirVal`].
+    fn lower_memref_alloc_op(
+        &mut self,
+        len: MlirVal,
+        elem: MlirElemTy,
+        no_na: bool,
+        res_v: Option<MlirVal>,
+    ) {
+        self.push_as_i64(len);
+        let code: i32 = match elem {
+            MlirElemTy::I1 => 1,
+            MlirElemTy::I8 => 2,
+            MlirElemTy::I32 => 3,
+            MlirElemTy::I64 => 4,
+            MlirElemTy::F64 => 5,
+        };
+        self.body.push(WasmInstr::I32Const(code));
+        self.body.push(WasmInstr::I32Const(i32::from(no_na)));
+        self.body
+            .push(WasmInstr::Call(self.reg.import_idx("rook_rt", "alloc_vec")));
+        self.store_result(res_v);
+    }
+
+    /// Lowers `MlirOp::SimdElementalLoop` by extracting its element type and dispatching `lower_simd_or_generic_loop`.
+    ///
+    /// # Arguments
+    /// * `kernel` - [`ElementalKernelOp`].
+    /// * `vec_ty` - Vector or scalar [`MlirType`].
+    /// * `inputs` - Input buffer operands.
+    /// * `output` - Output buffer operand.
+    /// * `res_v` - Optional result [`MlirVal`].
+    fn lower_simd_elemental_op(
+        &mut self,
+        kernel: ElementalKernelOp,
+        vec_ty: MlirType,
+        inputs: &[MlirVal],
+        output: MlirVal,
+        res_v: Option<MlirVal>,
+    ) {
+        let elem = match vec_ty {
+            MlirType::Vector { elem, .. } => elem,
+            MlirType::I32 => MlirElemTy::I32,
+            MlirType::Index
+            | MlirType::I1
+            | MlirType::I64
+            | MlirType::F64
+            | MlirType::MemRef1D(_)
+            | MlirType::MemRef2D(_)
+            | MlirType::SexpStruct
+            | MlirType::LlvmPtr => MlirElemTy::F64,
+        };
+        self.lower_simd_or_generic_loop(kernel, elem, inputs, output, res_v);
+    }
+
+    /// Lowers `MlirOp::LinalgMatmul` into a `(rook_rt, matmul_blas)` WASM import call.
+    ///
+    /// # Arguments
+    /// * `lhs` - Left matrix [`MlirVal`].
+    /// * `rhs` - Right matrix [`MlirVal`].
+    /// * `res_v` - Optional result [`MlirVal`].
+    fn lower_matmul_op(&mut self, lhs: MlirVal, rhs: MlirVal, res_v: Option<MlirVal>) {
+        let (ll, _) = self.local_of(lhs);
+        let (rl, _) = self.local_of(rhs);
+        self.body.push(WasmInstr::LocalGet(ll));
+        self.body.push(WasmInstr::LocalGet(rl));
+        self.body.push(WasmInstr::Call(
+            self.reg.import_idx("rook_rt", "matmul_blas"),
+        ));
+        self.store_result(res_v);
+    }
+
+    /// Lowers a single-operand `("rook_rt", import_name)` call (`fill_zero`, `buf_len`, `retain`, `release`, `ensure_unique`).
+    ///
+    /// # Arguments
+    /// * `import_name` - `"rook_rt"` import function name.
+    /// * `arg` - Single [`MlirVal`] operand.
+    /// * `res_v` - Optional result [`MlirVal`].
+    fn lower_unary_rt_import(&mut self, import_name: &str, arg: MlirVal, res_v: Option<MlirVal>) {
+        let (al, _) = self.local_of(arg);
+        self.body.push(WasmInstr::LocalGet(al));
+        self.body
+            .push(WasmInstr::Call(self.reg.import_idx("rook_rt", import_name)));
+        self.store_result(res_v);
+    }
+
+    /// Lowers `MlirOp::ScfYield` into `LocalGet`/`LocalSet` pairs targeting `yield_locals`.
+    ///
+    /// # Arguments
+    /// * `values` - Yielded [`MlirVal`]s.
+    /// * `yield_locals` - Destination WASM local indices.
+    fn lower_scf_yield_op(&mut self, values: &[MlirVal], yield_locals: &[u32]) {
+        for (yv, &dst_loc) in values.iter().zip(yield_locals.iter()) {
+            let (yl, _) = self.local_of(*yv);
+            self.body.push(WasmInstr::LocalGet(yl));
+            self.body.push(WasmInstr::LocalSet(dst_loc));
+        }
+    }
+
+    /// Lowers `MlirOp::FuncReturn` and returns `true`.
+    ///
+    /// # Arguments
+    /// * `value` - Returned [`MlirVal`].
+    ///
+    /// # Returns
+    /// Always `true`.
+    fn lower_func_return_op(&mut self, value: MlirVal) -> bool {
+        let (vl, vty) = self.local_of(value);
+        if vty == self.fn_ret_ty {
+            self.body.push(WasmInstr::LocalGet(vl));
+        } else {
+            push_zero_for_type(self.fn_ret_ty, &mut self.body);
+        }
+        self.body.push(WasmInstr::Return);
+        true
+    }
+
+    /// Lowers a `MemRefLoad` operation onto `self.body`.
+    ///
+    /// # Arguments
+    /// * `buffer` - Base buffer [`MlirVal`].
+    /// * `index` - Element index [`MlirVal`].
+    /// * `res_v` - Optional destination [`MlirVal`].
+    /// * `res_wty` - Result [`WasmValType`].
+    fn lower_memref_load(
+        &mut self,
+        buffer: MlirVal,
+        index: MlirVal,
+        res_v: Option<MlirVal>,
+        res_wty: WasmValType,
+    ) {
+        self.push_memref_addr(buffer, index, res_wty);
+        match res_wty {
+            WasmValType::F64 => self.body.push(WasmInstr::F64Load {
+                align: 3,
+                offset: 0,
+            }),
+            WasmValType::I64 => self.body.push(WasmInstr::I64Load {
+                align: 3,
+                offset: 0,
+            }),
+            WasmValType::V128 => self.body.push(WasmInstr::V128Load {
+                align: 3,
+                offset: 0,
+            }),
+            WasmValType::I32 | WasmValType::F32 => {
+                self.body.push(WasmInstr::I32Load {
+                    align: 2,
+                    offset: 0,
+                });
+            }
+        }
+        self.store_result(res_v);
+    }
+
+    /// Lowers a `MemRefStore` operation onto `self.body`.
+    ///
+    /// # Arguments
+    /// * `value` - Stored value [`MlirVal`].
+    /// * `buffer` - Destination buffer [`MlirVal`].
+    /// * `index` - Target index [`MlirVal`].
+    fn lower_memref_store(&mut self, value: MlirVal, buffer: MlirVal, index: MlirVal) {
+        let (vl, vty) = self.local_of(value);
+        self.push_memref_addr(buffer, index, vty);
+        self.body.push(WasmInstr::LocalGet(vl));
+        match vty {
+            WasmValType::F64 => self.body.push(WasmInstr::F64Store {
+                align: 3,
+                offset: 0,
+            }),
+            WasmValType::I64 => self.body.push(WasmInstr::I64Store {
+                align: 3,
+                offset: 0,
+            }),
+            WasmValType::V128 => self.body.push(WasmInstr::V128Store {
+                align: 3,
+                offset: 0,
+            }),
+            WasmValType::I32 | WasmValType::F32 => {
+                self.body.push(WasmInstr::I32Store {
+                    align: 2,
+                    offset: 0,
+                });
+            }
+        }
+    }
+
+    /// Lowers an `ScfCondition` predicate and loop-carried yielded values onto `self.body`.
+    ///
+    /// # Arguments
+    /// * `cond` - Continuation predicate [`MlirVal`].
+    /// * `args` - Forwarded loop-carried [`MlirVal`]s.
+    /// * `yield_locals` - Destination local slots.
+    /// * `cond_local` - Optional `i32` local slot receiving predicate.
+    fn lower_scf_condition(
+        &mut self,
+        cond: MlirVal,
+        args: &[MlirVal],
+        yield_locals: &[u32],
+        cond_local: Option<u32>,
+    ) {
+        if let Some(cloc) = cond_local {
+            let (cl, cty) = self.local_of(cond);
+            if cty == WasmValType::I32 {
+                self.body.push(WasmInstr::LocalGet(cl));
+            } else {
+                self.body.push(WasmInstr::I32Const(0));
+            }
+            self.body.push(WasmInstr::LocalSet(cloc));
+        }
+        for (av, &dst_loc) in args.iter().zip(yield_locals.iter()) {
+            let (al, _) = self.local_of(*av);
+            self.body.push(WasmInstr::LocalGet(al));
+            self.body.push(WasmInstr::LocalSet(dst_loc));
+        }
     }
 
     /// Checks whether `args` types match `sig.params`.
@@ -974,13 +1058,15 @@ impl WasmFuncLowerer<'_> {
             let in_locs: Vec<u32> = inputs.iter().map(|&iv| self.local_of(iv).0).collect();
             append_raw_simd_strip_loop(
                 &mut self.body,
-                kernel,
-                is_f64,
-                self.relaxed_simd,
-                out_loc,
-                &in_locs,
-                len_l,
-                (idx_l, end_l, v128_l, f64_l),
+                &SimdStripLoopSpec {
+                    kernel,
+                    is_f64,
+                    relaxed_simd: self.relaxed_simd,
+                    out_ptr_local: out_loc,
+                    in_ptr_locals: &in_locs,
+                    len_local: len_l,
+                    scratch: (idx_l, end_l, v128_l, f64_l),
+                },
             );
         }
         if let Some(rv) = res_v {
@@ -1143,21 +1229,18 @@ impl WasmFuncLowerer<'_> {
     /// Lowers a counted `scf.for` loop into structured WebAssembly `block { loop { br_if 1 ... br 0 } }`.
     ///
     /// # Arguments
-    /// * `iv` - Induction variable [`MlirVal`].
-    /// * `lower` - Lower bound [`MlirVal`].
-    /// * `upper` - Upper bound [`MlirVal`].
+    /// * `bounds` - `(iv, lower, upper)` induction variable and inclusive range [`MlirVal`]s.
     /// * `iter_args` - `(param, init, ty)` loop-carried bindings.
     /// * `body` - Loop body [`MlirBlock`].
     /// * `res_v` - Optional result [`MlirVal`].
     fn lower_scf_for(
         &mut self,
-        iv: MlirVal,
-        lower: MlirVal,
-        upper: MlirVal,
+        bounds: (MlirVal, MlirVal, MlirVal),
         iter_args: &[(MlirVal, MlirVal, MlirType)],
         body: &MlirBlock,
         res_v: Option<MlirVal>,
     ) {
+        let (iv, lower, upper) = bounds;
         let (iv_loc, _) = self.local_of(iv);
         self.push_as_i64(lower);
         self.body.push(WasmInstr::LocalSet(iv_loc));

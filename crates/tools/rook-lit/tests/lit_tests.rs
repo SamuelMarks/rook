@@ -497,7 +497,6 @@ fn execution_parallelism_sequential_and_arch_selection() -> RookResult<()> {
 
 /// Verifies substitutions, single-file outcomes, timeouts, spawn errors, and parallel suite runs.
 #[test]
-#[allow(clippy::too_many_lines)]
 fn lit_runner_substitutions_timeouts_and_parallel_suite() -> RookResult<()> {
     let base = std::env::temp_dir().join("rook_lit_runner_test_dir");
     let _ = fs::remove_dir_all(&base);
@@ -537,7 +536,6 @@ fn lit_runner_substitutions_timeouts_and_parallel_suite() -> RookResult<()> {
     let report = run_lit_suite(&[t_pass.clone(), t_no_checks, t_xfail], &cfg)?;
     ensure(report.passed == 2 && report.xfailed == 1, "suite counts")?;
 
-    // XPASS (`XFAIL` that succeeds) and unexpected `Failed` must fail `run_lit_suite`.
     let unexpected_pass_file = base.join("04_xpass.R");
     fs::write(
         &unexpected_pass_file,
@@ -556,7 +554,6 @@ fn lit_runner_substitutions_timeouts_and_parallel_suite() -> RookResult<()> {
         "xpass and fail trigger suite error",
     )?;
 
-    // Timeout enforcement.
     let mut short_cfg = cfg.clone();
     short_cfg.timeout = Duration::from_millis(15);
     let t_slow = base.join("06_slow.R");
@@ -567,24 +564,44 @@ fn lit_runner_substitutions_timeouts_and_parallel_suite() -> RookResult<()> {
         "timeout outcome",
     )?;
 
-    // Invalid shell binary triggers Io spawn error inside `execute_spec`, reported as `Failed`.
+    verify_lit_io_errors_and_not_builtin(&t_pass, &base, &cfg)?;
+    let _ = fs::remove_dir_all(&base);
+    Ok(())
+}
+
+/// Verifies shell spawn failures, missing test files, malformed `RUN` errors, and built-in `not`.
+///
+/// # Arguments
+/// * `t_pass` - Passing fixture `.R` file path.
+/// * `base` - Temporary directory root.
+/// * `cfg` - Base [`LitConfig`].
+///
+/// # Returns
+/// `Ok(())` when all error branches and `not` assertions succeed.
+///
+/// # Errors
+/// Propagates unexpected assertion or filesystem failures.
+fn verify_lit_io_errors_and_not_builtin(
+    t_pass: &Path,
+    base: &Path,
+    cfg: &LitConfig,
+) -> RookResult<()> {
     let bad_shell_cfg = cfg
         .clone()
         .with_external_shell("/nonexistent_rook_shell_99999");
-    let bad_shell_outcome = run_lit_file(&t_pass, &base.join("sb_shell"), &bad_shell_cfg)?;
+    let bad_shell_outcome = run_lit_file(t_pass, &base.join("sb_shell"), &bad_shell_cfg)?;
     ensure(
         matches!(bad_shell_outcome, LitOutcome::Failed(_)),
         "bad shell spawn failure",
     )?;
 
-    // Missing test file propagates `RookError::Io` from `run_lit_suite` under both parallelism modes.
     let missing_file = base.join("nonexistent_test.R");
     let seq_cfg = cfg
         .clone()
         .with_parallelism(ExecutionParallelism::SequentialInProcess);
     ensure(
         matches!(
-            run_lit_suite(core::slice::from_ref(&missing_file), &cfg),
+            run_lit_suite(core::slice::from_ref(&missing_file), cfg),
             Err(RookError::Io(_))
         ) && matches!(
             run_lit_suite(&[missing_file], &seq_cfg),
@@ -593,37 +610,34 @@ fn lit_runner_substitutions_timeouts_and_parallel_suite() -> RookResult<()> {
         "missing test file Io error across RayonThreadPool and SequentialInProcess",
     )?;
 
-    // Malformed directives in `run_lit_file` propagate `RookError::LitDirective`.
     let bad_dir_file = base.join("07_no_run.R");
     fs::write(&bad_dir_file, "x <- 1")?;
     ensure(
         matches!(
-            run_lit_file(&bad_dir_file, &base.join("sb_bad"), &cfg),
+            run_lit_file(&bad_dir_file, &base.join("sb_bad"), cfg),
             Err(RookError::LitDirective { .. })
         ),
         "no RUN directive error",
     )?;
 
-    // Passing an existing regular file as `sandbox_dir` triggers `create_dir_all` Io error.
     ensure(
-        matches!(run_lit_file(&t_pass, &t_pass, &cfg), Err(RookError::Io(_))),
+        matches!(run_lit_file(t_pass, t_pass, cfg), Err(RookError::Io(_))),
         "blocked sandbox_dir Io error",
     )?;
 
-    // Built-in `not` negation command: succeeds on non-zero child exit, fails on zero exit or missing subcommand.
     ensure(
         run_internal_tokens(
-            &t_pass,
+            t_pass,
             "not",
             &["not".to_owned()],
-            &base,
+            base,
             Duration::from_secs(5),
         )
         .is_err(),
         "empty 'not' command fails",
     )?;
     let not_fail_ok = run_internal_tokens(
-        &t_pass,
+        t_pass,
         "not sh -c 'echo boom; exit 1'",
         &[
             "not".to_owned(),
@@ -631,7 +645,7 @@ fn lit_runner_substitutions_timeouts_and_parallel_suite() -> RookResult<()> {
             "-c".to_owned(),
             "echo boom; exit 1".to_owned(),
         ],
-        &base,
+        base,
         Duration::from_secs(5),
     )?;
     ensure(
@@ -640,7 +654,7 @@ fn lit_runner_substitutions_timeouts_and_parallel_suite() -> RookResult<()> {
     )?;
     ensure(
         run_internal_tokens(
-            &t_pass,
+            t_pass,
             "not sh -c 'exit 0'",
             &[
                 "not".to_owned(),
@@ -648,13 +662,10 @@ fn lit_runner_substitutions_timeouts_and_parallel_suite() -> RookResult<()> {
                 "-c".to_owned(),
                 "exit 0".to_owned(),
             ],
-            &base,
+            base,
             Duration::from_secs(5),
         )
         .is_err(),
         "'not' fails when child exits 0",
-    )?;
-
-    let _ = fs::remove_dir_all(&base);
-    Ok(())
+    )
 }

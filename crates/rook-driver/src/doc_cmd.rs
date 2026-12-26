@@ -246,7 +246,6 @@ pub fn render_specs_to_markdown(module_title: &str, specs: &[FunctionDocSpec]) -
 ///
 /// # Errors
 /// Returns [`RookError`] on R syntax errors or missing docblocks / `@param` / `@returns` tags.
-#[allow(clippy::too_many_lines)]
 pub fn extract_verified_file_docs(
     display_name: &str,
     r_source: &str,
@@ -256,7 +255,6 @@ pub fn extract_verified_file_docs(
     let ast = parse_source(FileId::MIN, r_source, &mut interner)?;
     let source_lines: Vec<&str> = r_source.lines().collect();
 
-    // Precompute line-start byte offsets for O(log N) 0-based line lookup
     let mut line_starts = vec![0_usize];
     for (idx, b) in r_source.bytes().enumerate() {
         if b == b'\n' {
@@ -302,77 +300,104 @@ pub fn extract_verified_file_docs(
                 ),
             ));
         };
+        out_specs.push(build_verified_fn_doc_spec(
+            (display_name, r_source, &ast, &interner),
+            fn_name,
+            params,
+            roxy,
+        )?);
+    }
+    Ok(())
+}
 
-        let title = roxy
-            .explicit_title
-            .or_else(|| roxy.intro_lines.first().cloned())
-            .unwrap_or_default();
-        if title.is_empty() {
+/// Validates a parsed `#'` roxygen block against `params` and constructs a [`FunctionDocSpec`].
+///
+/// # Arguments
+/// * `ctx` - `(display_name, r_source, ast, interner)` borrowed file parsing context.
+/// * `fn_name` - Top-level function name.
+/// * `params` - Formal parameter IDs from the lambda AST node.
+/// * `roxy` - Parsed preceding [`RawRoxygenBlock`].
+///
+/// # Returns
+/// Verified [`FunctionDocSpec`].
+///
+/// # Errors
+/// Returns [`RookError`] when `@title`/summary, `@param`, or `@returns` is missing.
+fn build_verified_fn_doc_spec(
+    ctx: (&str, &str, &rook_ast::AstModule, &SymbolInterner),
+    fn_name: String,
+    params: &[rook_core::ParamId],
+    roxy: RawRoxygenBlock,
+) -> RookResult<FunctionDocSpec> {
+    let (display_name, r_source, ast, interner) = ctx;
+    let title = roxy
+        .explicit_title
+        .or_else(|| roxy.intro_lines.first().cloned())
+        .unwrap_or_default();
+    if title.is_empty() {
+        return Err(driver_err(
+            "rook",
+            format!(
+                "{display_name}: function '{fn_name}' docblock is missing a summary or `@title`"
+            ),
+        ));
+    }
+    let description = roxy.explicit_desc.unwrap_or_else(|| {
+        if roxy.intro_lines.len() > 1 {
+            roxy.intro_lines.get(1..).unwrap_or_default().join(" ")
+        } else {
+            title.clone()
+        }
+    });
+
+    let mut formal_labels = Vec::with_capacity(params.len());
+    let mut verified_params = Vec::with_capacity(params.len());
+    for pnode in params.iter().filter_map(|&pid| ast.arena.param(pid).ok()) {
+        let pname = match pnode.name {
+            ParamName::Named { sym, .. } => interner.resolve(sym).unwrap_or("arg").to_owned(),
+            ParamName::Ellipsis => "...".to_owned(),
+            ParamName::DotDotN(k) => format!("..{k}"),
+        };
+        let Some(pdesc) = roxy.params.get(&pname) else {
             return Err(driver_err(
                 "rook",
                 format!(
-                    "{display_name}: function '{fn_name}' docblock is missing a summary or `@title`"
+                    "{display_name}: function '{fn_name}' is missing `@param {pname}` documentation"
                 ),
             ));
-        }
-        let description = roxy.explicit_desc.unwrap_or_else(|| {
-            if roxy.intro_lines.len() > 1 {
-                roxy.intro_lines.get(1..).unwrap_or_default().join(" ")
-            } else {
-                title.clone()
-            }
-        });
-
-        let mut formal_labels = Vec::with_capacity(params.len());
-        let mut verified_params = Vec::with_capacity(params.len());
-        for pnode in params.iter().filter_map(|&pid| ast.arena.param(pid).ok()) {
-            let pname = match pnode.name {
-                ParamName::Named { sym, .. } => interner.resolve(sym).unwrap_or("arg").to_owned(),
-                ParamName::Ellipsis => "...".to_owned(),
-                ParamName::DotDotN(k) => format!("..{k}"),
-            };
-            let Some(pdesc) = roxy.params.get(&pname) else {
-                return Err(driver_err(
-                    "rook",
-                    format!(
-                        "{display_name}: function '{fn_name}' is missing `@param {pname}` documentation"
-                    ),
-                ));
-            };
-            let usage_slot = pnode
-                .default
-                .and_then(|def_eid| ast.arena.expr(def_eid).ok())
-                .map_or_else(
-                    || pname.clone(),
-                    |def_node| {
-                        let start = def_node.span.start().as_usize();
-                        let end = def_node.span.end().as_usize();
-                        let raw_def = r_source.get(start..end).unwrap_or("NULL").trim();
-                        format!("{pname} = {raw_def}")
-                    },
-                );
-            formal_labels.push(usage_slot);
-            verified_params.push((pname, pdesc.clone()));
-        }
-
-        let Some(returns_doc) = roxy.returns else {
-            return Err(driver_err(
-                "rook",
-                format!("{display_name}: function '{fn_name}' is missing `@returns` documentation"),
-            ));
         };
-
-        out_specs.push(FunctionDocSpec {
-            usage: format!("{fn_name}({})", formal_labels.join(", ")),
-            name: fn_name,
-            title,
-            description,
-            params: verified_params,
-            returns: returns_doc,
-            examples: roxy.example_lines.join("\n"),
-        });
+        let usage_slot = pnode
+            .default
+            .and_then(|def_eid| ast.arena.expr(def_eid).ok())
+            .map_or_else(
+                || pname.clone(),
+                |def_node| {
+                    let start = def_node.span.start().as_usize();
+                    let end = def_node.span.end().as_usize();
+                    let raw_def = r_source.get(start..end).unwrap_or("NULL").trim();
+                    format!("{pname} = {raw_def}")
+                },
+            );
+        formal_labels.push(usage_slot);
+        verified_params.push((pname, pdesc.clone()));
     }
-    Ok(())
+
+    let Some(returns_doc) = roxy.returns else {
+        return Err(driver_err(
+            "rook",
+            format!("{display_name}: function '{fn_name}' is missing `@returns` documentation"),
+        ));
+    };
+
+    Ok(FunctionDocSpec {
+        usage: format!("{fn_name}({})", formal_labels.join(", ")),
+        name: fn_name,
+        title,
+        description,
+        params: verified_params,
+        returns: returns_doc,
+        examples: roxy.example_lines.join("\n"),
+    })
 }
 
 /// Reads UTF-8 text from `path`, attaching `path` context to any [`RookError::Io`] failure.

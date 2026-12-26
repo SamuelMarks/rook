@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+[package]
+name = "rook-eval-io"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Clean-room R 4.6 connections, tabular/binary I/O, VFS/Sys/RDS v3 serialization, and multi-core parallel cluster builtins"
+
+[dependencies]
+rook-core.workspace = true
+rook-error.workspace = true
+rook-eval-core.workspace = true
+rook-eval-data.workspace = true
+rook-rt-core.workspace = true
+rook-rt-io.workspace = true
+rook-rt-stats.workspace = true
+rook-rt-text.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon.workspace = true
+
+[lints]
+workspace = true

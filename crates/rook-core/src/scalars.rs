@@ -70,7 +70,10 @@ impl FmaLoweringPolicy {
     /// Computed `a * b + c` result.
     #[inline]
     #[must_use]
-    #[allow(clippy::suboptimal_flops)]
+    #[allow(
+        clippy::suboptimal_flops,
+        reason = "ContractedMulAdd intentionally lowers to vectorizable f64.mul + f64.add without software libm::fma on WASM"
+    )]
     pub fn eval_f64(self, a: f64, b: f64, c: f64) -> f64 {
         match self {
             Self::HardwareSingleRounded => a.mul_add(b, c),

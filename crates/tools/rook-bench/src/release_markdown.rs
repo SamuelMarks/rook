@@ -469,7 +469,7 @@ pub fn render_cross_platform_matrix_table(
 /// Renders the multi-platform benchmark matrix and collapsible per-target detail tables.
 ///
 /// # Arguments
-/// * `release_tag` - Release version/tag label (e.g. `"v0.0.1"`).
+/// * `release_tag` - Release version/tag label (e.g. `"v0.0.2"`).
 /// * `reports` - Map of per-platform [`ReleaseTargetBenchmarkReport`] records.
 ///
 /// # Returns
@@ -516,7 +516,7 @@ pub fn render_multi_platform_release_markdown(
 /// Renders the complete `GitHub` Release Markdown body with archive and benchmark tables.
 ///
 /// # Arguments
-/// * `release_tag` - Git release tag (e.g. `"v0.0.1"`).
+/// * `release_tag` - Git release tag (e.g. `"v0.0.2"`).
 /// * `reports` - Map of per-platform [`ReleaseTargetBenchmarkReport`] records.
 ///
 /// # Returns

@@ -17,24 +17,25 @@ use crate::wasm_lower::lower_mlir_to_wasm;
 use rook_core::{FuncId, RDouble, RInteger, Verified, fast_contract_fma_f64};
 use rook_error::RookResult;
 use rook_rir::RirModule;
-use rook_rt::abi::{
+use rook_rt_core::abi::{
     AbiReleaseResult, NativeKernelEntry, NativeKernelFn, NativeKernelSig, NativeParamAbi,
     NativeRetAbi, alloc_f64_kernel_buf_from_f64, read_f64_kernel_buf, rook_rt_matmul_blas,
     rook_rt_refcount_is_unique, rook_rt_refcount_release, rook_rt_refcount_retain,
     rook_rt_sexp_from_double_bits, rook_rt_sexp_from_int, rook_rt_sexp_null,
     rook_rt_vec_header_release, rook_rt_vec_header_retain,
 };
-use rook_rt::kernels::{
+use rook_rt_core::kernels::{
     CheckedI32Result, F64KernelResult, rook_rt_f64_add, rook_rt_f64_div, rook_rt_f64_idiv,
     rook_rt_f64_log, rook_rt_f64_mod, rook_rt_f64_mul, rook_rt_f64_neg, rook_rt_f64_pow,
     rook_rt_f64_sqrt, rook_rt_f64_sub, rook_rt_i32_add, rook_rt_i32_idiv, rook_rt_i32_mod,
     rook_rt_i32_mul, rook_rt_i32_neg, rook_rt_i32_sub, rook_rt_is_na_or_nan, rook_rt_is_na_real,
     rook_rt_is_nan_not_na, rook_rt_na_real_bits, rook_rt_nan_bits,
 };
-use rook_rt::{
-    DecodedSexp, DenseMatrix, RefCountWord, RtHeap, Sexp, SimdBinOp, SimdTernaryOp, SimdUnaryOp,
-    VecData, VecHeader, clean_room_tiled_dgemm_finite, default_simd128_kernels,
+use rook_rt_core::{
+    DecodedSexp, RefCountWord, RtHeap, Sexp, SimdBinOp, SimdTernaryOp, SimdUnaryOp, VecData,
+    VecHeader, default_simd128_kernels,
 };
+use rook_rt_linalg::{DenseMatrix, clean_room_tiled_dgemm_finite};
 use rook_source::SymbolInterner;
 use std::collections::BTreeMap;
 
@@ -466,7 +467,7 @@ impl JitEngine {
     /// # Returns
     /// Number of registered runtime symbols.
     #[must_use]
-    pub fn registered_symbol_count(&self) -> usize {
+    pub const fn registered_symbol_count(&self) -> usize {
         self.runtime_symbols.len()
     }
 

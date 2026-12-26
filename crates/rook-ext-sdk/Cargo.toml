@@ -14,7 +14,7 @@ description = "Safe Rust extension SDK and embedded C23 rook_ext.h / rook_compat
 [dependencies]
 rook-core.workspace = true
 rook-error.workspace = true
-rook-rt.workspace = true
+rook-rt-ffi.workspace = true
 
 [dev-dependencies]
 rook-eval.workspace = true

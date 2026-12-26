@@ -2,7 +2,7 @@
 
 # `rook` vs. Official GNU R 4.x — Comparative Benchmarks & Optimization Opportunities
 
-This document compares **`rook` `0.0.1`** (`rook build -O2` and `-O3`) head-to-head against the **official GNU R `4.x` bytecode compiler** (`compiler::cmpfile(..., options = list(optimize = 3L))` + `compiler::loadcmp(...)` with `R_ENABLE_JIT=3`) across **22 clean-room R workloads**:
+This document compares **`rook` `0.0.2`** (`rook build -O2` and `-O3`) head-to-head against the **official GNU R `4.x` bytecode compiler** (`compiler::cmpfile(..., options = list(optimize = 3L))` + `compiler::loadcmp(...)` with `R_ENABLE_JIT=3`) across **22 clean-room R workloads**:
 
 - **7 short-running CLI, batch, & embedded workloads** (`01`–`07` in [`benches/`](benches/)), where startup latency, compile time, and resident memory (`Peak RSS`) dominate.
 - **15 sustained compute-bound & full-stack R 4.6 workloads** (`08`–`22` in [`benches/sustained/`](benches/sustained/)): `8` core algorithmic/numerical kernels (`08`–`15`) scaled large enough to amortize `Rscript --vanilla`'s `~195 ms` session bootstrap floor, plus `7` full-stack R 4.6 ecosystem workloads (`16`–`22`) exercising `1M`-row `data.frame` grouped hash joins, `500k`-row CSV + `RDS v3` round-trips, `1M` `rnorm` + binomial `glm` IRLS, `250k` fixed/PCRE regex extraction, `50k × 50k` sparse `dgCMatrix` SpMV & Cholesky solve, 4-worker `mclapply` `L'Ecuyer-CMRG` bootstrap, and `100k`-point headless `pdf()`/`svg()` vector rendering.
@@ -154,25 +154,25 @@ cargo run --release --locked -p rook-bench -- compare \
 cargo run --release --locked -p rook-bench -- release-run \
   --target aarch64-apple-darwin \
   --rook-bin target/release/rook \
-  --json-out target/benchmarks-work/rook-v0.0.1-aarch64-apple-darwin-benchmarks.json \
-  --markdown-out target/benchmarks-work/rook-v0.0.1-aarch64-apple-darwin-benchmarks.md
+  --json-out target/benchmarks-work/rook-v0.0.2-aarch64-apple-darwin-benchmarks.json \
+  --markdown-out target/benchmarks-work/rook-v0.0.2-aarch64-apple-darwin-benchmarks.md
 # 4. Run WebAssembly release benchmark shards (Wasmtime WASI Preview 1 & Node.js V8 SIMD128)
 #    and aggregate all 7 platforms (5 native + 2 WASM):
 cargo run --release --locked -p rook-bench -- release-run \
   --target wasm32-wasip1 \
-  --rook-bin dist/rook-v0.0.1-wasm32-wasip1/bin/rook.wasm \
-  --json-out target/benchmarks-work/rook-v0.0.1-wasm32-wasip1-benchmarks.json \
-  --markdown-out target/benchmarks-work/rook-v0.0.1-wasm32-wasip1-benchmarks.md
+  --rook-bin dist/rook-v0.0.2-wasm32-wasip1/bin/rook.wasm \
+  --json-out target/benchmarks-work/rook-v0.0.2-wasm32-wasip1-benchmarks.json \
+  --markdown-out target/benchmarks-work/rook-v0.0.2-wasm32-wasip1-benchmarks.md
 cargo run --release --locked -p rook-bench -- release-run \
   --target wasm32-unknown-unknown \
-  --rook-bin dist/rook-v0.0.1-wasm32-unknown-unknown/rook_wasm_simd128.wasm \
-  --json-out target/benchmarks-work/rook-v0.0.1-wasm32-unknown-unknown-benchmarks.json \
-  --markdown-out target/benchmarks-work/rook-v0.0.1-wasm32-unknown-unknown-benchmarks.md
+  --rook-bin dist/rook-v0.0.2-wasm32-unknown-unknown/rook_wasm_simd128.wasm \
+  --json-out target/benchmarks-work/rook-v0.0.2-wasm32-unknown-unknown-benchmarks.json \
+  --markdown-out target/benchmarks-work/rook-v0.0.2-wasm32-unknown-unknown-benchmarks.md
 cargo run --release --locked -p rook-bench -- release-report \
-  --tag v0.0.1 \
+  --tag v0.0.2 \
   --json-dir target/benchmarks-work \
   --allow-partial \
-  --markdown-out target/benchmarks-work/rook-v0.0.1-benchmarks.md
+  --markdown-out target/benchmarks-work/rook-v0.0.2-benchmarks.md
 ```
 
 > [!NOTE]

@@ -582,14 +582,16 @@ fn verify_oob_cfg_and_callee_targets(fname: rook_core::SymbolId) -> RookResult<(
     ensure(verify_rir(Unverified::new(m_call)).is_err(), "oob FuncId")
 }
 
-/// Truncates a kitchen-sink `.rir` module at every UTF-8 boundary and tests malformed lexical,
-/// type, scalar, and opcode inputs in `parser.rs` and string escaping in `printer.rs`.
-#[test]
-#[allow(clippy::too_many_lines)]
-fn parser_prefix_truncations_and_malformed_cases() -> RookResult<()> {
-    let dq = char::from(0x22);
-    let bs = char::from(0x5C);
-    let sink = format!(
+/// Builds a valid `.rir` module exercising every scalar, vector, `scf.*`, and terminator opcode.
+///
+/// # Arguments
+/// * `dq` - Double-quote ASCII character (`"`).
+/// * `bs` - Backslash ASCII character (`\`).
+///
+/// # Returns
+/// Formatted `.rir` textual IR string.
+fn kitchen_sink_rir_source(dq: char, bs: char) -> String {
+    format!(
         "rir.module {{
   rir.func #fn1 {dq}sink_{bs}{dq}{bs}n{bs}r{bs}t{bs}{bs}{dq} -> !rir.vec_box<f64, rank(*), shared, no_na=false, obj=true, attrs=true> purity=reads_frame_only {{
   ^bb1(%v1 : !rir.vec_box<i32, rank(2), unique, no_na=true, obj=false, attrs=true>, %v2 : !rir.promise_ref):
@@ -675,7 +677,14 @@ fn parser_prefix_truncations_and_malformed_cases() -> RookResult<()> {
   }}
 }}
 "
-    );
+    )
+}
+
+/// Truncates a kitchen-sink `.rir` module at every UTF-8 boundary and tests malformed lexical,
+/// type, scalar, and opcode inputs in `parser.rs` and string escaping in `printer.rs`.
+#[test]
+fn parser_prefix_truncations_and_malformed_cases() -> RookResult<()> {
+    let sink = kitchen_sink_rir_source(char::from(0x22), char::from(0x5C));
 
     let mut base_int = SymbolInterner::new();
     let v_sink = verify_rir(parse_rir(&sink, &mut base_int)?)?;

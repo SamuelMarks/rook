@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+[package]
+name = "rook-rt-graphics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+readme = "../../README.md"
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Clean-room R 4.6 graphics device manager, color spaces, plotmath layout, scene IR, and SVG/PDF/PNG/Canvas2D emitters."
+
+[dependencies]
+rook-core.workspace = true
+rook-error.workspace = true
+rook-rt-core.workspace = true
+rook-rt-io.workspace = true
+
+[lints]
+workspace = true

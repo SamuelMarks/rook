@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+[package]
+name = "rook-eval-fast"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Epoch-guarded register-bytecode closure compiler, unboxed scalar SROA engine, and .rookb bundle codec for Rook"
+
+[dependencies]
+rook-core.workspace = true
+rook-error.workspace = true
+rook-eval-core.workspace = true
+rook-rt-core.workspace = true
+
+[lints]
+workspace = true

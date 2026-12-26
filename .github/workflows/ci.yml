@@ -270,104 +270,15 @@ jobs:
 
       - name: Build `rook` (host), `rook.wasm` (`wasm32-wasip1`), and `rook_wasm.wasm` (`wasm32-unknown-unknown`)
         shell: bash
-        run: |
-          set -euo pipefail
-          cargo build --release --locked -p rook-driver --bins -p rook-quality
-          WASM_FLAGS="-C target-feature=+simd128,+bulk-memory,+mutable-globals,+sign-ext,+nontrapping-fptoint"
-          RUSTFLAGS="${WASM_FLAGS}" cargo build --locked -p rook-driver --bins --target wasm32-wasip1 --profile wasm-dist
-          RUSTFLAGS="${WASM_FLAGS}" cargo build --locked -p rook-wasm --target wasm32-unknown-unknown --profile wasm-dist
-
-          mkdir -p "${RUNNER_TEMP}/wasm-ci"
-          wasm-opt -O3 --converge --enable-simd --enable-bulk-memory --enable-sign-ext \
-            --enable-nontrapping-float-to-int --enable-mutable-globals --enable-reference-types \
-            --enable-multivalue --strip-dwarf --strip-producers \
-            target/wasm32-wasip1/wasm-dist/rook.wasm -o "${RUNNER_TEMP}/wasm-ci/rook.wasm"
-          wasm-opt -O3 --converge --enable-simd --enable-bulk-memory --enable-sign-ext \
-            --enable-nontrapping-float-to-int --enable-mutable-globals --enable-reference-types \
-            --enable-multivalue --strip-dwarf --strip-producers \
-            target/wasm32-wasip1/wasm-dist/rook-fc1.wasm -o "${RUNNER_TEMP}/wasm-ci/rook-fc1.wasm"
-          wasm-opt -O3 --converge --enable-simd --enable-bulk-memory --enable-sign-ext \
-            --enable-nontrapping-float-to-int --enable-mutable-globals --enable-reference-types \
-            --enable-multivalue --strip-dwarf --strip-producers \
-            target/wasm32-unknown-unknown/wasm-dist/rook_wasm.wasm -o "${RUNNER_TEMP}/wasm-ci/rook_wasm.wasm"
-
-          wasm-tools validate --features all "${RUNNER_TEMP}/wasm-ci/rook.wasm"
-          wasm-tools validate --features all "${RUNNER_TEMP}/wasm-ci/rook-fc1.wasm"
-          wasm-tools validate --features all "${RUNNER_TEMP}/wasm-ci/rook_wasm.wasm"
+        run: ./scripts/sh/ci_wasm_build.sh
 
       - name: Run 13-domain conformance, `-W nan-canonicalization=y`, & standalone `.wasm` parity in Wasmtime
         shell: bash
-        run: |
-          set -euo pipefail
-          ROOK_HOST="target/release/rook"
-          ROOK_WASI="${RUNNER_TEMP}/wasm-ci/rook.wasm"
-          ROOK_FC1_WASI="${RUNNER_TEMP}/wasm-ci/rook-fc1.wasm"
-
-          # 1. Execute all 13 conformance domains inside Wasmtime according to their `# RUN:` pipeline stage!
-          while IFS= read -r -d '' script; do
-            run_line="$(grep -m 1 '^# RUN:' "${script}" || true)"
-            case "${run_line}" in
-              *"%rook_fc1 --emit-tokens"*)
-                wasmtime run -W simd=y,relaxed-simd=y,tail-call=y --dir=. "${ROOK_FC1_WASI}" --emit-tokens "${script}" >/dev/null
-                ;;
-              *"%rook_fc1 --emit-ast"*)
-                wasmtime run -W simd=y,relaxed-simd=y,tail-call=y --dir=. "${ROOK_FC1_WASI}" --emit-ast "${script}" >/dev/null
-                ;;
-              *"%rook_fc1 --unparse"*)
-                wasmtime run -W simd=y,relaxed-simd=y,tail-call=y --dir=. "${ROOK_FC1_WASI}" --unparse "${script}" >/dev/null
-                ;;
-              *"%rook run"*)
-                wasmtime run -W simd=y,relaxed-simd=y,tail-call=y --dir=. "${ROOK_WASI}" run "${script}" >/dev/null
-                ;;
-              *)
-                echo "Unexpected or missing # RUN: directive in ${script}: ${run_line}" >&2
-                exit 1
-                ;;
-            esac
-          done < <(find tests/conformance -type f -name '*.R' ! -path '*/negative_syntax/*' -print0 | sort -z)
-
-          # 2. Mechanically prove 100% NA_real_ (1954) immunity under forced hardware NaN canonicalization!
-          for script in tests/conformance/03_scalars/*.R tests/conformance/13_wasm/*.R; do
-            HOST_OUT="$("${ROOK_HOST}" run -O3 "${script}")"
-            WASI_NAN_OUT="$(wasmtime run -W nan-canonicalization=y,simd=y --dir=. "${ROOK_WASI}" run -O3 "${script}")"
-            if [ "${HOST_OUT}" != "${WASI_NAN_OUT}" ]; then
-              echo "NaN-canonicalization parity mismatch on ${script}!" >&2
-              exit 1
-            fi
-          done
-
-          # 3. Build standalone `.wasm` kernels across all 7 `benches/*.R`, validate, & verify Wasmtime parity!
-          for bench in benches/*.R; do
-            KERN_OUT="${RUNNER_TEMP}/wasm-ci/$(basename "${bench}" .R).wasm"
-            "${ROOK_HOST}" build -O3 --target wasm32-unknown-unknown --wasm-opt O3 "${bench}" -o "${KERN_OUT}"
-            wasm-tools validate --features all "${KERN_OUT}"
-            KERN_BYTES="$(wc -c < "${KERN_OUT}")"
-            if [ "${KERN_BYTES}" -gt 16384 ]; then
-              echo "Standalone kernel ${KERN_OUT} exceeded 16 KiB (${KERN_BYTES} bytes)" >&2
-              exit 1
-            fi
-            NAT_OUT="$("${ROOK_HOST}" run -O3 "${bench}")"
-            WASI_OUT="$(wasmtime run -W simd=y,relaxed-simd=y,tail-call=y --dir=. "${ROOK_WASI}" run -O3 "${bench}")"
-            if [ "${NAT_OUT}" != "${WASI_OUT}" ]; then
-              echo "Benchmark stdout mismatch between native and Wasmtime on ${bench}" >&2
-              exit 1
-            fi
-          done
-
-          # 4. Verify 1,028,457 recursive calls (`fib(28L)`) succeed cleanly in Wasmtime with zero Asyncify!
-          wasmtime run -W simd=y,relaxed-simd=y,tail-call=y --dir=. "${ROOK_WASI}" run benches/sustained/14_recursive_closures_fib28.R
+        run: ./scripts/sh/ci_wasm_conformance.sh
 
       - name: Run Node.js V8 ESM/Worker SDK suite & enforce exact 100.00% V8 branch coverage
         shell: bash
-        run: |
-          set -euo pipefail
-          V8_COV_DIR="${RUNNER_TEMP}/wasm-ci/v8-cov"
-          rm -rf "${V8_COV_DIR}"
-          mkdir -p "${V8_COV_DIR}"
-          NODE_V8_COVERAGE="${V8_COV_DIR}" \
-            ROOK_WASM_BINARY="${RUNNER_TEMP}/wasm-ci/rook_wasm.wasm" \
-            node --test share/wasm/tests/rook_wasm.test.mjs
-          target/release/rook-quality check-v8-cov "${V8_COV_DIR}"
+        run: ./scripts/sh/ci_wasm_v8_coverage.sh
 
   # ============================================================================
   # Job 3: End-to-End `rook-quality check-all` & 100.00% Branch Coverage Gate
@@ -629,42 +540,7 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
           TARGET: ${{ matrix.target }}
-        run: |
-          set -euo pipefail
-          PKG_NAME="rook-${TAG}-${TARGET}"
-          STAGE_DIR="dist/${PKG_NAME}"
-          mkdir -p "${STAGE_DIR}/bin" "${STAGE_DIR}/lib" "${STAGE_DIR}/share/natvis"
-
-          BIN_NAMES="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json, sys; meta = json.load(sys.stdin); print("\n".join(sorted({t["name"] for p in meta["packages"] for t in p["targets"] if "bin" in t["kind"]})))')"
-
-          for bin in ${BIN_NAMES}; do
-            cp "target/${TARGET}/dist/${bin}" "${STAGE_DIR}/bin/${bin}"
-            chmod +x "${STAGE_DIR}/bin/${bin}"
-          done
-
-          for shlib in "target/${TARGET}/dist/librook_driver.so" "target/${TARGET}/dist/librook_driver.dylib"; do
-            if [ -f "${shlib}" ]; then
-              cp "${shlib}" "${STAGE_DIR}/lib/$(basename "${shlib}")"
-            fi
-          done
-
-          cp "share/natvis/rook.natvis" "${STAGE_DIR}/share/natvis/rook.natvis"
-
-          for doc in LICENSE README.md ARCHITECTURE.md USAGE.md BENCHMARKS.md third_party/NOTICE; do
-            if [ -f "${doc}" ]; then
-              cp "${doc}" "${STAGE_DIR}/$(basename "${doc}")"
-            fi
-          done
-
-          tar -C dist -czf "dist/${PKG_NAME}.tar.gz" "${PKG_NAME}"
-          (
-            cd dist
-            if command -v sha256sum >/dev/null 2>&1; then
-              sha256sum "${PKG_NAME}.tar.gz" > "${PKG_NAME}.tar.gz.sha256"
-            else
-              shasum -a 256 "${PKG_NAME}.tar.gz" > "${PKG_NAME}.tar.gz.sha256"
-            fi
-          )
+        run: ./scripts/sh/ci_package_unix_release.sh
 
       - name: Stage and package release & PDB symbol archives (Windows MSVC)
         if: matrix.kind == 'native' && matrix.archive == 'zip'
@@ -726,71 +602,7 @@ jobs:
           TAG: ${{ github.ref_name }}
           TARGET: ${{ matrix.target }}
           KIND: ${{ matrix.kind }}
-        run: |
-          set -euo pipefail
-          PKG_NAME="rook-${TAG}-${TARGET}"
-          STAGE_DIR="dist/${PKG_NAME}"
-          mkdir -p "${STAGE_DIR}"
-
-          BASE_SIMD="-C target-feature=+simd128,+bulk-memory,+mutable-globals,+sign-ext,+nontrapping-fptoint"
-          RELAXED_SIMD="-C target-feature=+simd128,+relaxed-simd,+tail-call,+bulk-memory,+mutable-globals,+sign-ext,+nontrapping-fptoint"
-          OPT_COMMON=(--converge --enable-simd --enable-bulk-memory --enable-sign-ext --enable-nontrapping-float-to-int --enable-mutable-globals --enable-reference-types --enable-multivalue --strip-dwarf --strip-producers)
-
-          # Build host `rook-bench` for WebAssembly benchmark shards (`wasip1` & `wasm-esm`)
-          if [ "${KIND}" != "wasip2" ]; then
-            cargo build --release --locked -p rook-bench --bins
-          fi
-
-          if [ "${KIND}" = "wasip1" ]; then
-            mkdir -p "${STAGE_DIR}/bin"
-            RUSTFLAGS="${BASE_SIMD}" cargo build --locked -p rook-driver --bins --target wasm32-wasip1 --profile wasm-dist
-            wasm-opt -O3 "${OPT_COMMON[@]}" target/wasm32-wasip1/wasm-dist/rook.wasm -o "${STAGE_DIR}/bin/rook.wasm"
-            wasm-opt -O3 "${OPT_COMMON[@]}" target/wasm32-wasip1/wasm-dist/rook-fc1.wasm -o "${STAGE_DIR}/bin/rook-fc1.wasm"
-
-            RUSTFLAGS="${RELAXED_SIMD}" cargo build --locked -p rook-driver --bin rook --target wasm32-wasip1 --profile wasm-dist
-            wasm-opt -O3 --enable-relaxed-simd --enable-tail-call "${OPT_COMMON[@]}" \
-              target/wasm32-wasip1/wasm-dist/rook.wasm -o "${STAGE_DIR}/bin/rook-relaxed-simd.wasm"
-
-            for w in "${STAGE_DIR}/bin/"*.wasm; do
-              wasm-tools validate --features all "${w}"
-            done
-          elif [ "${KIND}" = "wasip2" ]; then
-            mkdir -p "${STAGE_DIR}/bin" "${STAGE_DIR}/share/wit"
-            RUSTFLAGS="${BASE_SIMD}" cargo build --locked -p rook-driver --bin rook --target wasm32-wasip2 --profile wasm-dist
-            cp target/wasm32-wasip2/wasm-dist/rook.wasm "${STAGE_DIR}/bin/rook_component.wasm"
-            wasm-tools validate --features all "${STAGE_DIR}/bin/rook_component.wasm"
-            cp share/wit/rook.wit "${STAGE_DIR}/share/wit/rook.wit"
-          elif [ "${KIND}" = "wasm-esm" ]; then
-            RUSTFLAGS="${BASE_SIMD}" cargo build --locked -p rook-wasm --target wasm32-unknown-unknown --profile wasm-dist
-            wasm-opt -O3 "${OPT_COMMON[@]}" \
-              target/wasm32-unknown-unknown/wasm-dist/rook_wasm.wasm -o "${STAGE_DIR}/rook_wasm_simd128.wasm"
-
-            RUSTFLAGS="${RELAXED_SIMD}" cargo build --locked -p rook-wasm --target wasm32-unknown-unknown --profile wasm-dist
-            wasm-opt -O3 --enable-relaxed-simd --enable-tail-call "${OPT_COMMON[@]}" \
-              target/wasm32-unknown-unknown/wasm-dist/rook_wasm.wasm -o "${STAGE_DIR}/rook_wasm_relaxed_simd.wasm"
-
-            RUSTFLAGS="${BASE_SIMD}" cargo build --locked -p rook-wasm --target wasm32-unknown-unknown --profile wasm-size
-            wasm-opt -Oz "${OPT_COMMON[@]}" \
-              target/wasm32-unknown-unknown/wasm-size/rook_wasm.wasm -o "${STAGE_DIR}/rook_wasm_size.wasm"
-
-            for w in "${STAGE_DIR}/"*.wasm; do
-              wasm-tools validate --features all "${w}"
-            done
-            cp share/wasm/rook.mjs share/wasm/rook_worker.mjs share/wasm/rook.d.ts share/wasm/package.json "${STAGE_DIR}/"
-          fi
-
-          for doc in LICENSE README.md ARCHITECTURE.md USAGE.md BENCHMARKS.md third_party/NOTICE; do
-            if [ -f "${doc}" ]; then
-              cp "${doc}" "${STAGE_DIR}/$(basename "${doc}")"
-            fi
-          done
-
-          tar -C dist -czf "dist/${PKG_NAME}.tar.gz" "${PKG_NAME}"
-          (cd dist && sha256sum "${PKG_NAME}.tar.gz" > "${PKG_NAME}.tar.gz.sha256")
-
-          if [ "${KIND}" = "wasm-esm" ]; then
-            (cd dist && zip -rq "${PKG_NAME}.zip" "${PKG_NAME}" && sha256sum "${PKG_NAME}.zip" > "${PKG_NAME}.zip.sha256")
-          fi
+        run: ./scripts/sh/ci_package_wasm_release.sh
 
       - name: Install XQuartz Cairo/X11 libraries for CRAN macOS R `svg()` baseline
         if: matrix.bench == true && matrix.os == 'macos-latest'
@@ -815,46 +627,7 @@ jobs:
           TAG: ${{ github.ref_name }}
           TARGET: ${{ matrix.target }}
           KIND: ${{ matrix.kind }}
-        run: |
-          set -euo pipefail
-          PKG_NAME="rook-${TAG}-${TARGET}"
-          SMOKE_DIR="${RUNNER_TEMP}/rook-release-smoke-${TARGET}"
-          rm -rf "${SMOKE_DIR}"
-          mkdir -p "${SMOKE_DIR}"
-          tar -xzf "dist/${PKG_NAME}.tar.gz" -C "${SMOKE_DIR}"
-          EXT_ROOT="${SMOKE_DIR}/${PKG_NAME}"
-
-          if [ "${KIND}" = "wasip1" ]; then
-            wasmtime run -W simd=y,relaxed-simd=y,tail-call=y --dir=. "${EXT_ROOT}/bin/rook.wasm" run -O3 benches/01_mandelbrot.R
-            wasmtime run -W simd=y,relaxed-simd=y,tail-call=y --dir=. "${EXT_ROOT}/bin/rook-relaxed-simd.wasm" run -O3 benches/01_mandelbrot.R
-          elif [ "${KIND}" = "wasip2" ]; then
-            wasmtime run -S cli-exit-with-code=y -W simd=y --dir=. "${EXT_ROOT}/bin/rook_component.wasm" --version
-          elif [ "${KIND}" = "wasm-esm" ]; then
-            SIMD_RAW="$(wc -c < "${EXT_ROOT}/rook_wasm_simd128.wasm")"
-            SIMD_GZ="$(gzip -9 -c "${EXT_ROOT}/rook_wasm_simd128.wasm" | wc -c)"
-            SIZE_RAW="$(wc -c < "${EXT_ROOT}/rook_wasm_size.wasm")"
-            SIZE_GZ="$(gzip -9 -c "${EXT_ROOT}/rook_wasm_size.wasm" | wc -c)"
-            echo "WASM bundle sizes: simd128=${SIMD_RAW}B (${SIMD_GZ}B gz), size=${SIZE_RAW}B (${SIZE_GZ}B gz)"
-            test "${SIMD_RAW}" -le 10485760
-            test "${SIMD_GZ}" -le 3670016
-            test "${SIZE_RAW}" -le 8388608
-            test "${SIZE_GZ}" -le 3145728
-
-            EXT_ROOT="${EXT_ROOT}" node --input-type=module -e '
-              import assert from "node:assert/strict";
-              import fs from "node:fs";
-              import path from "node:path";
-              import { pathToFileURL } from "node:url";
-              const root = process.env.EXT_ROOT;
-              const { RookWasm } = await import(pathToFileURL(path.join(root, "rook.mjs")).href);
-              const rw = await RookWasm.instantiate(new Uint8Array(fs.readFileSync(path.join(root, "rook_wasm_simd128.wasm"))));
-              const sess = rw.createSession();
-              sess.bindFloat64Vector("v", new Float64Array([1.0, 2.0, 3.0, 4.0]));
-              const res = sess.eval("v * 3.0");
-              assert.deepEqual(Array.from(sess.getFloat64View(res.valueId)), [3.0, 6.0, 9.0, 12.0]);
-              sess.dispose();
-            '
-          fi
+        run: ./scripts/sh/ci_smoke_wasm_release.sh
 
       - name: Smoke-test packaged release archive out-of-tree
         if: matrix.kind == 'native' && matrix.pgo == true
@@ -1012,37 +785,11 @@ jobs:
         shell: bash
         env:
           TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          TOOL_DIR="${RUNNER_TEMP}/rook-release-tool"
-          rm -rf "${TOOL_DIR}"
-          mkdir -p "${TOOL_DIR}"
-          tar -xzf "release-assets/rook-${TAG}-x86_64-unknown-linux-gnu.tar.gz" -C "${TOOL_DIR}"
-
-          ROOK_BENCH_BIN="${TOOL_DIR}/rook-${TAG}-x86_64-unknown-linux-gnu/bin/rook-bench"
-          SUMMARY_MD="rook-${TAG}-benchmarks.md"
-
-          "${ROOK_BENCH_BIN}" release-report \
-            --tag "${TAG}" \
-            --json-dir release-assets \
-            --require-all-targets \
-            --markdown-out "release-assets/${SUMMARY_MD}" \
-            --release-body-out release-body.md
-
-          (
-            cd release-assets
-            sha256sum "${SUMMARY_MD}" > "${SUMMARY_MD}.sha256"
-          )
-          cat release-body.md >> "${GITHUB_STEP_SUMMARY}"
+        run: ./scripts/sh/ci_aggregate_release.sh report
 
       - name: Generate and verify consolidated SHA256SUMS.txt
         shell: bash
-        run: |
-          set -euo pipefail
-          cd release-assets
-          cat *.sha256 | LC_ALL=C sort -k2 > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-          sha256sum -c SHA256SUMS.txt
+        run: ./scripts/sh/ci_aggregate_release.sh checksums
 
       - name: Generate SLSA build provenance attestations
         uses: actions/attest-build-provenance@v4

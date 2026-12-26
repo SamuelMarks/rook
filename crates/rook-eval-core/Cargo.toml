@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+[package]
+name = "rook-eval-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Core R 4.x VM, COW RVal, AST lowering, subsetting, arithmetic, OOP, debugger, profiler, and hexagonal domain ports"
+
+[dependencies]
+rook-ast.workspace = true
+rook-core.workspace = true
+rook-error.workspace = true
+rook-lexer.workspace = true
+rook-parser.workspace = true
+rook-rt-core.workspace = true
+rook-rt-ffi.workspace = true
+rook-rt-graphics.workspace = true
+rook-rt-io.workspace = true
+rook-rt-linalg.workspace = true
+rook-rt-stats.workspace = true
+rook-rt-text.workspace = true
+rook-source.workspace = true
+
+[lints]
+workspace = true

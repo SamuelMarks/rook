@@ -13,9 +13,23 @@ members = [
     "crates/rook-sema",
     "crates/rook-hlrir",
     "crates/rook-rir",
+    "crates/rook-rt-core",
+    "crates/rook-rt-linalg",
+    "crates/rook-rt-stats",
+    "crates/rook-rt-text",
+    "crates/rook-rt-io",
+    "crates/rook-rt-graphics",
+    "crates/rook-rt-ffi",
     "crates/rook-rt",
     "crates/rook-ext-sdk",
     "crates/rook-codegen",
+    "crates/rook-eval-core",
+    "crates/rook-eval-fast",
+    "crates/rook-eval-data",
+    "crates/rook-eval-stats",
+    "crates/rook-eval-io",
+    "crates/rook-eval-pkg",
+    "crates/rook-eval-graphics",
     "crates/rook-eval",
     "crates/rook-wasm",
     "crates/rook-driver",
@@ -30,7 +44,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.0.1"
+version = "0.0.2"
 edition = "2024"
 license = "Apache-2.0 WITH LLVM-exception"
 readme = "README.md"
@@ -42,31 +56,47 @@ categories = ["compilers"]
 derive_more = { version = "2", default-features = false, features = ["std", "display", "error", "from"] }
 rayon = { version = "1.10", default-features = false }
 regex = { version = "1.11", default-features = false, features = ["std", "perf", "unicode"] }
+serde = { version = "1", default-features = false, features = ["std", "derive"] }
 serde_json = { version = "1", default-features = false, features = ["std"] }
 syn = { version = "2", default-features = false, features = ["full", "parsing"] }
-rook-error = { path = "crates/rook-error", version = "0.0.1" }
-rook-source = { path = "crates/rook-source", version = "0.0.1" }
-rook-core = { path = "crates/rook-core", version = "0.0.1" }
-rook-lexer = { path = "crates/rook-lexer", version = "0.0.1" }
-rook-ast = { path = "crates/rook-ast", version = "0.0.1" }
-rook-parser = { path = "crates/rook-parser", version = "0.0.1" }
-rook-unparser = { path = "crates/rook-unparser", version = "0.0.1" }
-rook-sema = { path = "crates/rook-sema", version = "0.0.1" }
-rook-hlrir = { path = "crates/rook-hlrir", version = "0.0.1" }
-rook-rir = { path = "crates/rook-rir", version = "0.0.1" }
-rook-rt = { path = "crates/rook-rt", version = "0.0.1" }
-rook-ext-sdk = { path = "crates/rook-ext-sdk", version = "0.0.1" }
-rook-codegen = { path = "crates/rook-codegen", version = "0.0.1" }
-rook-eval = { path = "crates/rook-eval", version = "0.0.1" }
-rook-lit = { path = "crates/tools/rook-lit", version = "0.0.1" }
-rook-doc-check = { path = "crates/tools/rook-doc-check", version = "0.0.1" }
-rook-cov-check = { path = "crates/tools/rook-cov-check", version = "0.0.1" }
+rook-error = { path = "crates/rook-error", version = "0.0.2" }
+rook-source = { path = "crates/rook-source", version = "0.0.2" }
+rook-core = { path = "crates/rook-core", version = "0.0.2" }
+rook-lexer = { path = "crates/rook-lexer", version = "0.0.2" }
+rook-ast = { path = "crates/rook-ast", version = "0.0.2" }
+rook-parser = { path = "crates/rook-parser", version = "0.0.2" }
+rook-unparser = { path = "crates/rook-unparser", version = "0.0.2" }
+rook-sema = { path = "crates/rook-sema", version = "0.0.2" }
+rook-hlrir = { path = "crates/rook-hlrir", version = "0.0.2" }
+rook-rir = { path = "crates/rook-rir", version = "0.0.2" }
+rook-rt-core = { path = "crates/rook-rt-core", version = "0.0.2" }
+rook-rt-linalg = { path = "crates/rook-rt-linalg", version = "0.0.2" }
+rook-rt-stats = { path = "crates/rook-rt-stats", version = "0.0.2" }
+rook-rt-text = { path = "crates/rook-rt-text", version = "0.0.2" }
+rook-rt-io = { path = "crates/rook-rt-io", version = "0.0.2" }
+rook-rt-graphics = { path = "crates/rook-rt-graphics", version = "0.0.2" }
+rook-rt-ffi = { path = "crates/rook-rt-ffi", version = "0.0.2" }
+rook-rt = { path = "crates/rook-rt", version = "0.0.2" }
+rook-ext-sdk = { path = "crates/rook-ext-sdk", version = "0.0.2" }
+rook-codegen = { path = "crates/rook-codegen", version = "0.0.2" }
+rook-eval-core = { path = "crates/rook-eval-core", version = "0.0.2" }
+rook-eval-fast = { path = "crates/rook-eval-fast", version = "0.0.2" }
+rook-eval-data = { path = "crates/rook-eval-data", version = "0.0.2" }
+rook-eval-stats = { path = "crates/rook-eval-stats", version = "0.0.2" }
+rook-eval-io = { path = "crates/rook-eval-io", version = "0.0.2" }
+rook-eval-pkg = { path = "crates/rook-eval-pkg", version = "0.0.2" }
+rook-eval-graphics = { path = "crates/rook-eval-graphics", version = "0.0.2" }
+rook-eval = { path = "crates/rook-eval", version = "0.0.2" }
+rook-lit = { path = "crates/tools/rook-lit", version = "0.0.2" }
+rook-doc-check = { path = "crates/tools/rook-doc-check", version = "0.0.2" }
+rook-cov-check = { path = "crates/tools/rook-cov-check", version = "0.0.2" }
 
 [workspace.lints.rust]
 missing_docs = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 
 [workspace.lints.rustdoc]
+all = { level = "deny", priority = -1 }
 broken_intra_doc_links = "deny"
 private_intra_doc_links = "deny"
 bare_urls = "deny"
@@ -100,6 +130,13 @@ cast_sign_loss = "deny"
 cast_precision_loss = "deny"
 arithmetic_side_effects = "deny"
 wildcard_enum_match_arm = "deny"
+allow_attributes_without_reason = "deny"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.test]
+debug = "line-tables-only"
 
 [profile.release]
 opt-level = 3

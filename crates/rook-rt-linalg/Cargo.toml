@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+[package]
+name = "rook-rt-linalg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+readme = "../../README.md"
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Clean-room R dense, blocked, complex, and sparse CSC linear algebra and BLAS/LAPACK runtime kernels."
+
+[dependencies]
+rook-core.workspace = true
+rook-error.workspace = true
+rook-rt-core.workspace = true
+
+[lints]
+workspace = true

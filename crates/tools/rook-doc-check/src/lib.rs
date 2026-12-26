@@ -1,46 +1,63 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-//! AST-level documentation and SPDX license header verifier (`rook-doc-check`).
+//! Parallel and incremental multi-language documentation, SPDX, and line-budget verifier (`rook-doc-check`).
 //!
-//! Parses every `.rs` source file in a directory tree with `syn` to guarantee:
-//! 1. Mandatory `Apache-2.0 WITH LLVM-exception` SPDX line-1 headers on `.rs`, `.toml`,
-//!    `.R`, `.hlrir`, and `.rir` files.
-//! 2. Non-empty file-level `//!` documentation on every `.rs` file.
-//! 3. Non-empty `///` documentation on every module, struct, enum, variant, field, trait,
-//!    type alias, const, static, function, and method.
-//! 4. Explicit `# Arguments` documentation naming every non-`self` parameter in backticks.
-//! 5. Explicit `# Returns` and `# Errors` sections on every non-`#[test]` function or
-//!    method returning a `Result` / `RookResult`.
+//! Guarantees 100.00% documentation and SPDX compliance across `*.rs`, `*.py`, `*.sh`, `*.wit`,
+//! `*.wat`, `*.mjs`, `*.d.ts`, `*.h`, `library/**/*.R`, `*.Rd`, `*.toml`, `*.hlrir`, `*.rir`, and `*.spec`.
 
-/// Pure-Rust WIT, WAT, and ESM/TypeScript documentation verifiers.
+/// Pure-Rust `.h`, bundled stdlib `.R`, and `.Rd` documentation verifiers.
+pub mod c_r_rd_ast;
+/// `FNV-1a` content-hash cache for sub-30ms incremental sweeps.
+pub mod cache;
+/// Command-line argument parser and execution driver (`--workspace`, `--files`, `--cache`, `--max-lines`).
+pub mod cli;
+/// Hexagonal filesystem port (`DocFs`) and SPDX/BOM constants.
+pub mod fs_port;
+/// Pure-Rust ESM `.mjs` and TypeScript `.d.ts` JSDoc/TSDoc verifier.
+pub mod jsts_ast;
+/// Physical line-budget checks enforcing `< 2,000` lines (`1,999` max).
+pub mod line_budget;
+/// Backwards-compatible multi-language verifier re-export facade.
 pub mod multi_lang;
+/// Pure-Rust Python (`*.py`) 100% docstring, type-annotation, and `< 2,000`-line verifier.
+pub mod python_ast;
+/// `syn`-powered Rust (`*.rs`) 100% AST documentation and single-`RookError` policy verifier.
+pub mod rust_ast;
+/// AST and token-level Rust architectural policy checks (zero `unwrap`/banned `allow`/`dyn Error`).
+pub mod rust_policy;
+/// Pure-Rust POSIX/Bash (`*.sh`) 100% documentation, strict-mode, and `< 2,000`-line verifier.
+pub mod shell_ast;
+/// Pure-Rust `.wit` and `.wat` documentation verifiers.
+pub mod wit_wat_ast;
 
-use multi_lang::{
-    check_c_header_file, check_jsts_file, check_r_stdlib_file, check_rd_file, check_wat_file,
-    check_wit_file,
+pub use cache::{CachedFileStamp, DOC_CACHE_SCHEMA_VERSION, DocCheckCache, fnv1a_64};
+pub use cli::{DocCheckCliConfig, cli_exit_code, parse_cli_args, run_cli_with_fs};
+pub use fs_port::{DocFs, StdDocFs};
+pub use line_budget::{
+    HARD_MAX_SOURCE_LINES, MAX_SOURCE_LINES, SOFT_MAX_SOURCE_LINES, check_line_budget,
 };
+
+use c_r_rd_ast::{check_c_header_file, check_r_stdlib_file, check_rd_file};
+use fs_port::{HASH_SPDX_HEADER, SLASH_SPDX_HEADER, strip_bom_and_require_spdx};
+use jsts_ast::check_jsts_file;
+use python_ast::check_python_file;
+use rayon::prelude::*;
 use rook_error::{RookError, RookResult};
+use rust_ast::check_rust_ast;
+use shell_ast::check_shell_file;
 use std::ffi::OsStr;
-use std::fs;
 use std::path::{Path, PathBuf};
-use syn::{
-    Attribute, Field, FnArg, ImplItem, Item, Lit, Meta, Pat, ReturnType, Signature, TraitItem, Type,
-};
+use wit_wat_ast::{check_wat_file, check_wit_file};
 
-/// UTF-8 byte-order mark (`U+FEFF`) forbidden before line-1 SPDX headers.
-const UTF8_BOM: char = '\u{feff}';
-
-/// Expected line-1 SPDX header prefix for Rust `.rs` files.
-const RUST_SPDX_HEADER: &str = "// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception";
-
-/// Expected line-1 SPDX header prefix for `.toml`, `.R`, `.hlrir`, and `.rir` files.
-const HASH_SPDX_HEADER: &str = "# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception";
-
-/// File category determining which SPDX and documentation checks apply.
+/// File category determining which SPDX, line-budget, and AST documentation checks apply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileCheckKind {
-    /// Rust source file requiring `// SPDX-...` header + full AST documentation coverage.
+    /// Rust source file requiring `// SPDX-...` header + 100% AST documentation coverage.
     Rust,
-    /// Config, R, or IR file requiring `# SPDX-...` header on line 1.
+    /// Python source file requiring `# SPDX-...`, `< 2,000` lines, and 100% docstrings + type annotations.
+    PythonAstDoc,
+    /// POSIX/Bash shell script requiring shebang, `# SPDX-...`, `< 2,000` lines, and 100% `@function`/`@arg` docs.
+    ShellAstDoc,
+    /// Config, R test, or IR file requiring `# SPDX-...` header on line 1.
     HashSpdx,
     /// WASI Preview 2 `.wit` contract requiring `// SPDX-...` + 100% `///` WIT item/parameter docs.
     SlashSpdxWit,
@@ -50,7 +67,7 @@ pub enum FileCheckKind {
     JsTsAstDoc,
     /// Public `C23` extension header `.h` requiring `/* SPDX-... */` + `@file` + 100% Doxygen docs.
     CHeaderAstDoc,
-    /// Bundled clean-room stdlib `.R` module under `library/` requiring `# SPDX-...` + `#' @module` + 100% `#' @param`/`@returns`.
+    /// Bundled clean-room stdlib `.R` module under `library/` requiring `# SPDX-...` + `#' @module` + `#' @param`/`@returns`.
     RStdlibDoc,
     /// R documentation `.Rd` manual page requiring `% SPDX-...` + `\name`, `\title`, `\description`, and balanced braces.
     RdDoc,
@@ -69,6 +86,8 @@ pub enum FileCheckKind {
 pub fn classify_path(path: &Path) -> FileCheckKind {
     match path.extension().and_then(OsStr::to_str) {
         Some("rs") => FileCheckKind::Rust,
+        Some("py") => FileCheckKind::PythonAstDoc,
+        Some("sh") => FileCheckKind::ShellAstDoc,
         Some("h") => FileCheckKind::CHeaderAstDoc,
         Some("R") if path.components().any(|c| c.as_os_str() == "library") => {
             FileCheckKind::RStdlibDoc
@@ -82,77 +101,18 @@ pub fn classify_path(path: &Path) -> FileCheckKind {
     }
 }
 
-/// Hexagonal filesystem port enabling deterministic cross-platform fault injection in tests.
-pub trait DocFs {
-    /// Lists sorted `(entry_path, is_dir)` pairs inside `dir`.
-    ///
-    /// # Arguments
-    /// * `dir` - Directory path to scan.
-    ///
-    /// # Returns
-    /// Sorted list of `(PathBuf, bool)` child entries.
-    ///
-    /// # Errors
-    /// Returns [`RookError::Io`] if reading `dir` fails.
-    fn read_dir_sorted(&self, dir: &Path) -> RookResult<Vec<(PathBuf, bool)>>;
-
-    /// Reads the UTF-8 contents of `path`.
-    ///
-    /// # Arguments
-    /// * `path` - File path to read.
-    ///
-    /// # Returns
-    /// Owned UTF-8 string.
-    ///
-    /// # Errors
-    /// Returns [`RookError::Io`] if reading or UTF-8 decoding fails.
-    fn read_to_string(&self, path: &Path) -> RookResult<String>;
-}
-
-/// Production [`DocFs`] backed by portable `std::fs` operations.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct StdDocFs;
-
-impl DocFs for StdDocFs {
-    /// Lists sorted `(entry_path, is_dir)` pairs inside `dir` via `std::fs::read_dir`.
-    ///
-    /// # Arguments
-    /// * `dir` - Directory path to scan.
-    ///
-    /// # Returns
-    /// Sorted list of `(PathBuf, bool)` child entries.
-    ///
-    /// # Errors
-    /// Returns [`RookError::Io`] annotated with `dir` on failure.
-    fn read_dir_sorted(&self, dir: &Path) -> RookResult<Vec<(PathBuf, bool)>> {
-        let mut paths: Vec<PathBuf> = fs::read_dir(dir)
-            .map_err(|e| RookError::io_with_path(dir, e))?
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .collect();
-        paths.sort();
-        Ok(paths
-            .into_iter()
-            .map(|path| {
-                let is_dir = path.is_dir();
-                (path, is_dir)
-            })
-            .collect())
-    }
-
-    /// Reads UTF-8 text from `path` via `std::fs::read_to_string`.
-    ///
-    /// # Arguments
-    /// * `path` - File path to read.
-    ///
-    /// # Returns
-    /// Owned UTF-8 string.
-    ///
-    /// # Errors
-    /// Returns [`RookError::Io`] annotated with `path` on failure.
-    fn read_to_string(&self, path: &Path) -> RookResult<String> {
-        fs::read_to_string(path).map_err(|e| RookError::io_with_path(path, e))
-    }
+/// Recursively verifies SPDX headers and 100% documentation coverage under `root` in parallel.
+///
+/// # Arguments
+/// * `root` - Root workspace or crate directory to scan.
+///
+/// # Returns
+/// `Ok(usize)` with the count of checked non-ignored files when zero violations are found.
+///
+/// # Errors
+/// Returns [`RookError::Io`] on filesystem errors or [`RookError::ToolQualityGate`] on violations.
+pub fn check_directory(root: &Path) -> RookResult<usize> {
+    check_directory_with_fs(root, &StdDocFs)
 }
 
 /// Recursively verifies SPDX headers and 100% documentation coverage under `root` via `fs`.
@@ -165,13 +125,102 @@ impl DocFs for StdDocFs {
 /// `Ok(usize)` with the count of checked non-ignored files when zero violations are found.
 ///
 /// # Errors
-/// Returns [`RookError::Io`] if reading directories/files fails, or
-/// [`RookError::ToolQualityGate`] listing all violations if any check fails.
+/// Returns [`RookError::Io`] on filesystem errors or [`RookError::ToolQualityGate`] on violations.
 pub fn check_directory_with_fs(root: &Path, fs: &dyn DocFs) -> RookResult<usize> {
+    check_directory_with_options(root, fs, None, None)
+}
+
+/// Recursively collects candidate files under `root` and verifies them in parallel with `rayon`.
+///
+/// # Arguments
+/// * `root` - Root workspace or crate directory to scan.
+/// * `fs` - [`DocFs`] filesystem implementation.
+/// * `max_lines` - Optional explicit line-count ceiling applied to `.rs`/`.py`/`.sh` files.
+/// * `cache` - Optional mutable [`DocCheckCache`] accelerating unchanged files.
+///
+/// # Returns
+/// Count of checked non-ignored files when zero violations occur.
+///
+/// # Errors
+/// Returns [`RookError::Io`] on filesystem errors or [`RookError::ToolQualityGate`] on violations.
+pub fn check_directory_with_options(
+    root: &Path,
+    fs: &dyn DocFs,
+    max_lines: Option<usize>,
+    cache: Option<&mut DocCheckCache>,
+) -> RookResult<usize> {
+    let mut files = Vec::new();
+    collect_candidate_files(root, fs, &mut files)?;
+    check_files_with_options(&files, fs, max_lines, cache)
+}
+
+/// Verifies an explicit slice of file paths (e.g. staged `pre-commit` files) in parallel via `rayon`.
+///
+/// # Arguments
+/// * `paths` - Candidate file paths (ignored extensions are skipped automatically).
+/// * `fs` - [`DocFs`] filesystem implementation.
+/// * `max_lines` - Optional explicit line-count ceiling applied to `.rs`/`.py`/`.sh` files.
+/// * `cache` - Optional mutable [`DocCheckCache`] skipped when `max_lines` overrides defaults.
+///
+/// # Returns
+/// Count of checked non-ignored files when zero violations occur.
+///
+/// # Errors
+/// Returns [`RookError::Io`] on read failures or [`RookError::ToolQualityGate`] listing all violations.
+pub fn check_files_with_options(
+    paths: &[PathBuf],
+    fs: &dyn DocFs,
+    max_lines: Option<usize>,
+    mut cache: Option<&mut DocCheckCache>,
+) -> RookResult<usize> {
+    let mut targets: Vec<(PathBuf, FileCheckKind)> = Vec::new();
+    for path in paths {
+        let kind = classify_path(path);
+        if kind != FileCheckKind::Ignored {
+            targets.push((path.clone(), kind));
+        }
+    }
+
+    let mut loaded: Vec<(String, FileCheckKind, String, CachedFileStamp)> =
+        Vec::with_capacity(targets.len());
+    for (path, kind) in &targets {
+        let content = fs.read_to_string(path)?;
+        let display = path.to_string_lossy().into_owned();
+        let stamp = CachedFileStamp::from_content(&content);
+        if max_lines.is_none()
+            && cache
+                .as_deref()
+                .is_some_and(|c| c.is_fresh(&display, stamp))
+        {
+            continue;
+        }
+        loaded.push((display, *kind, content, stamp));
+    }
+
+    let outcomes: Vec<(String, CachedFileStamp, Vec<String>)> = loaded
+        .par_iter()
+        .map(|(display, kind, content, stamp)| {
+            let mut v = Vec::new();
+            check_file_content_with_max_lines(display, *kind, content, max_lines, &mut v);
+            (display.clone(), *stamp, v)
+        })
+        .collect();
+
     let mut violations = Vec::new();
-    let checked_count = walk_dir_recursive(root, fs, &mut violations)?;
+    for (display, stamp, file_v) in outcomes {
+        if file_v.is_empty() {
+            if max_lines.is_none()
+                && let Some(c) = cache.as_deref_mut()
+            {
+                let _ = c.entries.insert(display, stamp);
+            }
+        } else {
+            violations.extend(file_v);
+        }
+    }
+
     if violations.is_empty() {
-        Ok(checked_count)
+        Ok(targets.len())
     } else {
         let joined = violations.join("; ");
         Err(RookError::ToolQualityGate {
@@ -181,78 +230,54 @@ pub fn check_directory_with_fs(root: &Path, fs: &dyn DocFs) -> RookResult<usize>
     }
 }
 
-/// Recursively verifies SPDX headers and 100% documentation coverage under `root`.
+/// Recursively traverses `dir`, skipping ignored build/cache directories, collecting all files.
 ///
 /// # Arguments
-/// * `root` - Root workspace or crate directory to scan.
-///
-/// # Returns
-/// `Ok(usize)` with the count of checked non-ignored files when zero violations are found.
-///
-/// # Errors
-/// Returns [`RookError::Io`] if reading directories/files fails, or
-/// [`RookError::ToolQualityGate`] listing all violations if any check fails.
-pub fn check_directory(root: &Path) -> RookResult<usize> {
-    check_directory_with_fs(root, &StdDocFs)
-}
-
-/// Recursively walks `dir`, skipping `.git` and `target`, collecting violations into `violations`.
-///
-/// # Arguments
-/// * `dir` - Directory to traverse.
+/// * `dir` - Directory to scan.
 /// * `fs` - [`DocFs`] filesystem implementation.
-/// * `violations` - Mutable accumulator for human-readable violation strings.
+/// * `out` - Mutable list receiving discovered file paths.
 ///
 /// # Returns
-/// Count of checked files beneath `dir`.
+/// `Ok(())` once all non-skipped files under `dir` have been appended to `out`.
 ///
 /// # Errors
-/// Returns [`RookError::Io`] if directory listing or file reading fails.
-fn walk_dir_recursive(
+/// Returns [`RookError::Io`] if directory listing fails.
+pub(crate) fn collect_candidate_files(
     dir: &Path,
     fs: &dyn DocFs,
-    violations: &mut Vec<String>,
-) -> RookResult<usize> {
-    let entries = fs.read_dir_sorted(dir)?;
-
-    let mut count: usize = 0;
-    for (path, is_dir) in entries {
+    out: &mut Vec<PathBuf>,
+) -> RookResult<()> {
+    for (path, is_dir) in fs.read_dir_sorted(dir)? {
         if is_dir {
             if !is_skipped_dir(&path) {
-                count = count.saturating_add(walk_dir_recursive(&path, fs, violations)?);
+                collect_candidate_files(&path, fs, out)?;
             }
         } else {
-            let kind = classify_path(&path);
-            if kind != FileCheckKind::Ignored {
-                let content = fs.read_to_string(&path)?;
-                let display = path.to_string_lossy();
-                check_file_content(&display, kind, &content, violations);
-                count = count.saturating_add(1);
-            }
+            out.push(path);
         }
     }
-    Ok(count)
+    Ok(())
 }
 
-/// Determines whether directory `path` should be skipped during traversal (`.git` or `target`).
+/// Determines whether directory `path` is a VCS, build, or Python cache directory skipped on traversal.
 ///
 /// # Arguments
 /// * `path` - Directory path to inspect.
 ///
 /// # Returns
-/// `true` if the final component is `.git` or `target`, otherwise `false`.
+/// `true` if the final component is `.git`, `target`, `__pycache__`, `.mypy_cache`, `.pytest_cache`, or `.ruff_cache`.
 fn is_skipped_dir(path: &Path) -> bool {
     matches!(
         path.file_name().and_then(OsStr::to_str),
-        Some(".git" | "target")
+        Some(".git" | "target" | "__pycache__" | ".mypy_cache" | ".pytest_cache" | ".ruff_cache")
     )
 }
 
-/// Checks an in-memory file buffer according to its [`FileCheckKind`].
+/// Checks an in-memory file buffer according to its [`FileCheckKind`] using default line budgets.
 ///
 /// # Arguments
 /// * `display_path` - Human-readable path string for diagnostics.
-/// * `kind` - Verification mode (`Rust`, `HashSpdx`, or `Ignored`).
+/// * `kind` - Verification mode.
 /// * `content` - Full UTF-8 text of the file.
 /// * `violations` - Mutable accumulator receiving any discovered violations.
 pub fn check_file_content(
@@ -261,33 +286,42 @@ pub fn check_file_content(
     content: &str,
     violations: &mut Vec<String>,
 ) {
+    check_file_content_with_max_lines(display_path, kind, content, None, violations);
+}
+
+/// Checks an in-memory file buffer with an optional explicit `max_lines` override on `.rs`/`.py`/`.sh`.
+///
+/// # Arguments
+/// * `display_path` - Human-readable path string for diagnostics.
+/// * `kind` - Verification mode.
+/// * `content` - Full UTF-8 text of the file.
+/// * `max_lines` - Optional explicit physical line ceiling (`Some(n)` enforces `<= n` on `.rs` too).
+/// * `violations` - Mutable accumulator receiving any discovered violations.
+pub fn check_file_content_with_max_lines(
+    display_path: &str,
+    kind: FileCheckKind,
+    content: &str,
+    max_lines: Option<usize>,
+    violations: &mut Vec<String>,
+) {
+    if matches!(
+        kind,
+        FileCheckKind::Rust | FileCheckKind::PythonAstDoc | FileCheckKind::ShellAstDoc
+    ) {
+        let effective_limit = max_lines.unwrap_or(MAX_SOURCE_LINES);
+        check_line_budget(display_path, content, effective_limit, violations);
+    }
+
     match kind {
         FileCheckKind::Rust => {
-            let clean = content.strip_prefix(UTF8_BOM).map_or(content, |stripped| {
-                violations.push(format!(
-                    "{display_path}: unexpected UTF-8 BOM before line-1 SPDX header"
-                ));
-                stripped
-            });
-            if !clean.starts_with(RUST_SPDX_HEADER) {
-                violations.push(format!(
-                    "{display_path}: missing line-1 `{RUST_SPDX_HEADER}`"
-                ));
-            }
+            let clean =
+                strip_bom_and_require_spdx(display_path, content, SLASH_SPDX_HEADER, violations);
             check_rust_ast(display_path, clean, violations);
         }
+        FileCheckKind::PythonAstDoc => check_python_file(display_path, content, violations),
+        FileCheckKind::ShellAstDoc => check_shell_file(display_path, content, violations),
         FileCheckKind::HashSpdx => {
-            let clean = content.strip_prefix(UTF8_BOM).map_or(content, |stripped| {
-                violations.push(format!(
-                    "{display_path}: unexpected UTF-8 BOM before line-1 SPDX header"
-                ));
-                stripped
-            });
-            if !clean.starts_with(HASH_SPDX_HEADER) {
-                violations.push(format!(
-                    "{display_path}: missing line-1 `{HASH_SPDX_HEADER}`"
-                ));
-            }
+            let _ = strip_bom_and_require_spdx(display_path, content, HASH_SPDX_HEADER, violations);
         }
         FileCheckKind::SlashSpdxWit => check_wit_file(display_path, content, violations),
         FileCheckKind::SemicolonSpdxWat => check_wat_file(display_path, content, violations),
@@ -297,352 +331,4 @@ pub fn check_file_content(
         FileCheckKind::RdDoc => check_rd_file(display_path, content, violations),
         FileCheckKind::Ignored => {}
     }
-}
-
-/// Parses Rust `content` with `syn` and verifies file, module, type, field, fn, and arg docs.
-///
-/// # Arguments
-/// * `display_path` - File path label for violation messages.
-/// * `content` - Full Rust source code.
-/// * `violations` - Mutable list receiving violation descriptions.
-fn check_rust_ast(display_path: &str, content: &str, violations: &mut Vec<String>) {
-    let Ok(parsed) = syn::parse_file(content) else {
-        violations.push(format!("{display_path}: failed to parse Rust syntax"));
-        return;
-    };
-
-    if collect_doc_text(&parsed.attrs).trim().is_empty() {
-        violations.push(format!(
-            "{display_path}: missing file-level `//!` documentation"
-        ));
-    }
-
-    check_items(display_path, &parsed.items, violations);
-}
-
-/// Recursively verifies documentation invariants on a slice of `syn::Item` nodes.
-///
-/// # Arguments
-/// * `display_path` - File path label for violation messages.
-/// * `items` - AST items inside a file or inline module.
-/// * `violations` - Mutable list receiving violation descriptions.
-#[allow(clippy::wildcard_enum_match_arm)]
-fn check_items(display_path: &str, items: &[Item], violations: &mut Vec<String>) {
-    for item in items {
-        match item {
-            Item::Mod(item_mod) => {
-                let name = item_mod.ident.to_string();
-                require_doc(display_path, "module", &name, &item_mod.attrs, violations);
-                if let Some((_, inner_items)) = &item_mod.content {
-                    check_items(display_path, inner_items, violations);
-                }
-            }
-            Item::Struct(item_struct) => {
-                let name = item_struct.ident.to_string();
-                require_doc(
-                    display_path,
-                    "struct",
-                    &name,
-                    &item_struct.attrs,
-                    violations,
-                );
-                check_fields(display_path, &name, item_struct.fields.iter(), violations);
-            }
-            Item::Enum(item_enum) => {
-                let enum_name = item_enum.ident.to_string();
-                require_doc(
-                    display_path,
-                    "enum",
-                    &enum_name,
-                    &item_enum.attrs,
-                    violations,
-                );
-                for variant in &item_enum.variants {
-                    let vname = format!("{enum_name}::{}", variant.ident);
-                    require_doc(display_path, "variant", &vname, &variant.attrs, violations);
-                    check_fields(display_path, &vname, variant.fields.iter(), violations);
-                }
-            }
-            Item::Trait(item_trait) => {
-                let trait_name = item_trait.ident.to_string();
-                require_doc(
-                    display_path,
-                    "trait",
-                    &trait_name,
-                    &item_trait.attrs,
-                    violations,
-                );
-                check_trait_items(display_path, &trait_name, &item_trait.items, violations);
-            }
-            Item::Type(item_ty) => {
-                require_doc(
-                    display_path,
-                    "type alias",
-                    &item_ty.ident.to_string(),
-                    &item_ty.attrs,
-                    violations,
-                );
-            }
-            Item::Const(item_const) => {
-                require_doc(
-                    display_path,
-                    "const",
-                    &item_const.ident.to_string(),
-                    &item_const.attrs,
-                    violations,
-                );
-            }
-            Item::Static(item_static) => {
-                require_doc(
-                    display_path,
-                    "static",
-                    &item_static.ident.to_string(),
-                    &item_static.attrs,
-                    violations,
-                );
-            }
-            Item::Fn(item_fn) => {
-                check_callable(display_path, &item_fn.sig, &item_fn.attrs, violations);
-            }
-            Item::Impl(item_impl) => {
-                check_impl_items(display_path, &item_impl.items, violations);
-            }
-            _ => {}
-        }
-    }
-}
-
-/// Checks associated items inside a `trait` definition.
-///
-/// # Arguments
-/// * `display_path` - File path label for violation messages.
-/// * `trait_name` - Enclosing trait identifier.
-/// * `items` - Slice of [`TraitItem`] nodes.
-/// * `violations` - Mutable list receiving violation descriptions.
-#[allow(clippy::wildcard_enum_match_arm)]
-fn check_trait_items(
-    display_path: &str,
-    trait_name: &str,
-    items: &[TraitItem],
-    violations: &mut Vec<String>,
-) {
-    for item in items {
-        match item {
-            TraitItem::Fn(method) => {
-                check_callable(display_path, &method.sig, &method.attrs, violations);
-            }
-            TraitItem::Const(assoc_const) => {
-                let label = format!("{trait_name}::{}", assoc_const.ident);
-                require_doc(
-                    display_path,
-                    "trait const",
-                    &label,
-                    &assoc_const.attrs,
-                    violations,
-                );
-            }
-            _ => {}
-        }
-    }
-}
-
-/// Checks associated items inside an inherent or trait `impl` block.
-///
-/// # Arguments
-/// * `display_path` - File path label for violation messages.
-/// * `items` - Slice of [`ImplItem`] nodes.
-/// * `violations` - Mutable list receiving violation descriptions.
-#[allow(clippy::wildcard_enum_match_arm)]
-fn check_impl_items(display_path: &str, items: &[ImplItem], violations: &mut Vec<String>) {
-    for item in items {
-        match item {
-            ImplItem::Fn(method) => {
-                check_callable(display_path, &method.sig, &method.attrs, violations);
-            }
-            ImplItem::Const(assoc_const) => {
-                require_doc(
-                    display_path,
-                    "associated const",
-                    &assoc_const.ident.to_string(),
-                    &assoc_const.attrs,
-                    violations,
-                );
-            }
-            _ => {}
-        }
-    }
-}
-
-/// Verifies that every struct or enum-variant field has a non-empty `///` doc comment.
-///
-/// # Arguments
-/// * `display_path` - File path label for violation messages.
-/// * `owner` - Name of the enclosing struct or enum variant.
-/// * `fields` - Iterator over [`Field`] nodes.
-/// * `violations` - Mutable list receiving violation descriptions.
-fn check_fields<'a>(
-    display_path: &str,
-    owner: &str,
-    fields: impl Iterator<Item = &'a Field>,
-    violations: &mut Vec<String>,
-) {
-    for (idx, field) in fields.enumerate() {
-        let field_name = field
-            .ident
-            .as_ref()
-            .map_or_else(|| idx.to_string(), ToString::to_string);
-        let qualified = format!("{owner}.{field_name}");
-        require_doc(display_path, "field", &qualified, &field.attrs, violations);
-    }
-}
-
-/// Verifies summary, `# Arguments`, `# Returns`, and `# Errors` documentation on a function/method.
-///
-/// # Arguments
-/// * `display_path` - File path label for violation messages.
-/// * `sig` - Parsed function [`Signature`].
-/// * `attrs` - Outer attributes attached to the function/method.
-/// * `violations` - Mutable list receiving violation descriptions.
-fn check_callable(
-    display_path: &str,
-    sig: &Signature,
-    attrs: &[Attribute],
-    violations: &mut Vec<String>,
-) {
-    let fn_name = sig.ident.to_string();
-    let doc = collect_doc_text(attrs);
-    if doc.trim().is_empty() {
-        violations.push(format!("{display_path}: fn `{fn_name}` is missing docs"));
-        return;
-    }
-
-    let params = extract_param_names(sig);
-    if !params.is_empty() {
-        if !doc.contains("# Arguments") {
-            violations.push(format!(
-                "{display_path}: fn `{fn_name}` is missing `# Arguments` section"
-            ));
-        }
-        for param in &params {
-            let needle = format!("`{param}`");
-            if !doc.contains(&needle) {
-                violations.push(format!(
-                    "{display_path}: fn `{fn_name}` does not document argument `{param}`"
-                ));
-            }
-        }
-    }
-
-    if !has_test_attribute(attrs) && is_result_return(&sig.output) {
-        if !doc.contains("# Returns") {
-            violations.push(format!(
-                "{display_path}: fallible fn `{fn_name}` is missing `# Returns` section"
-            ));
-        }
-        if !doc.contains("# Errors") {
-            violations.push(format!(
-                "{display_path}: fallible fn `{fn_name}` is missing `# Errors` section"
-            ));
-        }
-    }
-}
-
-/// Extracts identifier names of all non-receiver typed parameters in `sig`.
-///
-/// # Arguments
-/// * `sig` - Function signature to inspect.
-///
-/// # Returns
-/// Ordered list of parameter identifier strings.
-fn extract_param_names(sig: &Signature) -> Vec<String> {
-    let mut names = Vec::new();
-    for input in &sig.inputs {
-        if let FnArg::Typed(pat_ty) = input
-            && let Pat::Ident(pat_ident) = &*pat_ty.pat
-        {
-            names.push(pat_ident.ident.to_string());
-        }
-    }
-    names
-}
-
-/// Determines whether `attrs` includes a `#[test]` attribute.
-///
-/// # Arguments
-/// * `attrs` - Attribute slice on a function item.
-///
-/// # Returns
-/// `true` if any attribute path ends with `test`, otherwise `false`.
-fn has_test_attribute(attrs: &[Attribute]) -> bool {
-    attrs.iter().any(|attr| {
-        attr.path()
-            .segments
-            .last()
-            .is_some_and(|seg| seg.ident == "test")
-    })
-}
-
-/// Determines whether a [`ReturnType`] refers to `Result` or `RookResult`.
-///
-/// # Arguments
-/// * `output` - Function return type AST node.
-///
-/// # Returns
-/// `true` when the return type is a path ending in `Result` or `RookResult`.
-fn is_result_return(output: &ReturnType) -> bool {
-    match output {
-        ReturnType::Default => false,
-        ReturnType::Type(_, ty) => {
-            if let Type::Path(type_path) = &**ty {
-                type_path.path.segments.last().is_some_and(|seg| {
-                    let name = seg.ident.to_string();
-                    name == "Result" || name == "RookResult"
-                })
-            } else {
-                false
-            }
-        }
-    }
-}
-
-/// Asserts that `attrs` contains non-empty `#[doc = "..."]` text, recording a violation otherwise.
-///
-/// # Arguments
-/// * `display_path` - File path label.
-/// * `kind` - Human-readable item kind (`"struct"`, `"field"`, etc.).
-/// * `name` - Item identifier label.
-/// * `attrs` - Attributes attached to the item.
-/// * `violations` - Mutable list receiving violation descriptions.
-fn require_doc(
-    display_path: &str,
-    kind: &str,
-    name: &str,
-    attrs: &[Attribute],
-    violations: &mut Vec<String>,
-) {
-    if collect_doc_text(attrs).trim().is_empty() {
-        violations.push(format!("{display_path}: {kind} `{name}` is missing docs"));
-    }
-}
-
-/// Concatenates all `#[doc = "..."]` string literals present in `attrs`.
-///
-/// # Arguments
-/// * `attrs` - Slice of `syn::Attribute` nodes.
-///
-/// # Returns
-/// Newline-joined documentation text.
-fn collect_doc_text(attrs: &[Attribute]) -> String {
-    let mut buf = String::new();
-    for attr in attrs {
-        if attr.path().is_ident("doc")
-            && let Meta::NameValue(nv) = &attr.meta
-            && let syn::Expr::Lit(expr_lit) = &nv.value
-            && let Lit::Str(lit_str) = &expr_lit.lit
-        {
-            buf.push_str(&lit_str.value());
-            buf.push(char::from(0x0A));
-        }
-    }
-    buf
 }

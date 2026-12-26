@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 #
-# Pre-commit configuration for the `rook` clean-room R compiler workspace.
+# Multi-stage incremental pre-commit configuration for the `rook` workspace (`*.rs`, `*.py`, `*.sh`).
 # Install locally with: `pre-commit install`
-# Run all hooks manually with: `pre-commit run --all-files`
-# Run full 100% branch-coverage gate: `pre-commit run --hook-stage manual rook-quality-check-all`
+# Run fast incremental hooks on staged files: `pre-commit run`
+# Run full workspace 100% branch-coverage gate locally: `pre-commit run --hook-stage manual rook-quality-check-all`
+# NOTE: NEVER run `git push`.
 
+minimum_pre_commit_version: "4.0.0"
+default_install_hook_types: [pre-commit]
 default_stages: [pre-commit]
-exclude: '^target$'
+exclude: '^target/'
 
 repos:
   # ============================================================================
@@ -32,73 +35,103 @@ repos:
         exclude: '^tests/conformance/'
 
   # ============================================================================
-  # 2. Rook Workspace Lint, Build, Test, & Quality Gates (local)
+  # 2. Fast Incremental Staged Gates (`*.rs`, `*.py`, `*.sh`) + Manual Full Gates
   # ============================================================================
   - repo: local
     hooks:
-      # --- Lint & Static Verification ---
-      - id: cargo-fmt
-        name: Rust formatting (cargo fmt --check)
-        entry: cargo fmt --all -- --check
+      # --- Staged Rust Formatting (< 50 ms on single-file edits) ---
+      - id: rustfmt-staged
+        name: Staged Rust formatting (rustfmt --edition 2024 --check)
+        entry: rustfmt --edition 2024 --check
         language: system
         types: [rust]
+        pass_filenames: true
+
+      # --- Staged Multi-Language 100% Doc, SPDX, & < 2,000-Line Gate (< 50 ms) ---
+      - id: rook-doc-check
+        name: Staged SPDX, < 2,000-line, & 100% AST documentation gate (rook-doc-check)
+        entry: scripts/sh/run_cached_quality_tool.sh rook-doc-check --cache target/rook-doc-check-cache.json --files
+        language: system
+        files: '\.(rs|py|sh|toml|R|hlrir|rir|spec|wit|wat|mjs|ts|h|Rd)$'
+        pass_filenames: true
+
+      # --- Staged Python (`*.py`) Formatting, Strict Lint, Strict Typing, & 100% Branch Coverage ---
+      - id: ruff-format
+        name: Python formatting (ruff format --check)
+        entry: ruff format --check
+        language: system
+        types: [python]
+        pass_filenames: true
+
+      - id: ruff-check
+        name: Python strict lints & docstrings (ruff check)
+        entry: ruff check
+        language: system
+        types: [python]
+        pass_filenames: true
+
+      - id: mypy-strict
+        name: Python strict static typing (mypy --strict)
+        entry: mypy scripts/py
+        language: system
+        types: [python]
         pass_filenames: false
 
-      - id: cargo-clippy
-        name: Rust lints (cargo clippy -D warnings)
+      - id: pytest-100-branch-cov
+        name: Python 100.00% statement & branch coverage (pytest --cov-branch)
+        entry: pytest --cov=scripts/py/rook_scripts --cov-branch
+        language: system
+        types: [python]
+        pass_filenames: false
+
+      # --- Staged Shell (`*.sh`) Formatting, Strict Lints, & 100% Function/Line/Branch Coverage ---
+      - id: shfmt-check
+        name: Shell formatting (shfmt -i 4 -bn -ci -sr -d)
+        entry: shfmt -i 4 -bn -ci -sr -d
+        language: system
+        types: [shell]
+        pass_filenames: true
+
+      - id: shellcheck-strict
+        name: Shell strict static analysis (shellcheck --enable=all --severity=style)
+        entry: shellcheck --external-sources --enable=all --severity=style
+        language: system
+        types: [shell]
+        pass_filenames: true
+
+      - id: rook-shell-100-cov
+        name: Shell 100.00% function, line, & branch coverage (rook-quality shell-cov)
+        entry: scripts/sh/run_cached_quality_tool.sh rook-quality shell-cov
+        language: system
+        types: [shell]
+        pass_filenames: false
+
+      # --- Affected-Crate Reverse-DAG Rust Gate (cargo-deny + clippy + tests + conditional docs) ---
+      - id: rook-affected-rust
+        name: Affected-crate reverse-DAG Rust clippy, tests, & cargo-deny (rook-quality pre-commit)
+        entry: scripts/sh/run_cached_quality_tool.sh rook-quality pre-commit --files
+        language: system
+        files: '(\.(rs|R|hlrir|rir|spec)$|Cargo\.toml$|Cargo\.lock$|clippy\.toml$|deny\.toml$|rust-toolchain\.toml$|\.cargo/config\.toml$)'
+        pass_filenames: true
+
+      # --- Manual Full-Workspace Safety Nets (pre-commit run --hook-stage manual) ---
+      - id: workspace-clippy-all
+        name: Full-workspace Clippy gate (cargo clippy --workspace -D warnings)
         entry: cargo clippy --workspace --all-targets --all-features -- -D warnings
         language: system
-        files: '(\.rs$|Cargo\.toml$|Cargo\.lock$|clippy\.toml$)'
         pass_filenames: false
+        stages: [manual]
 
-      - id: cargo-deny
-        name: License, ban, & source firewall (cargo deny)
-        entry: cargo deny check licenses bans sources
-        language: system
-        files: '(Cargo\.toml$|Cargo\.lock$|deny\.toml$)'
-        pass_filenames: false
-
-      - id: rustdoc
-        name: Rustdoc warnings check (RUSTDOCFLAGS=-D warnings)
-        entry: env RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --quiet
-        language: system
-        files: '(\.rs$|Cargo\.toml$|Cargo\.lock$)'
-        pass_filenames: false
-
-      - id: rook-doc-check
-        name: SPDX & 100% AST documentation gate (rook-doc-check)
-        entry: cargo test -p rook-doc-check --test doc_check_tests
-        language: system
-        files: '\.(rs|toml|R|hlrir|rir|spec|wit|wat|mjs|ts)$'
-        pass_filenames: false
-
-      # --- Build ---
-      - id: cargo-build
-        name: Workspace build (cargo build --workspace --all-targets --all-features)
-        entry: cargo build --workspace --all-targets --all-features
-        language: system
-        files: '(\.rs$|Cargo\.toml$|Cargo\.lock$)'
-        pass_filenames: false
-
-      # --- Test ---
-      - id: cargo-test
-        name: Workspace test suite (cargo test --workspace --all-targets --all-features)
-        entry: cargo test --workspace --all-targets --all-features
-        language: system
-        files: '(\.(rs|R|hlrir|rir|spec)$|Cargo\.toml$|Cargo\.lock$)'
-        pass_filenames: false
-
-      - id: cargo-test-doc
-        name: Workspace doctests (cargo test --workspace --doc --all-features)
+      - id: workspace-doctests
+        name: Full-workspace Rust doctests (cargo test --workspace --doc)
         entry: cargo test --workspace --doc --all-features
         language: system
-        files: '(\.rs$|Cargo\.toml$|Cargo\.lock$)'
         pass_filenames: false
+        stages: [manual]
 
-      # --- Manual Full 100% Branch-Coverage Gate ---
       - id: rook-quality-check-all
-        name: Full 6-gate quality & 100% branch coverage (rook-quality check-all)
-        entry: cargo run -p rook-quality -- check-all
+        name: Full multi-language (`*.rs`, `*.py`, `*.sh`) 100% branch-coverage gate (rook-quality check-all)
+        entry: scripts/sh/run_cached_quality_tool.sh rook-quality check-all
         language: system
         pass_filenames: false
         always_run: true

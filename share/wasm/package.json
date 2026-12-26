@@ -1,6 +1,6 @@
 {
   "name": "@rook-lang/wasm",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "description": "Zero-dependency WebAssembly SIMD128 ESM & TypeScript SDK for the clean-room rook R 4.x compiler and runtime.",
   "license": "Apache-2.0 WITH LLVM-exception",
   "type": "module",

@@ -1,5 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
+[target.aarch64-apple-darwin]
+# Enable Apple's parallel `ld_prime` linker (`-Wl,-ld_new`, superseding deprecated `-Wl,-ld_prime`)
+# alongside dead-dylib stripping for fast local incremental test/binary linking on Apple Silicon.
+rustflags = [
+    "-C", "link-arg=-Wl,-ld_new",
+    "-C", "link-arg=-Wl,-dead_strip_dylibs",
+]
+
+[target.x86_64-unknown-linux-gnu]
+# Route host linking through `lld` (`-fuse-ld=lld`) for parallel ELF linking on Linux x86_64.
+rustflags = [
+    "-C", "link-arg=-fuse-ld=lld",
+    "-C", "link-arg=-Wl,--as-needed",
+]
+
+[target.aarch64-unknown-linux-gnu]
+# Route host linking through `lld` (`-fuse-ld=lld`) for parallel ELF linking on Linux ARM64.
+rustflags = [
+    "-C", "link-arg=-fuse-ld=lld",
+    "-C", "link-arg=-Wl,--as-needed",
+]
+
 [target.x86_64-pc-windows-msvc]
 rustflags = [
     "-C", "link-arg=/STACK:8388608",

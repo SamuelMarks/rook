@@ -73,6 +73,18 @@ pub enum DiagnosticCode {
     BenchmarkProcessFailed,
     /// `E0706`: Output mismatch or version check failure against official GNU R.
     BenchmarkParityMismatch,
+    /// `E0707`: Source file exceeded the maximum permitted physical line count.
+    FileLineLimitExceeded,
+    /// `E0708`: Source file used a forbidden `#[allow(...)]` lint suppression attribute.
+    ForbiddenLintSuppression,
+    /// `E0709`: Source file used a forbidden error-handling or panic pattern.
+    ForbiddenErrorPattern,
+    /// `E0710`: Python (`*.py`) documentation, typing, lint, or 100% branch-coverage gate failed.
+    PythonQualityGateFailed,
+    /// `E0711`: Shell (`*.sh`) documentation, lint, formatting, or 100% branch-coverage gate failed.
+    ShellQualityGateFailed,
+    /// `E0712`: Workspace manifest or dependency-graph metadata failed validation.
+    WorkspaceMetadataParseError,
     /// `E0801`: Neither LLVM (`clang`/`clang-cl`) nor Visual Studio `cl.exe`/`link.exe` was found.
     MsvcToolchainNotFound,
     /// `E0802`: Discovered MSVC or Windows 10/11 SDK layout is missing required include/lib directories.
@@ -209,6 +221,12 @@ impl DiagnosticCode {
             Self::BenchmarkJsonParse => "E0704",
             Self::BenchmarkProcessFailed => "E0705",
             Self::BenchmarkParityMismatch => "E0706",
+            Self::FileLineLimitExceeded => "E0707",
+            Self::ForbiddenLintSuppression => "E0708",
+            Self::ForbiddenErrorPattern => "E0709",
+            Self::PythonQualityGateFailed => "E0710",
+            Self::ShellQualityGateFailed => "E0711",
+            Self::WorkspaceMetadataParseError => "E0712",
             Self::MsvcToolchainNotFound => "E0801",
             Self::WindowsSdkIncomplete => "E0802",
             Self::UnsupportedTargetSpec => "E0803",

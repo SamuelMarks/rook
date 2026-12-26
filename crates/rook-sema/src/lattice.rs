@@ -619,6 +619,9 @@ pub struct RTypeLattice {
 
 impl RTypeLattice {
     /// Unreachable dataflow bottom element (`⊥`).
+    ///
+    /// # Returns
+    /// Bottom [`RTypeLattice`] state (`RDataType::Bottom`).
     #[must_use]
     pub const fn bottom() -> Self {
         Self {
@@ -631,6 +634,9 @@ impl RTypeLattice {
     }
 
     /// Universal conservative dynamic top element (`⊤`).
+    ///
+    /// # Returns
+    /// Conservative top [`RTypeLattice`] state (`RDataType::AnySexp`).
     #[must_use]
     pub const fn top_any() -> Self {
         Self {

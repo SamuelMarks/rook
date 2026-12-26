@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //! Integration and branch-coverage tests for `rook-doc-check`.
 
+/// Extended branch-coverage tests for Python, Shell, CLI, cache, line-budget, and Rust AST policies.
+mod suite_ext;
+
 use rook_doc_check::{
-    DocFs, FileCheckKind, check_directory, check_directory_with_fs, check_file_content,
+    DocFs, FileCheckKind, StdDocFs, check_directory, check_directory_with_fs, check_file_content,
     classify_path,
 };
 use rook_error::{RookError, RookResult, ensure};
@@ -69,37 +72,28 @@ fn entire_rook_workspace_passes_100_percent_doc_and_spdx_check() -> RookResult<(
     ensure(checked >= 10, "expected workspace files to be checked")
 }
 
-/// Verifies [`classify_path`] and [`check_file_content`] across Rust, TOML/R/IR, and ignored files.
+/// Verifies [`classify_path`], derived traits, and [`check_file_content`] across core file kinds.
 #[test]
 fn classify_and_spdx_header_checks_cover_all_kinds() -> RookResult<()> {
+    let fs_copy = StdDocFs;
+    let fs_default = StdDocFs;
     ensure(
-        classify_path(Path::new("lib.rs")) == FileCheckKind::Rust,
-        "rs",
+        !format!("{fs_copy:?}{fs_default:?}{:?}", FileCheckKind::Rust).is_empty(),
+        "debug derives formatted",
     )?;
-    ensure(
-        classify_path(Path::new("Cargo.toml")) == FileCheckKind::HashSpdx,
-        "toml",
-    )?;
-    ensure(
-        classify_path(Path::new("test.R")) == FileCheckKind::HashSpdx,
-        "R",
-    )?;
-    ensure(
-        classify_path(Path::new("ir.hlrir")) == FileCheckKind::HashSpdx,
-        "hlrir",
-    )?;
-    ensure(
-        classify_path(Path::new("ir.rir")) == FileCheckKind::HashSpdx,
-        "rir",
-    )?;
-    ensure(
-        classify_path(Path::new("README.md")) == FileCheckKind::Ignored,
-        "md",
-    )?;
-    ensure(
-        classify_path(Path::new("LICENSE")) == FileCheckKind::Ignored,
-        "no ext",
-    )?;
+    for (p, expected) in [
+        ("lib.rs", FileCheckKind::Rust),
+        ("tool.py", FileCheckKind::PythonAstDoc),
+        ("run.sh", FileCheckKind::ShellAstDoc),
+        ("Cargo.toml", FileCheckKind::HashSpdx),
+        ("test.R", FileCheckKind::HashSpdx),
+        ("ir.hlrir", FileCheckKind::HashSpdx),
+        ("ir.rir", FileCheckKind::HashSpdx),
+        ("README.md", FileCheckKind::Ignored),
+        ("LICENSE", FileCheckKind::Ignored),
+    ] {
+        ensure(classify_path(Path::new(p)) == expected, p)?;
+    }
 
     let mut violations = Vec::new();
     check_file_content(
@@ -108,15 +102,13 @@ fn classify_and_spdx_header_checks_cover_all_kinds() -> RookResult<()> {
         "no header",
         &mut violations,
     );
-    ensure(violations.is_empty(), "ignored produces 0 violations")?;
-
     check_file_content(
         "ok.toml",
         FileCheckKind::HashSpdx,
         "# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception",
         &mut violations,
     );
-    ensure(violations.is_empty(), "valid hash spdx")?;
+    ensure(violations.is_empty(), "ignored and valid hash spdx")?;
 
     check_file_content(
         "bad.toml",
@@ -194,6 +186,7 @@ fn rust_ast_item_and_callable_checks_cover_all_branches() -> RookResult<()> {
         "}",
         "impl Sample for Wrap {",
         "    const ID: u32 = 1;",
+        "    /// Output type.",
         "    type Out = u32;",
         "    /// Computes pair.",
         "    /// # Arguments",
@@ -205,6 +198,8 @@ fn rust_ast_item_and_callable_checks_cover_all_branches() -> RookResult<()> {
         "    pub const ZERO: u32 = 0;",
         "    /// Fallible constructor.",
         "    /// # Arguments",
+        "    /// * `a` - First tuple part.",
+        "    /// * `_b` - Second tuple part.",
         "    /// * `raw` - Value.",
         "    /// # Returns",
         "    /// Wrapped value.",
@@ -220,8 +215,6 @@ fn rust_ast_item_and_callable_checks_cover_all_branches() -> RookResult<()> {
 
     let mut v_ok = Vec::new();
     check_file_content("valid.rs", FileCheckKind::Rust, &valid_src, &mut v_ok);
-    // Notice `impl Sample for Wrap { const ID: u32 = 1; }` intentionally lacked doc on `const ID`
-    // to exercise `ImplItem::Const` missing-doc branch; verify exact count == 1!
     ensure(
         v_ok.len() == 1,
         "expected only undocumented trait-impl const",
@@ -232,7 +225,7 @@ fn rust_ast_item_and_callable_checks_cover_all_branches() -> RookResult<()> {
         "mod nodoc {}",
         "struct Undoc { a: u32 }",
         "enum E { V }",
-        "trait T { const K: u32; fn f(x: u32); }",
+        "trait T { const K: u32; type Assoc; fn f(x: u32); }",
         "fn missing_sections(x: u32, y: u32) -> Result<u32, u32> { Ok(x + y) }",
         "/// Has summary only, missing sections and second parameter.",
         "/// `x` is mentioned without Arguments header.",
@@ -248,18 +241,23 @@ fn rust_ast_item_and_callable_checks_cover_all_branches() -> RookResult<()> {
     )
 }
 
-/// Verifies directory traversal skipping `.git` / `target` and reporting errors cleanly on all OSes.
+/// Verifies directory traversal skipping VCS/build/Python cache dirs and reporting I/O errors cleanly.
 #[test]
 fn directory_traversal_skips_ignored_dirs_and_reports_errors() -> RookResult<()> {
     let base = std::env::temp_dir().join("rook_doc_check_temp_tree");
     let _ = fs::remove_dir_all(&base);
-    fs::create_dir_all(base.join(".git"))?;
-    fs::create_dir_all(base.join("target"))?;
+    for skipped in [
+        ".git",
+        "target",
+        "__pycache__",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+    ] {
+        fs::create_dir_all(base.join(skipped))?;
+        fs::write(base.join(skipped).join("bad.rs"), "undocumented")?;
+    }
     fs::create_dir_all(base.join("sub"))?;
-
-    // Bad files inside `.git` and `target` must be skipped completely.
-    fs::write(base.join(".git/bad.rs"), "undocumented")?;
-    fs::write(base.join("target/bad.toml"), "no_spdx = true")?;
     fs::write(base.join("notes.txt"), "ignored extension")?;
     fs::write(base.join("sub/bad.toml"), "missing_spdx = 1")?;
 
@@ -294,19 +292,13 @@ fn directory_traversal_skips_ignored_dirs_and_reports_errors() -> RookResult<()>
     )
 }
 
-/// Exercises 100% of branches across `.wit`, `.wat`, `.mjs`, and `.d.ts` documentation verifiers.
+/// Exercises 100% of branches across `.wat` documentation verifiers.
 #[test]
-#[allow(clippy::too_many_lines)]
-fn wit_wat_mjs_and_dts_verifiers_cover_all_branches() -> RookResult<()> {
+fn wat_verifier_covers_all_branches() -> RookResult<()> {
     ensure(
-        classify_path(Path::new("rook.wit")) == FileCheckKind::SlashSpdxWit
-            && classify_path(Path::new("mod.wat")) == FileCheckKind::SemicolonSpdxWat
-            && classify_path(Path::new("rook.mjs")) == FileCheckKind::JsTsAstDoc
-            && classify_path(Path::new("rook.d.ts")) == FileCheckKind::JsTsAstDoc,
-        "classify_path recognizes wit, wat, mjs, and d.ts",
+        classify_path(Path::new("mod.wat")) == FileCheckKind::SemicolonSpdxWat,
+        "classify_path recognizes wat",
     )?;
-
-    // 1. `.wat` valid + BOM + missing SPDX + empty/missing `;;!`
     let mut wat_ok = Vec::new();
     check_file_content(
         "ok.wat",
@@ -326,9 +318,17 @@ fn wit_wat_mjs_and_dts_verifiers_cover_all_branches() -> RookResult<()> {
     ensure(
         wat_bad.len() == 3,
         "wat BOM + missing SPDX + empty ;;! summary caught",
+    )
+}
+
+/// Exercises 100% of branches across `.wit` documentation verifiers.
+#[test]
+fn wit_verifier_covers_all_branches() -> RookResult<()> {
+    ensure(
+        classify_path(Path::new("rook.wit")) == FileCheckKind::SlashSpdxWit,
+        "classify_path recognizes wit",
     )?;
 
-    // 2. `.wit` valid + all violation arms
     let valid_wit = [
         "// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception",
         "// section comment",
@@ -345,12 +345,12 @@ fn wit_wat_mjs_and_dts_verifiers_cover_all_branches() -> RookResult<()> {
         "    }",
         "    /// Point record.",
         "    record pt {",
-        "        /// X coord.",
+        "        /// X.",
         "        x: u32,",
         "    }",
         "    /// Item variant.",
         "    variant item {",
-        "        /// Empty.",
+        "        /// None.",
         "        none,",
         "    }",
         "    /// Helper with `a` and `b`.",
@@ -407,9 +407,16 @@ fn wit_wat_mjs_and_dts_verifiers_cover_all_branches() -> RookResult<()> {
         &bad_wit,
         &mut contract_bad,
     );
-    ensure(contract_bad.len() >= 7, "all wit violation arms covered")?;
+    ensure(contract_bad.len() >= 7, "all wit violation arms covered")
+}
 
-    // 3. `.mjs` & `.d.ts` valid + all violation arms (including nested generic/arrow params & EOF comment)
+/// Exercises 100% of branches across `.d.ts` TypeScript declaration documentation verifiers.
+#[test]
+fn dts_verifier_covers_all_branches() -> RookResult<()> {
+    ensure(
+        classify_path(Path::new("rook.d.ts")) == FileCheckKind::JsTsAstDoc,
+        "classify_path recognizes d.ts",
+    )?;
     let valid_dts = [
         "// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception",
         "/** @file Demo TypeScript declarations. */",
@@ -438,11 +445,13 @@ fn wit_wat_mjs_and_dts_verifiers_cover_all_branches() -> RookResult<()> {
         "   * Complex callback method.",
         "   * @param cb - Callback.",
         "   * @param map - Generic map.",
+        "   * @param obj - Plain object.",
         "   * @param rest - Variadic tail.",
         "   */",
         "  send(",
-        "    cb: (v: number) => void,",
-        "    map: Map<string, { k: number }>,",
+        "    cb: (v: number, w: number) => void,",
+        "    map: Map<string, number>,",
+        "    obj: { k: number, m: number },",
         "    ...rest: number[]",
         "  ): void;",
         "  /**",
@@ -462,6 +471,7 @@ fn wit_wat_mjs_and_dts_verifiers_cover_all_branches() -> RookResult<()> {
         "  constructor(tag?: string);",
         "  /** Dispose hook. */",
         "  [Symbol.dispose](): void;",
+        "  }",
         "}",
         "/**",
         " * Top-level helper.",
@@ -469,17 +479,6 @@ fn wit_wat_mjs_and_dts_verifiers_cover_all_branches() -> RookResult<()> {
         " * @returns Doubled.",
         " */",
         "export declare function helper(a: number): number;",
-        "/**",
-        " * Complex parameter types & multi-line signature.",
-        " * @param cb - Callback.",
-        " * @param map - Generic map.",
-        " * @param obj - Object literal.",
-        " */",
-        "export declare function complexParams(",
-        "  cb: (x: number, y: number) => void,",
-        "  map: Record<string, number>,",
-        "  obj: { k: string, v: number }",
-        "): void;",
         "export default Box;",
     ]
     .join("\n");
@@ -490,19 +489,28 @@ fn wit_wat_mjs_and_dts_verifiers_cover_all_branches() -> RookResult<()> {
         &valid_dts,
         &mut dts_ok,
     );
-    ensure(dts_ok.is_empty(), "valid .d.ts passes with 0 violations")?;
+    ensure(dts_ok.is_empty(), "valid .d.ts passes with 0 violations")
+}
 
+/// Exercises 100% of branches across `.mjs` ESM documentation verifiers and unclosed EOF recovery.
+#[test]
+fn mjs_verifier_covers_all_branches() -> RookResult<()> {
+    ensure(
+        classify_path(Path::new("rook.mjs")) == FileCheckKind::JsTsAstDoc,
+        "classify_path recognizes mjs",
+    )?;
     let valid_mjs = [
         "// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception",
         "/** @file Demo ESM module. */",
         "/** No-op single-line fn. */",
         "function noop() {}",
         "/**",
-        " * Adds one.",
+        " * Split brace function.",
         " * @param x - Number.",
-        " * @returns Sum.",
+        " * @returns Value.",
         " */",
-        "export async function addOne(x) {",
+        "export async function splitBrace(x)",
+        "{",
         "  if (!x) {",
         "    return;",
         "  }",
@@ -516,7 +524,7 @@ fn wit_wat_mjs_and_dts_verifiers_cover_all_branches() -> RookResult<()> {
         "   * Computes two.",
         "   * @returns Two.",
         "   */",
-        "  two() {",
+        "  static async two() {",
         "    return 2;",
         "  }",
         "  // trailing member comment",
@@ -543,6 +551,7 @@ fn wit_wat_mjs_and_dts_verifiers_cover_all_branches() -> RookResult<()> {
         "  readonly badField: number;",
         "  /** Malformed member without parens. */",
         "  malformedNoParen;",
+        "  [",
         "  undocMethod() {",
         "    return 1;",
         "  }",
@@ -596,31 +605,22 @@ fn wit_wat_mjs_and_dts_verifiers_cover_all_branches() -> RookResult<()> {
     )
 }
 
-/// Exercises 100% of branches across `.h` (`CHeaderAstDoc`) and `share/library/*.R` (`RStdlibDoc`) verifiers.
+/// Exercises 100% of branches across `.h` (`CHeaderAstDoc`) verifiers.
 #[test]
-#[allow(clippy::too_many_lines)]
-fn c_header_and_r_stdlib_verifiers_cover_all_branches() -> RookResult<()> {
+fn c_header_verifier_covers_all_branches() -> RookResult<()> {
     ensure(
         classify_path(Path::new("share/include/rook_ext.h")) == FileCheckKind::CHeaderAstDoc,
         ".h classified as CHeaderAstDoc",
     )?;
-    ensure(
-        classify_path(Path::new("share/library/stats/lm.R")) == FileCheckKind::RStdlibDoc,
-        "library/*.R classified as RStdlibDoc",
-    )?;
-
     let valid_h = [
         "/* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */",
         "/** @file rook_ext.h Clean-room C23 extension header. */",
         "#ifndef ROOK_EXT_H",
         "#define ROOK_EXT_H",
-        "",
         "extern \"C\" {",
         "/** Opaque handle word. */",
         "typedef unsigned long long rook_u64_t;",
-        "/**",
-        " * Generational FFI handle.",
-        " */",
+        "/** Generational FFI handle. */",
         "typedef struct rook_handle_t {",
         "  /// 1-based arena slot.",
         "  unsigned int slot;",
@@ -642,13 +642,6 @@ fn c_header_and_r_stdlib_verifiers_cover_all_branches() -> RookResult<()> {
         " * @param ctx Context pointer.",
         " */",
         "void rook_ctx_reset(void *ctx);",
-        "/**",
-        " * Evaluates length.",
-        " * @param ctx Context pointer.",
-        " * @param val Value handle.",
-        " * @return Element count.",
-        " */",
-        "rook_u64_t rook_val_len(const void *ctx, rook_handle_t val);",
         "int ROOK_GLOBAL_TAG;",
         "}",
         "#endif",
@@ -668,6 +661,9 @@ fn c_header_and_r_stdlib_verifiers_cover_all_branches() -> RookResult<()> {
         "struct BadStruct {",
         "  int undoc_field;",
         "};",
+        "enum BadEnum {",
+        "  BAD_A = 0",
+        "};",
         "int undoc_fn(int a);",
         "/** Missing param & return tags. */",
         "int partial_fn(int a, const char *b);",
@@ -683,8 +679,17 @@ fn c_header_and_r_stdlib_verifiers_cover_all_branches() -> RookResult<()> {
         &invalid_h,
         &mut h_bad,
     );
-    ensure(h_bad.len() >= 7, "all .h violation branches covered")?;
+    ensure(h_bad.len() >= 7, "all .h violation branches covered")
+}
 
+/// Exercises 100% of branches across `share/library/*.R` (`RStdlibDoc`) and `.Rd` (`RdDoc`) verifiers.
+#[test]
+fn r_stdlib_and_rd_verifiers_cover_all_branches() -> RookResult<()> {
+    ensure(
+        classify_path(Path::new("share/library/stats/lm.R")) == FileCheckKind::RStdlibDoc
+            && classify_path(Path::new("man/sum.Rd")) == FileCheckKind::RdDoc,
+        "RStdlibDoc and RdDoc classify_path",
+    )?;
     let valid_r = [
         "# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception",
         "#' @module stats_core Clean-room R 4.6 statistical helpers.",
@@ -743,11 +748,6 @@ fn c_header_and_r_stdlib_verifiers_cover_all_branches() -> RookResult<()> {
     );
     ensure(r_bad.len() >= 7, "all stdlib .R violation branches covered")?;
 
-    // `.Rd` manual page verifier (`classify_path` + valid + missing tags + unbalanced braces)
-    ensure(
-        classify_path(Path::new("man/sum.Rd")) == FileCheckKind::RdDoc,
-        "Rd classify_path",
-    )?;
     let valid_rd = concat!(
         "% SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n",
         "% extra comment {ignored}\n",

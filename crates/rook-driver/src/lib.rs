@@ -34,9 +34,13 @@ pub use doc_cmd::{
     generate_docs_for_target, render_spec_to_rd, render_specs_to_markdown,
 };
 pub use lsp::{
-    LspPosition, LspRange, LspServer, byte_offset_to_lsp_pos, compute_line_starts,
-    lsp_pos_to_byte_offset, read_lsp_frame, rook_error_to_lsp_diagnostic, run_lsp_server,
-    span_to_lsp_range, write_lsp_frame,
+    LspCompletionItem, LspContentChange, LspDiagnostic, LspHoverResult, LspId, LspInitOptions,
+    LspInitializeResult, LspLocation, LspNotification, LspOutboundFrame, LspParams,
+    LspPartialPosition, LspPosition, LspPublishDiagnosticsParams, LspRange, LspRequest,
+    LspResultPayload, LspRpcError, LspServer, LspSignatureHelp, LspTextDocumentParam, LspTextEdit,
+    byte_offset_to_lsp_pos, compute_line_starts, lsp_pos_to_byte_offset, read_lsp_frame,
+    read_lsp_frame_as, rook_error_to_lsp_diagnostic, run_lsp_server, span_to_lsp_range,
+    write_lsp_frame,
 };
 pub use pipeline::{InputFormat, execute_fc1, execute_rook_command, run_repl};
 pub use pkg_cmd::{build_pkg_archive_from_dir, execute_pkg_command};

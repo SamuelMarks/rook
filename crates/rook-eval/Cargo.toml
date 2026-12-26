@@ -12,19 +12,22 @@ categories.workspace = true
 description = "Clean-room R 4.x runtime evaluator, homoiconic NSE engine, COW memory model, and formatter for Rook"
 
 [dependencies]
-rook-ast.workspace = true
 rook-core.workspace = true
 rook-error.workspace = true
-rook-lexer.workspace = true
-rook-parser.workspace = true
+rook-eval-core.workspace = true
+rook-eval-data.workspace = true
+rook-eval-fast.workspace = true
+rook-eval-graphics.workspace = true
+rook-eval-io.workspace = true
+rook-eval-pkg.workspace = true
+rook-eval-stats.workspace = true
 rook-rt.workspace = true
-rook-source.workspace = true
-
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-rayon.workspace = true
 
 [dev-dependencies]
+rook-ast.workspace = true
 rook-lit.workspace = true
+rook-parser.workspace = true
+rook-source.workspace = true
 
 [lints]
 workspace = true

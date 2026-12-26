@@ -1,0 +1,95 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+[project]
+name = "rook-scripts"
+version = "0.0.2"
+description = "Strongly-typed, 100% doc- and branch-covered developer & CI tooling for rook."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "Apache-2.0 WITH LLVM-exception" }
+
+[tool.pytest.ini_options]
+pythonpath = ["scripts/py"]
+testpaths = ["scripts/py/tests"]
+addopts = "-q --strict-markers --strict-config"
+
+[tool.coverage.run]
+branch = true
+source = ["scripts/py/rook_scripts"]
+
+[tool.coverage.report]
+fail_under = 100.0
+show_missing = true
+skip_empty = false
+exclude_also = []
+
+[tool.mypy]
+python_version = "3.9"
+mypy_path = ["scripts/py"]
+strict = true
+disallow_any_unimported = true
+disallow_any_expr = false
+disallow_any_decorated = true
+disallow_any_explicit = true
+disallow_any_generics = true
+disallow_subclassing_any = true
+warn_return_any = true
+warn_unreachable = true
+strict_equality = true
+extra_checks = true
+
+[tool.ruff]
+target-version = "py39"
+line-length = 100
+src = ["scripts/py"]
+
+[tool.ruff.lint]
+select = [
+    "F",
+    "E",
+    "W",
+    "I",
+    "N",
+    "D",
+    "UP",
+    "YTT",
+    "ANN",
+    "S",
+    "BLE",
+    "FBT",
+    "B",
+    "A",
+    "C4",
+    "EM",
+    "PIE",
+    "PT",
+    "Q",
+    "RSE",
+    "RET",
+    "SLF",
+    "SIM",
+    "TID",
+    "ARG",
+    "PTH",
+    "PL",
+    "TRY",
+    "RUF",
+]
+ignore = [
+    "D203",
+    "D213",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"scripts/py/tests/*.py" = ["S101", "PLR2004"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.ruff.lint.pylint]
+max-args = 5
+max-branches = 10
+max-statements = 40

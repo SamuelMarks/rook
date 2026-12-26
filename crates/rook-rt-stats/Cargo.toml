@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+[package]
+name = "rook-rt-stats"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+readme = "../../README.md"
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Clean-room R runtime PRNG engines, special mathematical functions, probability distributions, FFT, splines, and numerical optimizers."
+
+[dependencies]
+rook-core.workspace = true
+rook-error.workspace = true
+rook-rt-core.workspace = true
+rook-rt-linalg.workspace = true
+
+[lints]
+workspace = true

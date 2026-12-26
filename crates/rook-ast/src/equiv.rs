@@ -114,18 +114,16 @@ fn write_expr_sexp(
             write_pair_sexp(
                 arena,
                 interner,
-                "binary",
-                op.as_str(interner),
-                *lhs,
-                *rhs,
+                ("binary", op.as_str(interner)),
+                (*lhs, *rhs),
                 out,
             )?;
         }
         ExprKind::Pipe { lhs, rhs } => {
-            write_pair_sexp(arena, interner, "pipe", "|>", *lhs, *rhs, out)?;
+            write_pair_sexp(arena, interner, ("pipe", "|>"), (*lhs, *rhs), out)?;
         }
         ExprKind::Assign { op, lhs, rhs } => {
-            write_pair_sexp(arena, interner, "assign", op.as_str(), *lhs, *rhs, out)?;
+            write_pair_sexp(arena, interner, ("assign", op.as_str()), (*lhs, *rhs), out)?;
         }
         ExprKind::Namespace {
             pkg,
@@ -161,7 +159,7 @@ fn write_expr_sexp(
             else_branch,
         } => write_if_sexp(arena, interner, *cond, *then_branch, *else_branch, out)?,
         ExprKind::While { cond, body } => {
-            write_pair_sexp(arena, interner, "while", "cond", *cond, *body, out)?;
+            write_pair_sexp(arena, interner, ("while", "cond"), (*cond, *body), out)?;
         }
         ExprKind::Repeat { body } => {
             write_prefix_sexp(arena, interner, "repeat", "loop", *body, out)?;
@@ -217,12 +215,13 @@ fn write_prefix_sexp(
 /// Writes `(<head> <op_str> <lhs> <rhs>)` for binary-child constructs.
 ///
 /// # Arguments
+/// Writes `(<head> <op_str> <lhs> <rhs>)`.
+///
+/// # Arguments
 /// * `arena` - [`AstArena`].
 /// * `interner` - [`SymbolInterner`].
-/// * `head` - Construct tag.
-/// * `op_str` - Operator spelling.
-/// * `lhs` - Left [`ExprId`].
-/// * `rhs` - Right [`ExprId`].
+/// * `head_op` - `(head, op_str)` construct tag and operator spelling.
+/// * `pair` - `(lhs, rhs)` operand [`ExprId`]s.
 /// * `out` - Destination buffer.
 ///
 /// # Returns
@@ -233,12 +232,12 @@ fn write_prefix_sexp(
 fn write_pair_sexp(
     arena: &AstArena,
     interner: &SymbolInterner,
-    head: &str,
-    op_str: &str,
-    lhs: ExprId,
-    rhs: ExprId,
+    head_op: (&str, &str),
+    pair: (ExprId, ExprId),
     out: &mut String,
 ) -> RookResult<()> {
+    let (head, op_str) = head_op;
+    let (lhs, rhs) = pair;
     let _ = write!(out, "({head} {op_str} ");
     write_expr_sexp(arena, interner, lhs, out)?;
     out.push(' ');

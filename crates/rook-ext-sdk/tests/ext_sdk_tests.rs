@@ -1,16 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-//! 100% branch-coverage unit tests for `rook-ext-sdk` (`ExtContext`, `run_ext_kernel`, `DllRoutineBuilder`).
-#![allow(clippy::too_many_lines, clippy::transmutes_expressible_as_ptr_casts)]
+//! 100% branch-coverage unit tests for `rook-ext-sdk` (`ExtContext`, `AltRepClassSpec`, `run_ext_kernel`, `DllRoutineBuilder`).
 
 use core::ffi::c_void;
 use rook_core::{AltRepClassId, FileId, RLogical};
 use rook_error::{RookError, RookResult, ensure};
 use rook_eval::RSession;
 use rook_ext_sdk::{
-    DllRoutineBuilder, ExtContext, ROOK_COMPAT_API_H_SOURCE, ROOK_EXT_H_SOURCE, check_ffi_status,
-    run_ext_kernel,
+    AltRepClassSpec, DllRoutineBuilder, ExtContext, ROOK_COMPAT_API_H_SOURCE, ROOK_EXT_H_SOURCE,
+    check_ffi_status, run_ext_kernel,
 };
-use rook_rt::{
+use rook_rt_ffi::{
     FfiHandleArena, FfiSessionPort, ForeignCallable, RookContext, RookDllRegistrar,
     RookExtPtrFinalizerFn, RookFfiComplex, RookFfiStatus, RookFfiTypeTag, RookFfiUtf8View,
     RookHandle, RookPinScope, Sortedness, invoke_handle_kernel, u64_to_f64_lossless_hi_lo,
@@ -19,6 +18,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Deterministic drop counter for boxed Rust [`RustModelState`] finalizers.
 static RUST_BOX_DROPS: AtomicUsize = AtomicUsize::new(0);
+
+/// Static address token used to verify `.C` and `.Fortran` pointer registration in [`DllRoutineBuilder`].
+static DUMMY_C_ROUTINE_ADDR: u8 = 0;
 
 /// Sample Rust state wrapped inside an `ExternalPtr` via [`ExtContext::make_boxed_extptr`].
 struct RustModelState {
@@ -57,6 +59,281 @@ unsafe extern "C" fn sdk_altrep_get_f64(
     RookFfiStatus::Ok
 }
 
+/// Exercises empty and non-empty atomic allocations, read/write slices, and type-mismatch guards on `sc`.
+///
+/// # Arguments
+/// * `sc` - Scoped [`ExtContext`].
+///
+/// # Returns
+/// `(d2_handle, i2_handle)` pair for downstream attribute and list checks.
+///
+/// # Errors
+/// Returns [`RookError`] on assertion failure.
+fn exercise_sdk_atomic_slices(sc: &mut ExtContext<'_>) -> RookResult<(RookHandle, RookHandle)> {
+    let d0 = sc.alloc_dbl_with(0, &mut |_| {})?;
+    let d2 = sc.alloc_dbl_with(2, &mut |s| {
+        s.copy_from_slice(&[2.5, 7.5]);
+    })?;
+    ensure(
+        sc.is_valid(d2)
+            && sc.type_of(d2) == RookFfiTypeTag::Double
+            && sc.len_of(d0) == 0
+            && sc.len_of(d2) == 2
+            && sc.cow_refcount(d2) == 1
+            && !sc.is_no_na_dbl(d0)
+            && sc.ro_dbl_slice(d0)?.is_empty()
+            && sc.rw_dbl_slice(d0)?.is_empty(),
+        "double empty & non-empty",
+    )?;
+    if let Some(first_d) = sc.rw_dbl_slice(d2)?.first_mut() {
+        *first_d = 10.0;
+    }
+    let check_d0 = sc.ro_dbl_slice(d2)?.first().copied().unwrap_or(0.0);
+    ensure((check_d0 - 10.0).abs() < 1e-12, "rw_dbl")?;
+
+    let i0 = sc.alloc_int_with(0, &mut |_| {})?;
+    let i2 = sc.alloc_int_with(2, &mut |s| {
+        s.copy_from_slice(&[3, 4]);
+    })?;
+    if let Some(sec_i) = sc.rw_int_slice(i2)?.get_mut(1) {
+        *sec_i = 9;
+    }
+    ensure(
+        sc.ro_int_slice(i0)?.is_empty()
+            && sc.rw_int_slice(i0)?.is_empty()
+            && sc.ro_int_slice(i2)? == [3, 9],
+        "int empty & non-empty",
+    )?;
+
+    let l0 = sc.alloc_lgl_from_slice(&[])?;
+    let l2 = sc.alloc_lgl_from_slice(&[RLogical::True, RLogical::Na])?;
+    ensure(
+        sc.ro_lgl_slice(l0)?.is_empty() && sc.ro_lgl_slice(l2)?.len() == 2,
+        "lgl slices",
+    )?;
+
+    let r0 = sc.alloc_raw_from_slice(&[])?;
+    let r2 = sc.alloc_raw_from_slice(&[0xaa, 0xbb])?;
+    if let Some(first_r) = sc.rw_raw_slice(r2)?.first_mut() {
+        *first_r = 0xcc;
+    }
+    ensure(
+        sc.ro_raw_slice(r0)?.is_empty()
+            && sc.rw_raw_slice(r0)?.is_empty()
+            && sc.ro_raw_slice(r2)?.first().copied() == Some(0xcc),
+        "raw slices",
+    )?;
+
+    let z0 = sc.alloc_cplx_from_slice(&[])?;
+    let z1 = sc.alloc_cplx_from_slice(&[RookFfiComplex { re: 3.0, im: 4.0 }])?;
+    if let Some(first_z) = sc.rw_cplx_slice(z1)?.first_mut() {
+        first_z.re = 6.0;
+    }
+    let cplx_real0 = sc.ro_cplx_slice(z1)?.first().map_or(0.0, |zv| zv.re);
+    ensure(
+        sc.ro_cplx_slice(z0)?.is_empty()
+            && sc.rw_cplx_slice(z0)?.is_empty()
+            && (cplx_real0 - 6.0).abs() < 1e-12,
+        "cplx slices",
+    )?;
+
+    ensure(
+        sc.ro_dbl_slice(i2).is_err()
+            && sc.rw_dbl_slice(i2).is_err()
+            && sc.ro_int_slice(d2).is_err()
+            && sc.rw_int_slice(d2).is_err()
+            && sc.ro_lgl_slice(d2).is_err()
+            && sc.ro_raw_slice(d2).is_err()
+            && sc.rw_raw_slice(d2).is_err()
+            && sc.ro_cplx_slice(d2).is_err()
+            && sc.rw_cplx_slice(d2).is_err(),
+        "slice type-mismatch branches",
+    )?;
+    Ok((d2, i2))
+}
+
+/// Exercises character views, scalars, lists, attributes, `.GlobalEnv`, closure calls, and `S4` slots.
+///
+/// # Arguments
+/// * `sc` - Scoped [`ExtContext`].
+/// * `d2` - `double` vector handle to annotate with matrix/class attributes.
+/// * `args` - Kernel positional argument slice.
+///
+/// # Returns
+/// `(sd, si, ss1, genv)` handles for boxed `ExternalPtr` and `AltRep` checks.
+///
+/// # Errors
+/// Returns [`RookError`] on assertion failure.
+fn exercise_sdk_containers_env_and_s4(
+    sc: &mut ExtContext<'_>,
+    d2: RookHandle,
+    args: &[RookHandle],
+) -> RookResult<(RookHandle, RookHandle, RookHandle, RookHandle)> {
+    let ch = sc.alloc_chr_from_slice(&[Some("alpha"), Some(""), None])?;
+    ensure(
+        sc.str_elem(ch, 0)? == Some("alpha")
+            && sc.str_elem(ch, 1)? == Some("")
+            && sc.str_elem(ch, 2)?.is_none()
+            && sc.str_elem(ch, 99).is_err(),
+        "str_elem views",
+    )?;
+    let sd = sc.scalar_dbl(1.0);
+    let si = sc.scalar_int(2);
+    let sl = sc.scalar_lgl(RLogical::False);
+    let ss1 = sc.scalar_str(Some("tag_val"));
+    let ss_na = sc.scalar_str(None);
+    let dup = sc.clone_handle(sd);
+
+    let lst = sc.alloc_list_from_slice(&[sd, si, sl, ss1, ss_na, dup])?;
+    ensure(
+        !sc.list_get(lst, 0)?.is_null()
+            && sc.list_get(lst, 99).is_err()
+            && sc.list_get(sd, 0).is_err(),
+        "list_get & bounds",
+    )?;
+
+    let nm = sc.alloc_chr_from_slice(&[Some("a"), Some("b")])?;
+    let dm = sc.alloc_int_with(2, &mut |s| {
+        s.copy_from_slice(&[1, 2]);
+    })?;
+    let cls = sc.scalar_str(Some("my_mat"));
+    sc.set_attr(d2, "names", nm)?;
+    sc.set_attr(d2, "dim", dm)?;
+    sc.set_attr(d2, "class", cls)?;
+    sc.set_attr(d2, "note", ss1)?;
+    ensure(
+        !sc.get_attr(d2, "names").is_null()
+            && !sc.get_attr(d2, "dim").is_null()
+            && !sc.get_attr(d2, "class").is_null()
+            && !sc.get_attr(d2, "note").is_null(),
+        "get/set names, dim, class, custom attr",
+    )?;
+
+    let genv = sc.global_env();
+    sc.env_set(genv, "sdk_var", si)?;
+    let got_var = sc.env_get(genv, "sdk_var", false)?;
+    ensure(sc.ro_int_slice(got_var)? == [2], "env_get/set")?;
+
+    let r_fn = sc.env_get(genv, "sdk_cb", true)?;
+    let cb0_fn = sc.env_get(genv, "sdk_cb0", true)?;
+    let cb_empty = sc.call_closure(cb0_fn, &[])?;
+    let cb_res = sc.call_closure(r_fn, &[si])?;
+    ensure(
+        sc.ro_int_slice(cb_empty)? == [77] && sc.ro_int_slice(cb_res)? == [20],
+        "call_closure 0-arg and 1-arg",
+    )?;
+
+    if let Some(&s4_h) = args.get(1) {
+        let cur = sc.s4_get_slot(s4_h, "v")?;
+        let cur_v = sc.ro_dbl_slice(cur)?.first().copied().unwrap_or(0.0);
+        let doubled = sc.scalar_dbl(cur_v * 2.0);
+        sc.s4_set_slot(s4_h, "v", doubled)?;
+    }
+    Ok((sd, si, ss1, genv))
+}
+
+/// Exercises boxed `ExternalPtr`, [`AltRepClassSpec`], boxed `AltRep`, and oversized/invalid-handle error paths.
+///
+/// # Arguments
+/// * `sc` - Scoped [`ExtContext`].
+/// * `handles` - `(sd, si, ss1, genv)` handles from [`exercise_sdk_containers_env_and_s4`].
+///
+/// # Returns
+/// `Ok(())` when all lifecycle and error branches succeed.
+///
+/// # Errors
+/// Returns [`RookError`] on assertion failure.
+fn exercise_sdk_boxed_extptr_and_altrep(
+    sc: &mut ExtContext<'_>,
+    handles: (RookHandle, RookHandle, RookHandle, RookHandle),
+) -> RookResult<()> {
+    let (sd, si, ss1, genv) = handles;
+    let bad_tag = RookHandle {
+        slot: 999,
+        generation: 1,
+    };
+    ensure(
+        sc.make_boxed_extptr(RustModelState { weight: 1.0 }, bad_tag, RookHandle::NULL)
+            .is_err(),
+        "failed make_boxed_extptr reclaims Box without leak",
+    )?;
+    let ext = sc.make_boxed_extptr(RustModelState { weight: 42.0 }, ss1, si)?;
+    // SAFETY: `sd` is non-ExternalPtr (rejected before dereference), and `ext` wraps `RustModelState`.
+    unsafe {
+        ensure(
+            sc.borrow_boxed_extptr::<RustModelState>(sd).is_err(),
+            "non-extptr borrow rejected",
+        )?;
+        let borrowed = sc.borrow_boxed_extptr::<RustModelState>(ext)?;
+        ensure(
+            (borrowed.weight - 42.0).abs() < 1e-12,
+            "borrow_boxed_extptr",
+        )?;
+    }
+    let (t_out, p_out) = sc.clear_extptr_and_meta(ext)?;
+    ensure(!t_out.is_null() && !p_out.is_null(), "tag & prot preserved")?;
+    // SAFETY: `ext` was just cleared so its address is null (rejected before dereference).
+    unsafe {
+        ensure(
+            sc.borrow_boxed_extptr::<RustModelState>(ext).is_err(),
+            "cleared extptr borrow rejected",
+        )?;
+    }
+
+    let bad_spec = AltRepClassSpec {
+        class_name: "",
+        package_name: "sdkpkg",
+        elem_type: RookFfiTypeTag::Double,
+        known_no_na: true,
+        sortedness: Sortedness::Increasing,
+        get_f64: Some(sdk_altrep_get_f64),
+        get_i32: None,
+    };
+    ensure(
+        sc.register_altrep_class(&bad_spec).is_err(),
+        "empty AltRep class name rejected",
+    )?;
+    let valid_spec = AltRepClassSpec {
+        class_name: "sdk_alt",
+        ..bad_spec
+    };
+    let alt_cid = sc.register_altrep_class(&valid_spec)?;
+    let bad_alt_cid = AltRepClassId::from_raw(999).unwrap_or(AltRepClassId::MIN);
+    ensure(
+        sc.make_boxed_altrep(bad_alt_cid, 3, RustModelState { weight: 9.0 })
+            .is_err(),
+        "failed make_boxed_altrep reclaims Box without leak",
+    )?;
+    let alt_h = sc.make_boxed_altrep(alt_cid, 3, RustModelState { weight: 5.0 })?;
+    ensure(
+        sc.is_altrep(alt_h)
+            && !sc.is_altrep(sd)
+            && sc.altrep_class_id(alt_h) == alt_cid.raw()
+            && sc.altrep_class_id(sd) == 0,
+        "ExtContext AltRep predicates and class id match",
+    )?;
+    sc.env_set(genv, "sdk_alt_vec", alt_h)?;
+
+    ensure(
+        sc.alloc_list_from_slice(&[bad_tag]).is_err()
+            && sc
+                .env_get(genv, "definitely_unbound_sdk_sym", false)
+                .is_err()
+            && sc.call_closure(sd, &[]).is_err()
+            && sc.s4_get_slot(sd, "v").is_err()
+            && sc.clear_extptr_and_meta(sd).is_err(),
+        "ExtContext error branches return Err cleanly",
+    )?;
+
+    let huge =
+        usize::try_from(rook_rt_ffi::MAX_FFI_ALLOC_ELEMS.saturating_add(1)).unwrap_or(usize::MAX);
+    ensure(
+        sc.alloc_dbl_with(huge, &mut |_| {}).is_err()
+            && sc.alloc_int_with(huge, &mut |_| {}).is_err(),
+        "oversized alloc_dbl_with / alloc_int_with rejected",
+    )
+}
+
 /// Comprehensive `rook-ext-sdk` kernel exercising every `ExtContext` method on valid & invalid inputs.
 ///
 /// # Arguments
@@ -84,7 +361,6 @@ unsafe extern "C" fn sdk_showcase_kernel(
                 0
             };
             if mode == -1 {
-                // Error inside `with_scope` to verify automatic scope unwinding on `Err`!
                 return ctx.with_scope(&mut |inner| {
                     let _tmp = inner.scalar_int(99);
                     Err(RookError::Runtime {
@@ -93,240 +369,10 @@ unsafe extern "C" fn sdk_showcase_kernel(
                     })
                 });
             }
-
             ctx.with_scope(&mut |sc| {
-                // Empty and non-empty allocations & slices across all atomic types
-                let d0 = sc.alloc_dbl_with(0, &mut |_| {})?;
-                let d2 = sc.alloc_dbl_with(2, &mut |s| {
-                    s.copy_from_slice(&[2.5, 7.5]);
-                })?;
-                ensure(
-                    sc.is_valid(d2)
-                        && sc.type_of(d2) == RookFfiTypeTag::Double
-                        && sc.len_of(d0) == 0
-                        && sc.len_of(d2) == 2
-                        && sc.cow_refcount(d2) == 1
-                        && !sc.is_no_na_dbl(d0)
-                        && sc.ro_dbl_slice(d0)?.is_empty()
-                        && sc.rw_dbl_slice(d0)?.is_empty(),
-                    "double empty & non-empty",
-                )?;
-                if let Some(first_d) = sc.rw_dbl_slice(d2)?.first_mut() {
-                    *first_d = 10.0;
-                }
-                let check_d0 = sc.ro_dbl_slice(d2)?.first().copied().unwrap_or(0.0);
-                ensure((check_d0 - 10.0).abs() < 1e-12, "rw_dbl")?;
-
-                let i0 = sc.alloc_int_with(0, &mut |_| {})?;
-                let i2 = sc.alloc_int_with(2, &mut |s| {
-                    s.copy_from_slice(&[3, 4]);
-                })?;
-                if let Some(sec_i) = sc.rw_int_slice(i2)?.get_mut(1) {
-                    *sec_i = 9;
-                }
-                ensure(
-                    sc.ro_int_slice(i0)?.is_empty()
-                        && sc.rw_int_slice(i0)?.is_empty()
-                        && sc.ro_int_slice(i2)? == [3, 9],
-                    "int empty & non-empty",
-                )?;
-
-                let l0 = sc.alloc_lgl_from_slice(&[])?;
-                let l2 = sc.alloc_lgl_from_slice(&[RLogical::True, RLogical::Na])?;
-                ensure(
-                    sc.ro_lgl_slice(l0)?.is_empty() && sc.ro_lgl_slice(l2)?.len() == 2,
-                    "lgl slices",
-                )?;
-
-                let r0 = sc.alloc_raw_from_slice(&[])?;
-                let r2 = sc.alloc_raw_from_slice(&[0xaa, 0xbb])?;
-                if let Some(first_r) = sc.rw_raw_slice(r2)?.first_mut() {
-                    *first_r = 0xcc;
-                }
-                ensure(
-                    sc.ro_raw_slice(r0)?.is_empty()
-                        && sc.rw_raw_slice(r0)?.is_empty()
-                        && sc.ro_raw_slice(r2)?.first().copied() == Some(0xcc),
-                    "raw slices",
-                )?;
-
-                let z0 = sc.alloc_cplx_from_slice(&[])?;
-                let z1 = sc.alloc_cplx_from_slice(&[RookFfiComplex { re: 3.0, im: 4.0 }])?;
-                if let Some(first_z) = sc.rw_cplx_slice(z1)?.first_mut() {
-                    first_z.re = 6.0;
-                }
-                let cplx_real0 = sc.ro_cplx_slice(z1)?.first().map_or(0.0, |zv| zv.re);
-                ensure(
-                    sc.ro_cplx_slice(z0)?.is_empty()
-                        && sc.rw_cplx_slice(z0)?.is_empty()
-                        && (cplx_real0 - 6.0).abs() < 1e-12,
-                    "cplx slices",
-                )?;
-
-                // Type mismatch branches on all slice helpers
-                ensure(
-                    sc.ro_dbl_slice(i2).is_err()
-                        && sc.rw_dbl_slice(i2).is_err()
-                        && sc.ro_int_slice(d2).is_err()
-                        && sc.rw_int_slice(d2).is_err()
-                        && sc.ro_lgl_slice(d2).is_err()
-                        && sc.ro_raw_slice(d2).is_err()
-                        && sc.rw_raw_slice(d2).is_err()
-                        && sc.ro_cplx_slice(d2).is_err()
-                        && sc.rw_cplx_slice(d2).is_err(),
-                    "slice type-mismatch branches",
-                )?;
-
-                // Character, scalars, clone, list, attributes
-                let ch = sc.alloc_chr_from_slice(&[Some("alpha"), Some(""), None])?;
-                ensure(
-                    sc.str_elem(ch, 0)? == Some("alpha")
-                        && sc.str_elem(ch, 1)? == Some("")
-                        && sc.str_elem(ch, 2)?.is_none()
-                        && sc.str_elem(ch, 99).is_err(),
-                    "str_elem views",
-                )?;
-                let sd = sc.scalar_dbl(1.0);
-                let si = sc.scalar_int(2);
-                let sl = sc.scalar_lgl(RLogical::False);
-                let ss1 = sc.scalar_str(Some("tag_val"));
-                let ss_na = sc.scalar_str(None);
-                let dup = sc.clone_handle(sd);
-
-                let lst = sc.alloc_list_from_slice(&[sd, si, sl, ss1, ss_na, dup])?;
-                ensure(
-                    !sc.list_get(lst, 0)?.is_null()
-                        && sc.list_get(lst, 99).is_err()
-                        && sc.list_get(sd, 0).is_err(),
-                    "list_get & bounds",
-                )?;
-
-                let nm = sc.alloc_chr_from_slice(&[Some("a"), Some("b")])?;
-                let dm = sc.alloc_int_with(2, &mut |s| {
-                    s.copy_from_slice(&[1, 2]);
-                })?;
-                let cls = sc.scalar_str(Some("my_mat"));
-                sc.set_attr(d2, "names", nm)?;
-                sc.set_attr(d2, "dim", dm)?;
-                sc.set_attr(d2, "class", cls)?;
-                sc.set_attr(d2, "note", ss1)?;
-                ensure(
-                    !sc.get_attr(d2, "names").is_null()
-                        && !sc.get_attr(d2, "dim").is_null()
-                        && !sc.get_attr(d2, "class").is_null()
-                        && !sc.get_attr(d2, "note").is_null(),
-                    "get/set names, dim, class, custom attr",
-                )?;
-
-                // GlobalEnv, closure call, S4 slots, and Rust Box<T> ExternalPtr
-                let genv = sc.global_env();
-                sc.env_set(genv, "sdk_var", si)?;
-                let got_var = sc.env_get(genv, "sdk_var", false)?;
-                ensure(sc.ro_int_slice(got_var)? == [2], "env_get/set")?;
-
-                let r_fn = sc.env_get(genv, "sdk_cb", true)?;
-                let cb0_fn = sc.env_get(genv, "sdk_cb0", true)?;
-                let cb_empty = sc.call_closure(cb0_fn, &[])?;
-                let cb_res = sc.call_closure(r_fn, &[si])?;
-                ensure(
-                    sc.ro_int_slice(cb_empty)? == [77] && sc.ro_int_slice(cb_res)? == [20],
-                    "call_closure 0-arg and 1-arg",
-                )?;
-
-                if let Some(&s4_h) = args.get(1) {
-                    let cur = sc.s4_get_slot(s4_h, "v")?;
-                    let cur_v = sc.ro_dbl_slice(cur)?.first().copied().unwrap_or(0.0);
-                    let doubled = sc.scalar_dbl(cur_v * 2.0);
-                    sc.s4_set_slot(s4_h, "v", doubled)?;
-                }
-
-                // Boxed Rust `ExternalPtr` lifecycle (create, borrow, clear, borrow-after-clear error)
-                let bad_tag = RookHandle {
-                    slot: 999,
-                    generation: 1,
-                };
-                ensure(
-                    sc.make_boxed_extptr(RustModelState { weight: 1.0 }, bad_tag, RookHandle::NULL)
-                        .is_err(),
-                    "failed make_boxed_extptr reclaims Box without leak",
-                )?;
-                let ext = sc.make_boxed_extptr(RustModelState { weight: 42.0 }, ss1, si)?;
-                ensure(
-                    sc.borrow_boxed_extptr::<RustModelState>(sd).is_err(),
-                    "non-extptr borrow rejected",
-                )?;
-                let borrowed = sc.borrow_boxed_extptr::<RustModelState>(ext)?;
-                ensure(
-                    (borrowed.weight - 42.0).abs() < 1e-12,
-                    "borrow_boxed_extptr",
-                )?;
-                let (t_out, p_out) = sc.clear_extptr_and_meta(ext)?;
-                ensure(!t_out.is_null() && !p_out.is_null(), "tag & prot preserved")?;
-                ensure(
-                    sc.borrow_boxed_extptr::<RustModelState>(ext).is_err(),
-                    "cleared extptr borrow rejected",
-                )?;
-
-                // Boxed Rust `AltRep` lifecycle (`register_altrep_class`, `make_boxed_altrep`, `is_altrep`, `altrep_class_id`)
-                ensure(
-                    sc.register_altrep_class(
-                        "",
-                        "sdkpkg",
-                        RookFfiTypeTag::Double,
-                        true,
-                        Sortedness::Increasing,
-                        Some(sdk_altrep_get_f64),
-                        None,
-                    )
-                    .is_err(),
-                    "empty AltRep class name rejected",
-                )?;
-                let alt_cid = sc.register_altrep_class(
-                    "sdk_alt",
-                    "sdkpkg",
-                    RookFfiTypeTag::Double,
-                    true,
-                    Sortedness::Increasing,
-                    Some(sdk_altrep_get_f64),
-                    None,
-                )?;
-                let bad_alt_cid = AltRepClassId::from_raw(999).unwrap_or(AltRepClassId::MIN);
-                ensure(
-                    sc.make_boxed_altrep(bad_alt_cid, 3, RustModelState { weight: 9.0 })
-                        .is_err(),
-                    "failed make_boxed_altrep reclaims Box without leak",
-                )?;
-                let alt_h = sc.make_boxed_altrep(alt_cid, 3, RustModelState { weight: 5.0 })?;
-                ensure(
-                    sc.is_altrep(alt_h)
-                        && !sc.is_altrep(sd)
-                        && sc.altrep_class_id(alt_h) == alt_cid.raw()
-                        && sc.altrep_class_id(sd) == 0,
-                    "ExtContext AltRep predicates and class id match",
-                )?;
-                sc.env_set(genv, "sdk_alt_vec", alt_h)?;
-
-                // Error propagation branches across `alloc_list_from_slice`, `env_get`, `call_closure`, `s4_get_slot`, and `clear_extptr_and_meta`
-                ensure(
-                    sc.alloc_list_from_slice(&[bad_tag]).is_err()
-                        && sc
-                            .env_get(genv, "definitely_unbound_sdk_sym", false)
-                            .is_err()
-                        && sc.call_closure(sd, &[]).is_err()
-                        && sc.s4_get_slot(sd, "v").is_err()
-                        && sc.clear_extptr_and_meta(sd).is_err(),
-                    "ExtContext error branches return Err cleanly",
-                )?;
-
-                // Oversized allocation branches
-                let huge = usize::try_from(rook_rt::MAX_FFI_ALLOC_ELEMS.saturating_add(1))
-                    .unwrap_or(usize::MAX);
-                ensure(
-                    sc.alloc_dbl_with(huge, &mut |_| {}).is_err()
-                        && sc.alloc_int_with(huge, &mut |_| {}).is_err(),
-                    "oversized alloc_dbl_with / alloc_int_with rejected",
-                )?;
-
+                let (d2, _) = exercise_sdk_atomic_slices(sc)?;
+                let handles = exercise_sdk_containers_env_and_s4(sc, d2, args)?;
+                exercise_sdk_boxed_extptr_and_altrep(sc, handles)?;
                 Ok(d2)
             })
         })
@@ -924,7 +970,7 @@ impl FfiSessionPort for InvalidUtf8MockPort {
         &mut self,
         _class_name: &str,
         _package_name: &str,
-        _vtable: rook_rt::RookAltRepClassVtable,
+        _vtable: rook_rt_ffi::RookAltRepClassVtable,
     ) -> RookResult<rook_core::AltRepClassId> {
         Ok(rook_core::AltRepClassId::MIN)
     }
@@ -946,7 +992,7 @@ impl FfiSessionPort for InvalidUtf8MockPort {
         _class_id: rook_core::AltRepClassId,
         _len: u64,
         _state_addr: usize,
-        _state_finalizer: Option<rook_rt::RookExtPtrFinalizerFn>,
+        _state_finalizer: Option<rook_rt_ffi::RookExtPtrFinalizerFn>,
     ) -> RookResult<RookHandle> {
         Ok(RookHandle::NULL)
     }
@@ -1015,13 +1061,14 @@ unsafe extern "C" fn invalid_utf8_kernel(
     }
 }
 
-/// Dummy `.C` void function for [`DllRoutineBuilder`] testing.
-const unsafe extern "C" fn dummy_dot_c() {}
-
-/// Exercises 100% of `rook-ext-sdk` including `ExtContext`, `run_ext_kernel`, `DllRoutineBuilder`,
-/// and embedded C23 header constants.
-#[test]
-fn ext_sdk_wrappers_boxed_finalizers_and_routine_builder_cover_all_branches() -> RookResult<()> {
+/// Verifies null context, inactive context, and invalid-UTF-8 `ExtContext` guards.
+///
+/// # Returns
+/// `Ok(())` when all defensive guards behave deterministically.
+///
+/// # Errors
+/// Returns [`RookError`] on assertion failure.
+fn verify_ext_sdk_null_inactive_and_utf8_guards() -> RookResult<()> {
     ensure(
         ROOK_EXT_H_SOURCE.contains("RookHandle rook_ffi_new_dbl")
             && ROOK_COMPAT_API_H_SOURCE.contains("#define Rf_allocVector"),
@@ -1033,7 +1080,6 @@ fn ext_sdk_wrappers_boxed_finalizers_and_routine_builder_cover_all_branches() ->
         "non-Ok status maps to Err",
     )?;
 
-    // Null context & null argv guards in `ExtContext::from_raw` and `run_ext_kernel`
     let mut inactive = RookContext::inactive();
     // SAFETY: Null and inactive contexts tested deterministically.
     unsafe {
@@ -1066,7 +1112,6 @@ fn ext_sdk_wrappers_boxed_finalizers_and_routine_builder_cover_all_branches() ->
         )?;
     }
 
-    RUST_BOX_DROPS.store(0, Ordering::Relaxed);
     let mut bad_utf8_port = InvalidUtf8MockPort {
         arena: FfiHandleArena::new(),
         bad_bytes: [0xff],
@@ -1075,7 +1120,16 @@ fn ext_sdk_wrappers_boxed_finalizers_and_routine_builder_cover_all_branches() ->
     ensure(
         invoke_handle_kernel(&mut bad_utf8_port, invalid_utf8_kernel, &[bad_h]).is_err(),
         "invalid UTF-8 str_elem rejected",
-    )?;
+    )
+}
+
+/// Exercises 100% of `rook-ext-sdk` including `ExtContext`, `AltRepClassSpec`, `run_ext_kernel`,
+/// `DllRoutineBuilder`, and embedded C23 header constants.
+#[test]
+fn ext_sdk_wrappers_boxed_finalizers_and_routine_builder_cover_all_branches() -> RookResult<()> {
+    verify_ext_sdk_null_inactive_and_utf8_guards()?;
+    RUST_BOX_DROPS.store(0, Ordering::Relaxed);
+
     let mut session = RSession::with_in_memory_io(Vec::new());
     session.register_foreign_callable(ForeignCallable::new_handle(
         "sdk_showcase",
@@ -1106,10 +1160,7 @@ fn ext_sdk_wrappers_boxed_finalizers_and_routine_builder_cover_all_branches() ->
         "boxed Rust ExternalPtr and AltRep payloads dropped deterministically",
     )?;
 
-    // `DllRoutineBuilder`
-    // SAFETY: `dummy_dot_c` is a valid `unsafe extern "C" fn()` pointer.
-    let dummy_c_ptr =
-        unsafe { core::mem::transmute::<unsafe extern "C" fn(), *const c_void>(dummy_dot_c) };
+    let dummy_c_ptr = (&raw const DUMMY_C_ROUTINE_ADDR).cast::<c_void>();
     let builder = DllRoutineBuilder::new()
         .add_call("sdk_call", sdk_showcase_kernel, 2)
         .add_c("sdk_c", dummy_c_ptr, 0)

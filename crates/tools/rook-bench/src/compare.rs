@@ -377,7 +377,7 @@ fn measure_with_hyperfine(
 /// # Arguments
 /// * `script_filename` - Staged `.R` source filename.
 /// * `bytecode_filename` - Pre-compiled `.Rc` bytecode filename.
-/// * `exe_names` - `[rook_o2_exe, rook_o3_exe]` executable filenames inside `sandbox`.
+/// * `filenames` - `(script_filename, bytecode_filename, [rook_o2_exe, rook_o3_exe])` inside `sandbox`.
 /// * `sandbox` - Isolated workload scratch directory.
 /// * `args` - [`BenchmarkCliArgs`] supplying warmup and sample counts.
 /// * `tools` - Resolved [`ResolvedBenchTools`].
@@ -389,15 +389,13 @@ fn measure_with_hyperfine(
 /// # Errors
 /// Propagates any `hyperfine` execution, `JSON` read, or `JSON` parse error.
 fn measure_workload_series(
-    script_filename: &str,
-    bytecode_filename: &str,
-    exe_names: [&str; 2],
+    filenames: (&str, &str, [&str; 2]),
     sandbox: &Path,
     args: &BenchmarkCliArgs,
     tools: &ResolvedBenchTools,
     ports: (&dyn BenchFsPort, &dyn BenchProcessPort),
 ) -> RookResult<[SampleStats; 6]> {
-    let [o2_exe, o3_exe] = exe_names;
+    let (script_filename, bytecode_filename, [o2_exe, o3_exe]) = filenames;
     let rscript_q = quote_hyperfine_path(&tools.rscript);
     let rook_q = quote_hyperfine_path(&tools.rook);
     let o2_bin_q = quote_hyperfine_path(&sandbox.join(o2_exe));
@@ -504,9 +502,11 @@ fn benchmark_single_workload(
     verify_workload_outputs(r_path, &src_text, &ref_out, &o2_out, &o3_out)?;
 
     let [ref_cmp, o2_cmp, o3_cmp, ref_run, o2_run, o3_run] = measure_workload_series(
-        &script_filename,
-        &bytecode_filename,
-        [o2_exe.as_str(), o3_exe.as_str()],
+        (
+            &script_filename,
+            &bytecode_filename,
+            [o2_exe.as_str(), o3_exe.as_str()],
+        ),
         &sandbox,
         args,
         tools,

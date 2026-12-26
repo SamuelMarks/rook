@@ -624,10 +624,9 @@ macro_rules! verify_generational_id {
     }};
 }
 
-/// Verifies all Phase 0.1/0.2 entity IDs, generational handles, `TypedConn<Mode>`, and R 4.6 domain wrappers.
+/// Verifies all Phase 0.1/0.2 entity IDs, generational handles, `TypedConn<Mode>`, and `EncodingTag`.
 #[test]
-#[allow(clippy::too_many_lines)]
-fn r46_entity_generational_ids_typestates_and_domains() -> RookResult<()> {
+fn r46_entity_generational_ids_typestates_and_encoding() -> RookResult<()> {
     verify_entity_id!(NamespaceId, "ns");
     verify_entity_id!(PackageId, "pkg");
     verify_entity_id!(ExportTableId, "exp");
@@ -715,7 +714,12 @@ fn r46_entity_generational_ids_typestates_and_domains() -> RookResult<()> {
             )?;
         }
     }
+    Ok(())
+}
 
+/// Verifies `TimeUnit`, `EpochDays`, `EpochSeconds`, `ProbScale`, `TailSide`, `Probability`, and `RLogical` ABI helpers.
+#[test]
+fn r46_temporal_probability_and_logical_ffi_domains() -> RookResult<()> {
     ensure(TimeUnit::default() == TimeUnit::Secs, "default TimeUnit")?;
     for (u_str, expected_u, secs) in [
         ("secs", TimeUnit::Secs, 1.0),

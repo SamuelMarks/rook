@@ -297,11 +297,11 @@ fn write_expr_unwrapped(
         ExprKind::Next => out.push_str("next"),
         ExprKind::Unary { op, operand } => write_unary(arena, interner, *op, *operand, ctx, out)?,
         ExprKind::Binary { op, lhs, rhs } => {
-            write_binary(arena, interner, *op, *lhs, *rhs, ctx, out)?;
+            write_binary((arena, interner), *op, *lhs, *rhs, ctx, out)?;
         }
         ExprKind::Pipe { lhs, rhs } => write_pipe(arena, interner, *lhs, *rhs, ctx, out)?,
         ExprKind::Assign { op, lhs, rhs } => {
-            write_assign(arena, interner, *op, *lhs, *rhs, ctx, out)?;
+            write_assign((arena, interner), *op, *lhs, *rhs, ctx, out)?;
         }
         ExprKind::Namespace {
             pkg,
@@ -309,33 +309,47 @@ fn write_expr_unwrapped(
             member,
         } => write_namespace(interner, *pkg, *internal, *member, out),
         ExprKind::Member { base, kind, field } => {
-            write_member(arena, interner, *base, *kind, *field, ctx.indent, out)?;
+            write_member((arena, interner), *base, *kind, *field, ctx.indent, out)?;
         }
         ExprKind::Call { callee, args } => {
-            write_call_or_subset(arena, interner, *callee, args, ("(", ")"), ctx.indent, out)?;
+            write_call_or_subset(
+                (arena, interner),
+                *callee,
+                args,
+                ("(", ")"),
+                ctx.indent,
+                out,
+            )?;
         }
         ExprKind::Subset { base, kind, args } => {
             let delims = match kind {
                 SubsetKind::Single => ("[", "]"),
                 SubsetKind::Double => ("[[", "]]"),
             };
-            write_call_or_subset(arena, interner, *base, args, delims, ctx.indent, out)?;
+            write_call_or_subset((arena, interner), *base, args, delims, ctx.indent, out)?;
         }
         ExprKind::Lambda {
             flavor,
             params,
             body,
-        } => write_lambda(arena, interner, *flavor, params, *body, ctx, out)?,
+        } => write_lambda((arena, interner), *flavor, params, *body, ctx, out)?,
         ExprKind::Block { stmts } => write_block(arena, interner, stmts, ctx.indent, out)?,
         ExprKind::If {
             cond,
             then_branch,
             else_branch,
-        } => write_if(arena, interner, *cond, *then_branch, *else_branch, ctx, out)?,
+        } => write_if(
+            (arena, interner),
+            *cond,
+            *then_branch,
+            *else_branch,
+            ctx,
+            out,
+        )?,
         ExprKind::While { cond, body } => write_while(arena, interner, *cond, *body, ctx, out)?,
         ExprKind::Repeat { body } => write_repeat(arena, interner, *body, ctx, out)?,
         ExprKind::For { var, iter, body } => {
-            write_for(arena, interner, *var, *iter, *body, ctx, out)?;
+            write_for((arena, interner), *var, *iter, *body, ctx, out)?;
         }
     }
     Ok(())
@@ -364,8 +378,7 @@ fn write_namespace(
 /// Writes `base$field` or `base@field`.
 ///
 /// # Arguments
-/// * `arena` - [`AstArena`].
-/// * `interner` - [`SymbolInterner`].
+/// * `env` - `(arena, interner)` AST arena and symbol interner.
 /// * `base` - Receiver [`ExprId`].
 /// * `kind` - `$` vs `@` flavor.
 /// * `field` - [`MemberField`] selector.
@@ -378,14 +391,14 @@ fn write_namespace(
 /// # Errors
 /// Propagates invalid handle errors.
 fn write_member(
-    arena: &AstArena,
-    interner: &SymbolInterner,
+    env: (&AstArena, &SymbolInterner),
     base: ExprId,
     kind: MemberKind,
     field: MemberField,
     indent: usize,
     out: &mut String,
 ) -> RookResult<()> {
+    let (arena, interner) = env;
     let base_ctx = UnparseCtx {
         min_tier: 16,
         allow_eq: false,
@@ -474,8 +487,7 @@ fn write_unary(
 /// Writes a binary infix expression (`lhs <op> rhs`) with minimal associativity-aware parentheses.
 ///
 /// # Arguments
-/// * `arena` - [`AstArena`].
-/// * `interner` - [`SymbolInterner`].
+/// * `env` - `(arena, interner)` AST arena and symbol interner.
 /// * `op` - [`BinaryOp`].
 /// * `lhs` - Left [`ExprId`].
 /// * `rhs` - Right [`ExprId`].
@@ -488,14 +500,14 @@ fn write_unary(
 /// # Errors
 /// Propagates invalid handle errors.
 fn write_binary(
-    arena: &AstArena,
-    interner: &SymbolInterner,
+    env: (&AstArena, &SymbolInterner),
     op: BinaryOp,
     lhs: ExprId,
     rhs: ExprId,
     ctx: UnparseCtx,
     out: &mut String,
 ) -> RookResult<()> {
+    let (arena, interner) = env;
     let t = op.tier();
     let (lhs_min, rhs_min) = match op.associativity() {
         Associativity::Left => (t, t.saturating_add(1)),
@@ -524,8 +536,7 @@ fn write_binary(
 /// right-hand lambdas/conditionals on leftward assignments (`f <- function(x) x + 1`).
 ///
 /// # Arguments
-/// * `arena` - [`AstArena`].
-/// * `interner` - [`SymbolInterner`].
+/// * `env` - `(arena, interner)` AST arena and symbol interner.
 /// * `op` - [`AssignOp`].
 /// * `lhs` - Left [`ExprId`].
 /// * `rhs` - Right [`ExprId`].
@@ -538,14 +549,14 @@ fn write_binary(
 /// # Errors
 /// Propagates invalid handle errors.
 fn write_assign(
-    arena: &AstArena,
-    interner: &SymbolInterner,
+    env: (&AstArena, &SymbolInterner),
     op: AssignOp,
     lhs: ExprId,
     rhs: ExprId,
     ctx: UnparseCtx,
     out: &mut String,
 ) -> RookResult<()> {
+    let (arena, interner) = env;
     let t = op.tier();
     let rhs_node = arena.expr(rhs)?;
     let rhs_is_control_or_lambda = intrinsic_tier(&rhs_node.kind) == 0;
@@ -576,8 +587,7 @@ fn write_assign(
 /// Writes `receiver(args...)`, `receiver[args...]`, or `receiver[[args...]]`.
 ///
 /// # Arguments
-/// * `arena` - [`AstArena`].
-/// * `interner` - [`SymbolInterner`].
+/// * `env` - `(arena, interner)` AST arena and symbol interner.
 /// * `receiver` - Callee or subsetted base [`ExprId`].
 /// * `args` - Slice of [`ArgId`] slots.
 /// * `delims` - Opening and closing delimiter pair.
@@ -590,14 +600,14 @@ fn write_assign(
 /// # Errors
 /// Propagates invalid handle errors.
 fn write_call_or_subset(
-    arena: &AstArena,
-    interner: &SymbolInterner,
+    env: (&AstArena, &SymbolInterner),
     receiver: ExprId,
     args: &[ArgId],
     delims: (&str, &str),
     indent: usize,
     out: &mut String,
 ) -> RookResult<()> {
+    let (arena, interner) = env;
     let recv_ctx = UnparseCtx {
         min_tier: 16,
         allow_eq: false,
@@ -636,8 +646,7 @@ fn write_call_or_subset(
 /// Writes `function(params) body` or `\(params) body`.
 ///
 /// # Arguments
-/// * `arena` - [`AstArena`].
-/// * `interner` - [`SymbolInterner`].
+/// * `env` - `(arena, interner)` AST arena and symbol interner.
 /// * `flavor` - [`LambdaFlavor`].
 /// * `params` - Formal parameter handles.
 /// * `body` - Closure body [`ExprId`].
@@ -650,14 +659,14 @@ fn write_call_or_subset(
 /// # Errors
 /// Propagates invalid handle errors.
 fn write_lambda(
-    arena: &AstArena,
-    interner: &SymbolInterner,
+    env: (&AstArena, &SymbolInterner),
     flavor: LambdaFlavor,
     params: &[ParamId],
     body: ExprId,
     ctx: UnparseCtx,
     out: &mut String,
 ) -> RookResult<()> {
+    let (arena, interner) = env;
     match flavor {
         LambdaFlavor::FunctionKeyword => out.push_str("function("),
         LambdaFlavor::Shorthand => {
@@ -751,8 +760,7 @@ fn write_repeat(
 /// Writes `for (var in iter) body`.
 ///
 /// # Arguments
-/// * `arena` - [`AstArena`].
-/// * `interner` - [`SymbolInterner`].
+/// * `env` - `(arena, interner)` AST arena and symbol interner.
 /// * `var` - Loop variable [`ParamName`].
 /// * `iter` - Sequence [`ExprId`].
 /// * `body` - Loop body [`ExprId`].
@@ -765,14 +773,14 @@ fn write_repeat(
 /// # Errors
 /// Propagates invalid handle errors.
 fn write_for(
-    arena: &AstArena,
-    interner: &SymbolInterner,
+    env: (&AstArena, &SymbolInterner),
     var: ParamName,
     iter: ExprId,
     body: ExprId,
     ctx: UnparseCtx,
     out: &mut String,
 ) -> RookResult<()> {
+    let (arena, interner) = env;
     out.push_str("for (");
     write_param_name(interner, var, out);
     out.push_str(" in ");
@@ -796,8 +804,7 @@ fn write_for(
 /// Writes `if (cond) then_branch [else else_branch]`, guarding against dangling-`else` capture.
 ///
 /// # Arguments
-/// * `arena` - [`AstArena`].
-/// * `interner` - [`SymbolInterner`].
+/// * `env` - `(arena, interner)` AST arena and symbol interner.
 /// * `cond` - Condition [`ExprId`].
 /// * `then_branch` - Consequent [`ExprId`].
 /// * `else_branch` - Optional alternative [`ExprId`].
@@ -810,14 +817,14 @@ fn write_for(
 /// # Errors
 /// Propagates invalid handle errors.
 fn write_if(
-    arena: &AstArena,
-    interner: &SymbolInterner,
+    env: (&AstArena, &SymbolInterner),
     cond: ExprId,
     then_branch: ExprId,
     else_branch: Option<ExprId>,
     ctx: UnparseCtx,
     out: &mut String,
 ) -> RookResult<()> {
+    let (arena, interner) = env;
     out.push_str("if (");
     write_expr(
         arena,

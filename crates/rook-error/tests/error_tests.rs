@@ -691,10 +691,9 @@ fn wasm_module_handle_and_wit_error_variants_cover_all_arms() -> RookResult<()> 
     verify_error_batch(&unhinted_batch, &mock)
 }
 
-/// Verifies all R 4.6 language, tabular, statistical, connection, package, FFI, graphics, and tooling variants (`E1001`..`E1604`).
+/// Verifies R 4.6 language variants (`E1001`..`E1004`).
 #[test]
-#[allow(clippy::too_many_lines)]
-fn r46_toolchain_expansion_error_variants_cover_all_arms() -> RookResult<()> {
+fn r46_language_error_variants_cover_all_arms() -> RookResult<()> {
     let f1 = FileId::MIN;
     let span = Span::try_new(f1, BytePos::new(0), BytePos::new(4))?;
     let mock = MockSource {
@@ -774,6 +773,23 @@ fn r46_toolchain_expansion_error_variants_cover_all_arms() -> RookResult<()> {
             "E1004",
             false,
         ),
+    ];
+    for (err, _, _) in &unspanned_batch {
+        ensure(err.hint().is_none(), "unhinted E10xx returns None")?;
+        ensure(err.labels().is_empty(), "unspanned E10xx has 0 labels")?;
+    }
+    verify_error_batch(&unspanned_batch, &mock)
+}
+
+/// Verifies tabular, temporal, encoding, and regex variants (`E1101`..`E1104`).
+#[test]
+fn r46_tabular_and_text_error_variants_cover_all_arms() -> RookResult<()> {
+    let mock = MockSource {
+        file: FileId::MIN,
+        name: "r46.R",
+        text: "x |> _$col",
+    };
+    let unspanned_batch = vec![
         (
             RookError::DataFrameRowLengthMismatch {
                 expected_rows: 3,
@@ -809,6 +825,26 @@ fn r46_toolchain_expansion_error_variants_cover_all_arms() -> RookResult<()> {
             "E1104",
             false,
         ),
+    ];
+    for (err, _, _) in &unspanned_batch {
+        ensure(err.hint().is_none(), "unhinted E10xx..E11xx returns None")?;
+        ensure(
+            err.labels().is_empty(),
+            "unspanned E10xx..E11xx has 0 labels",
+        )?;
+    }
+    verify_error_batch(&unspanned_batch, &mock)
+}
+
+/// Verifies statistical and connection/RDS variants (`E1201`..`E1305`).
+#[test]
+fn r46_stats_and_connection_error_variants_cover_all_arms() -> RookResult<()> {
+    let mock = MockSource {
+        file: FileId::MIN,
+        name: "r46.R",
+        text: "x |> _$col",
+    };
+    let unspanned_batch = vec![
         (
             RookError::InvalidRngSeedState {
                 reason: "seed length must be >= 3".into(),
@@ -842,6 +878,23 @@ fn r46_toolchain_expansion_error_variants_cover_all_arms() -> RookResult<()> {
             "E1204",
             false,
         ),
+    ];
+    for (err, _, _) in &unspanned_batch {
+        ensure(err.hint().is_none(), "unhinted E12xx returns None")?;
+        ensure(err.labels().is_empty(), "unspanned E12xx has 0 labels")?;
+    }
+    verify_error_batch(&unspanned_batch, &mock)
+}
+
+/// Verifies connection, RDS, and package namespace variants (`E1301`..`E1406`).
+#[test]
+fn r46_io_rds_and_namespace_error_variants_cover_all_arms() -> RookResult<()> {
+    let mock = MockSource {
+        file: FileId::MIN,
+        name: "r46.R",
+        text: "x |> _$col",
+    };
+    let unspanned_batch = vec![
         (
             RookError::ConnectionClosedOrInvalid {
                 raw_handle: 7,
@@ -924,6 +977,26 @@ fn r46_toolchain_expansion_error_variants_cover_all_arms() -> RookResult<()> {
             "E1406",
             false,
         ),
+    ];
+    for (err, _, _) in &unspanned_batch {
+        ensure(err.hint().is_none(), "unhinted E13xx..E14xx returns None")?;
+        ensure(
+            err.labels().is_empty(),
+            "unspanned E13xx..E14xx has 0 labels",
+        )?;
+    }
+    verify_error_batch(&unspanned_batch, &mock)
+}
+
+/// Verifies graphics, parallel, debugger, Rd, and LSP variants (`E1501`..`E1604`).
+#[test]
+fn r46_graphics_and_tooling_error_variants_cover_all_arms() -> RookResult<()> {
+    let mock = MockSource {
+        file: FileId::MIN,
+        name: "r46.R",
+        text: "x |> _$col",
+    };
+    let unspanned_batch = vec![
         (
             RookError::NoActiveGraphicsDevice { operation: "lines" },
             "E1501",
@@ -986,8 +1059,19 @@ fn r46_toolchain_expansion_error_variants_cover_all_arms() -> RookResult<()> {
         ensure(err.hint().is_none(), "unhinted E1xxx returns None")?;
         ensure(err.labels().is_empty(), "unspanned E1xxx has 0 labels")?;
     }
-    verify_error_batch(&unspanned_batch, &mock)?;
+    verify_error_batch(&unspanned_batch, &mock)
+}
 
+/// Verifies `E1005` (`FeatureRequiresNewerRVersion`) and all 7 `RLanguageVersion` tiers.
+#[test]
+fn r_language_version_and_e1005_cover_all_arms() -> RookResult<()> {
+    let f1 = FileId::MIN;
+    let span = Span::try_new(f1, BytePos::new(0), BytePos::new(4))?;
+    let mock = MockSource {
+        file: f1,
+        name: "r46.R",
+        text: "x |> _$col",
+    };
     let ver_err = RookError::FeatureRequiresNewerRVersion {
         feature: "native pipe operator '|>'",
         required: rook_error::RLanguageVersion::R4_1,
@@ -1024,4 +1108,80 @@ fn r46_toolchain_expansion_error_variants_cover_all_arms() -> RookResult<()> {
             && rook_error::RLanguageVersion::from_token("r3.6").is_err(),
         "RLanguageVersion default, bare minor token, ordering, and rejection",
     )
+}
+
+/// Verifies multi-language quality-gate, file-line-budget, and metadata variants (`E0707`..`E0712`).
+#[test]
+fn refactor_quality_and_workspace_metadata_variants_cover_all_arms() -> RookResult<()> {
+    let mock = MockSource {
+        file: FileId::MIN,
+        name: "big.rs",
+        text: "fn demo() {}",
+    };
+    let hinted = vec![
+        (
+            RookError::FileLineLimitExceeded {
+                path: PathBuf::from("crates/demo/src/big.rs"),
+                observed_lines: 2050,
+                max_lines: 1999,
+            },
+            "E0707",
+            false,
+        ),
+        (
+            RookError::ForbiddenLintSuppression {
+                path: PathBuf::from("crates/demo/src/big.rs"),
+                line: 4,
+                lint: "clippy::too_many_lines".into(),
+            },
+            "E0708",
+            false,
+        ),
+        (
+            RookError::ForbiddenErrorPattern {
+                path: PathBuf::from("crates/demo/src/big.rs"),
+                line: 12,
+                pattern: ".unwrap()",
+            },
+            "E0709",
+            false,
+        ),
+    ];
+    for (err, _, _) in &hinted {
+        ensure(err.hint().is_some(), "E0707..E0709 provide hints")?;
+        ensure(err.labels().is_empty(), "E0707..E0709 unspanned")?;
+    }
+    verify_error_batch(&hinted, &mock)?;
+
+    let unhinted = vec![
+        (
+            RookError::PythonQualityGate {
+                stage: "coverage",
+                detail: "missed branch in cli.py".into(),
+            },
+            "E0710",
+            false,
+        ),
+        (
+            RookError::ShellQualityGate {
+                stage: "shellcheck",
+                detail: "SC2086 unquoted variable".into(),
+            },
+            "E0711",
+            false,
+        ),
+        (
+            RookError::WorkspaceMetadataParse {
+                context: "Cargo.toml".into(),
+                detail: "missing workspace.members".into(),
+            },
+            "E0712",
+            false,
+        ),
+    ];
+    for (err, _, _) in &unhinted {
+        ensure(err.hint().is_none(), "E0710..E0712 unhinted")?;
+        ensure(err.labels().is_empty(), "E0710..E0712 unspanned")?;
+    }
+    verify_error_batch(&unhinted, &mock)
 }

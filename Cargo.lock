@@ -155,7 +155,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "rook-ast"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "rook-core",
  "rook-error",
@@ -165,7 +165,7 @@ dependencies = [
 
 [[package]]
 name = "rook-bench"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "rook-codegen",
  "rook-core",
@@ -176,12 +176,13 @@ dependencies = [
  "rook-rir",
  "rook-rt",
  "rook-source",
+ "serde",
  "serde_json",
 ]
 
 [[package]]
 name = "rook-codegen"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "rook-core",
  "rook-error",
@@ -189,15 +190,17 @@ dependencies = [
  "rook-lit",
  "rook-parser",
  "rook-rir",
- "rook-rt",
+ "rook-rt-core",
+ "rook-rt-linalg",
  "rook-sema",
  "rook-source",
+ "serde",
  "serde_json",
 ]
 
 [[package]]
 name = "rook-core"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "rook-error",
  "rook-source",
@@ -205,30 +208,34 @@ dependencies = [
 
 [[package]]
 name = "rook-cov-check"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "rook-error",
+ "serde",
  "serde_json",
 ]
 
 [[package]]
 name = "rook-cran-harvest"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "rook-error",
 ]
 
 [[package]]
 name = "rook-doc-check"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
+ "rayon",
  "rook-error",
+ "serde",
+ "serde_json",
  "syn 2.0.119",
 ]
 
 [[package]]
 name = "rook-driver"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "rook-ast",
  "rook-codegen",
@@ -245,25 +252,31 @@ dependencies = [
  "rook-sema",
  "rook-source",
  "rook-unparser",
+ "serde",
  "serde_json",
 ]
 
 [[package]]
 name = "rook-error"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "derive_more",
 ]
 
 [[package]]
 name = "rook-eval"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
- "rayon",
  "rook-ast",
  "rook-core",
  "rook-error",
- "rook-lexer",
+ "rook-eval-core",
+ "rook-eval-data",
+ "rook-eval-fast",
+ "rook-eval-graphics",
+ "rook-eval-io",
+ "rook-eval-pkg",
+ "rook-eval-stats",
  "rook-lit",
  "rook-parser",
  "rook-rt",
@@ -271,18 +284,114 @@ dependencies = [
 ]
 
 [[package]]
+name = "rook-eval-core"
+version = "0.0.2"
+dependencies = [
+ "rook-ast",
+ "rook-core",
+ "rook-error",
+ "rook-lexer",
+ "rook-parser",
+ "rook-rt-core",
+ "rook-rt-ffi",
+ "rook-rt-graphics",
+ "rook-rt-io",
+ "rook-rt-linalg",
+ "rook-rt-stats",
+ "rook-rt-text",
+ "rook-source",
+]
+
+[[package]]
+name = "rook-eval-data"
+version = "0.0.2"
+dependencies = [
+ "rook-core",
+ "rook-error",
+ "rook-eval-core",
+ "rook-rt-core",
+ "rook-rt-text",
+]
+
+[[package]]
+name = "rook-eval-fast"
+version = "0.0.2"
+dependencies = [
+ "rook-core",
+ "rook-error",
+ "rook-eval-core",
+ "rook-rt-core",
+]
+
+[[package]]
+name = "rook-eval-graphics"
+version = "0.0.2"
+dependencies = [
+ "rook-core",
+ "rook-error",
+ "rook-eval-core",
+ "rook-eval-data",
+ "rook-eval-stats",
+ "rook-rt-core",
+ "rook-rt-graphics",
+ "rook-rt-stats",
+]
+
+[[package]]
+name = "rook-eval-io"
+version = "0.0.2"
+dependencies = [
+ "rayon",
+ "rook-core",
+ "rook-error",
+ "rook-eval-core",
+ "rook-eval-data",
+ "rook-rt-core",
+ "rook-rt-io",
+ "rook-rt-stats",
+ "rook-rt-text",
+]
+
+[[package]]
+name = "rook-eval-pkg"
+version = "0.0.2"
+dependencies = [
+ "rook-core",
+ "rook-error",
+ "rook-eval-core",
+ "rook-eval-fast",
+ "rook-rt-core",
+ "rook-rt-ffi",
+ "rook-rt-io",
+ "rook-rt-text",
+]
+
+[[package]]
+name = "rook-eval-stats"
+version = "0.0.2"
+dependencies = [
+ "rook-core",
+ "rook-error",
+ "rook-eval-core",
+ "rook-eval-data",
+ "rook-rt-core",
+ "rook-rt-linalg",
+ "rook-rt-stats",
+]
+
+[[package]]
 name = "rook-ext-sdk"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "rook-core",
  "rook-error",
  "rook-eval",
- "rook-rt",
+ "rook-rt-ffi",
 ]
 
 [[package]]
 name = "rook-hlrir"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "rook-ast",
  "rook-core",
@@ -295,7 +404,7 @@ dependencies = [
 
 [[package]]
 name = "rook-lexer"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "rook-core",
  "rook-error",
@@ -305,7 +414,7 @@ dependencies = [
 
 [[package]]
 name = "rook-lit"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "rayon",
  "regex",
@@ -314,14 +423,14 @@ dependencies = [
 
 [[package]]
 name = "rook-oracle"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "rook-error",
 ]
 
 [[package]]
 name = "rook-parser"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "rook-ast",
  "rook-core",
@@ -333,16 +442,18 @@ dependencies = [
 
 [[package]]
 name = "rook-quality"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "rook-cov-check",
  "rook-doc-check",
  "rook-error",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
 name = "rook-rir"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "rook-core",
  "rook-error",
@@ -355,17 +466,89 @@ dependencies = [
 
 [[package]]
 name = "rook-rt"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
- "regex",
+ "rook-rt-core",
+ "rook-rt-ffi",
+ "rook-rt-graphics",
+ "rook-rt-io",
+ "rook-rt-linalg",
+ "rook-rt-stats",
+ "rook-rt-text",
+]
+
+[[package]]
+name = "rook-rt-core"
+version = "0.0.2"
+dependencies = [
  "rook-core",
  "rook-error",
  "rook-source",
 ]
 
 [[package]]
+name = "rook-rt-ffi"
+version = "0.0.2"
+dependencies = [
+ "rook-core",
+ "rook-error",
+ "rook-rt-core",
+ "rook-rt-io",
+ "rook-source",
+]
+
+[[package]]
+name = "rook-rt-graphics"
+version = "0.0.2"
+dependencies = [
+ "rook-core",
+ "rook-error",
+ "rook-rt-core",
+ "rook-rt-io",
+]
+
+[[package]]
+name = "rook-rt-io"
+version = "0.0.2"
+dependencies = [
+ "rook-core",
+ "rook-error",
+ "rook-rt-core",
+]
+
+[[package]]
+name = "rook-rt-linalg"
+version = "0.0.2"
+dependencies = [
+ "rook-core",
+ "rook-error",
+ "rook-rt-core",
+]
+
+[[package]]
+name = "rook-rt-stats"
+version = "0.0.2"
+dependencies = [
+ "rook-core",
+ "rook-error",
+ "rook-rt-core",
+ "rook-rt-linalg",
+]
+
+[[package]]
+name = "rook-rt-text"
+version = "0.0.2"
+dependencies = [
+ "regex",
+ "rook-core",
+ "rook-error",
+ "rook-rt-core",
+ "rook-source",
+]
+
+[[package]]
 name = "rook-sema"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "rook-ast",
  "rook-core",
@@ -377,21 +560,21 @@ dependencies = [
 
 [[package]]
 name = "rook-source"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "rook-error",
 ]
 
 [[package]]
 name = "rook-spec-gen"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "rook-error",
 ]
 
 [[package]]
 name = "rook-unparser"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "rook-ast",
  "rook-core",
@@ -405,7 +588,7 @@ dependencies = [
 
 [[package]]
 name = "rook-wasm"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "rook-ast",
  "rook-codegen",
@@ -419,6 +602,7 @@ dependencies = [
  "rook-sema",
  "rook-source",
  "rook-unparser",
+ "serde",
  "serde_json",
 ]
 
@@ -444,6 +628,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
+ "serde_derive",
 ]
 
 [[package]]

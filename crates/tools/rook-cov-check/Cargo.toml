@@ -13,6 +13,7 @@ categories.workspace = true
 
 [dependencies]
 rook-error.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 
 [lints]

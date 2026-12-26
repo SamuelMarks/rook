@@ -1,21 +1,52 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-//! Integration and branch-coverage tests for `rook-quality`.
+//! Integration and 100% branch-coverage tests for `rook-quality`.
+
+/// Reverse-DAG affected-crate and multi-language `pre-commit` tests.
+mod affected_precommit_tests;
 
 use rook_error::{RookError, RookResult, ensure};
 use rook_quality::{
-    CommandOutput, OsStepExecutor, QualityCommand, StepExecutor, cli_exit_code,
-    run_cli_with_executor,
+    CommandOutput, OsStepExecutor, QualityCommand, QualityReport, REPO_SHELL_TARGETS,
+    REPO_SHELL_TESTS, StepExecutor, cli_exit_code, run_cli_with_executor,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Monotonic counter isolating temporary workspaces across parallel test threads.
+static WS_NONCE: AtomicU64 = AtomicU64::new(1);
+
+/// Creates a unique temporary directory path for `rook-quality` tests.
+///
+/// # Arguments
+/// * `label` - Descriptive directory suffix.
+///
+/// # Returns
+/// Fresh empty directory path.
+///
+/// # Errors
+/// Returns [`RookError::Io`] if directory creation fails.
+pub fn make_ws_dir(label: &str) -> RookResult<PathBuf> {
+    let n = WS_NONCE.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("rook_qual_ws_{}_{n}_{label}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
 
 /// Configurable mock [`StepExecutor`] returning canned stdout or failing at a chosen gate.
-struct StubExecutor {
+pub struct StubExecutor {
     /// Optional gate name that should fail.
-    fail_gate: Option<&'static str>,
+    pub fail_gate: Option<&'static str>,
     /// Canned stdout payload returned for `llvm-cov`.
-    cov_json: &'static str,
+    pub cov_json: &'static str,
+    /// Canned stdout payload returned for `cargo-metadata`.
+    pub metadata_json: String,
+    /// Canned stdout payload returned for `git-diff-cached`.
+    pub git_diff_stdout: String,
+    /// Optional 100% Python coverage JSON written when `pytest-cov` runs.
+    pub py_cov_json: Option<(PathBuf, &'static str)>,
 }
 
 impl StepExecutor for StubExecutor {
@@ -36,10 +67,18 @@ impl StepExecutor for StubExecutor {
                 message: "simulated failure".to_owned(),
             });
         }
-        let stdout = if cmd.gate_name == "llvm-cov" {
-            self.cov_json.to_owned()
-        } else {
-            String::new()
+        if cmd.gate_name == "pytest-cov"
+            && let Some((ws_root, payload)) = &self.py_cov_json
+        {
+            let target_dir = ws_root.join("target");
+            let _ = fs::create_dir_all(&target_dir);
+            let _ = fs::write(target_dir.join("py_coverage.json"), payload);
+        }
+        let stdout = match cmd.gate_name {
+            "llvm-cov" => self.cov_json.to_owned(),
+            "cargo-metadata" => self.metadata_json.clone(),
+            "git-diff-cached" => self.git_diff_stdout.clone(),
+            _ => String::new(),
         };
         Ok(CommandOutput {
             stdout,
@@ -48,7 +87,13 @@ impl StepExecutor for StubExecutor {
     }
 }
 
-/// Creates a tiny temporary workspace directory with 100% valid SPDX & Rust doc headers.
+/// Passing `llvm-cov --json` fixture string.
+pub const PASSING_LLVM_COV_JSON: &str = r#"{"data":[{"totals":{"functions":{"count":1,"covered":1},"lines":{"count":1,"covered":1},"regions":{"count":1,"covered":1},"branches":{"count":1,"covered":1}}}]}"#;
+
+/// Passing `coverage.py` JSON fixture string.
+pub const PASSING_PY_COV_JSON: &str = r#"{"files":{"a.py":{"summary":{"num_statements":2,"covered_lines":2,"missing_lines":0,"excluded_lines":0,"num_branches":2,"missing_branches":0}}},"totals":{"num_statements":2,"covered_lines":2,"missing_lines":0,"excluded_lines":0,"num_branches":2,"missing_branches":0}}"#;
+
+/// Creates a minimal Rust-only workspace directory with 100% valid SPDX & Rust doc headers.
 ///
 /// # Arguments
 /// * `dir` - Target temporary directory path.
@@ -58,25 +103,74 @@ impl StepExecutor for StubExecutor {
 ///
 /// # Errors
 /// Returns [`RookError::Io`] if writing fixture files fails.
-fn write_valid_mini_workspace(dir: &Path) -> RookResult<()> {
-    let _ = fs::remove_dir_all(dir);
+pub fn write_valid_mini_workspace(dir: &Path) -> RookResult<()> {
     fs::create_dir_all(dir)?;
-    let lf = char::from(0x0A);
     fs::write(
         dir.join("Cargo.toml"),
-        format!("# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception{lf}[package]{lf}"),
+        "# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n[package]\n",
     )?;
     fs::write(
         dir.join("lib.rs"),
-        format!("// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception{lf}//! Docs.{lf}"),
+        "// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n//! Docs.\n",
     )?;
     Ok(())
 }
 
-/// Verifies `OsStepExecutor` on succeeding, non-zero exiting, and missing-binary commands.
+/// Populates valid 100%-documented and 100%-covered stub `.py` and `.sh` files inside `ws`.
+///
+/// # Arguments
+/// * `ws` - Target temporary workspace root.
+///
+/// # Returns
+/// `Ok(())` after writing `pyproject.toml` and all [`REPO_SHELL_TARGETS`] / [`REPO_SHELL_TESTS`].
+///
+/// # Errors
+/// Returns [`RookError::Io`] on write failure.
+pub fn populate_py_and_sh_fixtures(ws: &Path) -> RookResult<()> {
+    fs::write(
+        ws.join("pyproject.toml"),
+        "# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n[tool.pytest]\n",
+    )?;
+    let mut call_lines = String::new();
+    for (idx, rel) in REPO_SHELL_TARGETS.iter().enumerate() {
+        let fn_name = format!("stub_fn_{idx}");
+        let script = format!(
+            "#!/bin/sh\n# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n# @file {rel}\n# @module m_{idx}\n# @brief Stub.\nset -eu\n# @function {fn_name}\n# @noargs\n# @return Exit 0.\n# @error none\n{fn_name}() {{\n    x=1\n}}\n"
+        );
+        let full = ws.join(rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&full, script)?;
+        call_lines.push_str(". \"./");
+        call_lines.push_str(rel);
+        call_lines.push_str("\"\n");
+        call_lines.push_str(&fn_name);
+        call_lines.push('\n');
+    }
+    for (t_idx, test_rel) in REPO_SHELL_TESTS.iter().enumerate() {
+        let body = if t_idx == 0 {
+            call_lines.as_str()
+        } else {
+            "y=1\n"
+        };
+        let script = format!(
+            "#!/bin/sh\n# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n# @file {test_rel}\n# @module t_{t_idx}\n# @brief Test.\nset -eu\n# @function run_t_{t_idx}\n# @noargs\n# @return Exit 0.\n# @error none\nrun_t_{t_idx}() {{\n{body}}}\nrun_t_{t_idx}\n"
+        );
+        let full = ws.join(test_rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&full, script)?;
+    }
+    Ok(())
+}
+
+/// Verifies `OsStepExecutor` and derived struct traits on succeeding, failing, and missing commands.
 #[test]
 fn os_step_executor_handles_success_failure_and_spawn_io_error() -> RookResult<()> {
     let exec = OsStepExecutor;
+    let exec_copy = exec;
     let cwd = std::env::temp_dir();
 
     let ok_cmd = QualityCommand {
@@ -86,8 +180,17 @@ fn os_step_executor_handles_success_failure_and_spawn_io_error() -> RookResult<(
         env: vec![("ROOK_TEST_VAR".to_owned(), "hello".to_owned())],
         cwd: cwd.clone(),
     };
+    let ok_clone = ok_cmd.clone();
+    ensure(
+        ok_cmd == ok_clone && !format!("{exec_copy:?}{ok_clone:?}").is_empty(),
+        "cmd eq/debug",
+    )?;
     let out = exec.execute(&ok_cmd)?;
-    ensure(out.stdout.contains("rustc"), "env + stdout captured")?;
+    let out_clone = out.clone();
+    ensure(
+        out == out_clone && !format!("{out_clone:?}").is_empty() && out.stdout.contains("rustc"),
+        "env + stdout captured",
+    )?;
 
     let fail_cmd = QualityCommand {
         gate_name: "fail-test",
@@ -117,73 +220,156 @@ fn os_step_executor_handles_success_failure_and_spawn_io_error() -> RookResult<(
     )
 }
 
-/// Verifies `cli_exit_code`, `run_cli_with_executor`, and the compiled `rook-quality` binary.
+/// Verifies `check-all` (Rust-only + multi-language Python/Shell) and `shell-cov` CLI subcommands.
 #[test]
-fn cli_and_orchestrator_cover_all_success_and_error_paths() -> RookResult<()> {
-    let passing_cov = r#"{"data":[{"totals":{"functions":{"count":1,"covered":1},"lines":{"count":1,"covered":1},"regions":{"count":1,"covered":1},"branches":{"count":1,"covered":1}}}]}"#;
-    let tmp = std::env::temp_dir().join("rook_quality_mini_ws");
+fn check_all_and_shell_cov_cover_rust_python_and_shell_branches() -> RookResult<()> {
+    let tmp = make_ws_dir("check_all")?;
     write_valid_mini_workspace(&tmp)?;
 
     let ok_stub = StubExecutor {
         fail_gate: None,
-        cov_json: passing_cov,
+        cov_json: PASSING_LLVM_COV_JSON,
+        metadata_json: String::new(),
+        git_diff_stdout: String::new(),
+        py_cov_json: Some((tmp.clone(), PASSING_PY_COV_JSON)),
     };
 
-    // Default root (2 args: `rook-quality check-all`) and explicit root (3 args).
     let args_default = vec!["rook-quality".to_owned(), "check-all".to_owned()];
-    let code_ok = cli_exit_code(&args_default, &tmp, &ok_stub);
-    ensure(code_ok == ExitCode::SUCCESS, "default root success")?;
+    ensure(
+        cli_exit_code(&args_default, &tmp, &ok_stub) == ExitCode::SUCCESS,
+        "default Rust-only check-all succeeds",
+    )?;
 
+    // Upgrade `tmp` into a full multi-language workspace (`pyproject.toml` + `scripts/sh`).
+    populate_py_and_sh_fixtures(&tmp)?;
     let args_explicit = vec![
         "rook-quality".to_owned(),
         "check-all".to_owned(),
         tmp.to_string_lossy().into_owned(),
     ];
     let summary = run_cli_with_executor(&args_explicit, Path::new("/unused"), &ok_stub)?;
-    ensure(summary.contains("rook-quality ok"), "explicit root summary")?;
-
-    // Bad subcommand -> FAILURE exit code.
-    let bad_args = vec!["rook-quality".to_owned(), "unknown".to_owned()];
-    let code_bad = cli_exit_code(&bad_args, &tmp, &ok_stub);
-    ensure(code_bad == ExitCode::FAILURE, "bad subcommand fails")?;
-
-    // Failing pre-command (`clippy`), failing `llvm-cov` command, failing cov JSON, and failing doc-check.
-    let fail_clippy = StubExecutor {
-        fail_gate: Some("clippy"),
-        cov_json: passing_cov,
-    };
     ensure(
-        run_cli_with_executor(&args_default, &tmp, &fail_clippy).is_err(),
-        "clippy failure",
+        summary.contains("rook-quality ok"),
+        "multi-lang check-all summary",
     )?;
 
-    let fail_cov_cmd = StubExecutor {
-        fail_gate: Some("llvm-cov"),
-        cov_json: passing_cov,
-    };
+    let rep = rook_quality::run_check_all(&tmp, &ok_stub)?;
+    let rep_copy: QualityReport = rep;
     ensure(
-        run_cli_with_executor(&args_default, &tmp, &fail_cov_cmd).is_err(),
-        "llvm-cov cmd failure",
+        rep == rep_copy && !format!("{rep_copy:?}").is_empty(),
+        "QualityReport eq/debug",
     )?;
 
-    let fail_cov_json = StubExecutor {
+    // Exercise `shell-cov` default root, explicit root, and failure.
+    let sh_msg1 = run_cli_with_executor(
+        &["rook-quality".to_owned(), "shell-cov".to_owned()],
+        &tmp,
+        &ok_stub,
+    )?;
+    let sh_msg2 = run_cli_with_executor(
+        &[
+            "rook-quality".to_owned(),
+            "shell-cov".to_owned(),
+            tmp.to_string_lossy().into_owned(),
+        ],
+        Path::new("/unused"),
+        &ok_stub,
+    )?;
+    ensure(
+        sh_msg1.contains("shell-cov ok") && sh_msg2 == sh_msg1,
+        "shell-cov default and explicit root",
+    )?;
+    ensure(
+        run_cli_with_executor(
+            &["rook-quality".to_owned(), "shell-cov".to_owned()],
+            Path::new("/nonexistent_ws_999"),
+            &ok_stub,
+        )
+        .is_err(),
+        "shell-cov propagates error",
+    )?;
+
+    // Failing Python gate & failing Shell gate inside `check-all`.
+    let fail_mypy = StubExecutor {
+        fail_gate: Some("mypy"),
+        cov_json: PASSING_LLVM_COV_JSON,
+        metadata_json: String::new(),
+        git_diff_stdout: String::new(),
+        py_cov_json: None,
+    };
+    let fail_shellcheck = StubExecutor {
+        fail_gate: Some("shellcheck"),
+        cov_json: PASSING_LLVM_COV_JSON,
+        metadata_json: String::new(),
+        git_diff_stdout: String::new(),
+        py_cov_json: Some((tmp.clone(), PASSING_PY_COV_JSON)),
+    };
+    ensure(
+        run_cli_with_executor(&args_default, &tmp, &fail_mypy).is_err()
+            && run_cli_with_executor(&args_default, &tmp, &fail_shellcheck).is_err(),
+        "python and shell failures in check-all propagate",
+    )?;
+    let _ = fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+/// Verifies `check-all` Rust failures, `check-v8-cov`, unknown subcommands, and `main.rs` binary.
+#[test]
+fn v8_cov_error_paths_and_binary_entrypoint_cover_all_branches() -> RookResult<()> {
+    let tmp = make_ws_dir("errors_v8")?;
+    write_valid_mini_workspace(&tmp)?;
+    let args_default = vec!["rook-quality".to_owned(), "check-all".to_owned()];
+    let ok_stub = StubExecutor {
         fail_gate: None,
-        cov_json: "{}",
+        cov_json: PASSING_LLVM_COV_JSON,
+        metadata_json: String::new(),
+        git_diff_stdout: String::new(),
+        py_cov_json: None,
     };
+
     ensure(
-        run_cli_with_executor(&args_default, &tmp, &fail_cov_json).is_err(),
-        "bad cov json failure",
+        cli_exit_code(
+            &["rook-quality".to_owned(), "unknown".to_owned()],
+            &tmp,
+            &ok_stub,
+        ) == ExitCode::FAILURE,
+        "unknown subcommand fails",
     )?;
 
-    let missing_ws = PathBuf::from("/nonexistent_rook_ws_12345");
+    for bad_stub in [
+        StubExecutor {
+            fail_gate: Some("clippy"),
+            cov_json: PASSING_LLVM_COV_JSON,
+            metadata_json: String::new(),
+            git_diff_stdout: String::new(),
+            py_cov_json: None,
+        },
+        StubExecutor {
+            fail_gate: Some("llvm-cov"),
+            cov_json: PASSING_LLVM_COV_JSON,
+            metadata_json: String::new(),
+            git_diff_stdout: String::new(),
+            py_cov_json: None,
+        },
+        StubExecutor {
+            fail_gate: None,
+            cov_json: "{}",
+            metadata_json: String::new(),
+            git_diff_stdout: String::new(),
+            py_cov_json: None,
+        },
+    ] {
+        ensure(
+            run_cli_with_executor(&args_default, &tmp, &bad_stub).is_err(),
+            "Rust gate or cov JSON failure",
+        )?;
+    }
     ensure(
-        run_cli_with_executor(&args_default, &missing_ws, &ok_stub).is_err(),
+        run_cli_with_executor(&args_default, Path::new("/nonexistent_ws_12345"), &ok_stub).is_err(),
         "doc-check failure",
     )?;
-
     let _ = fs::remove_dir_all(&tmp);
 
-    // `check-v8-cov` missing arg, valid directory, and invalid directory
     ensure(
         run_cli_with_executor(
             &["rook-quality".to_owned(), "check-v8-cov".to_owned()],
@@ -193,9 +379,8 @@ fn cli_and_orchestrator_cover_all_success_and_error_paths() -> RookResult<()> {
         .is_err(),
         "check-v8-cov requires <v8_cov_dir>",
     )?;
-    let v8_dir = std::env::temp_dir().join(format!("rook_qual_v8_{}", std::process::id()));
-    let _ = fs::remove_dir_all(&v8_dir);
-    fs::create_dir_all(&v8_dir)?;
+
+    let v8_dir = make_ws_dir("v8")?;
     fs::write(
         v8_dir.join("coverage-0.json"),
         r#"{"result":[
@@ -228,7 +413,6 @@ fn cli_and_orchestrator_cover_all_success_and_error_paths() -> RookResult<()> {
         "check-v8-cov propagates verification error",
     )?;
 
-    // Invoke the real `rook-quality` binary with no args so `src/main.rs` is 100% covered!
     let bin_out = Command::new(env!("CARGO_BIN_EXE_rook-quality")).output()?;
     ensure(
         !bin_out.status.success(),

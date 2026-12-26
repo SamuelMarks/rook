@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+[package]
+name = "rook-eval-pkg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Clean-room R 4.6 S4 Meta-Object Protocol, namespaces, DESCRIPTION/NAMESPACE/.rookpkg manifests, Rd help, and C23 FFI/dynlib bridges"
+
+[dependencies]
+rook-core.workspace = true
+rook-error.workspace = true
+rook-eval-core.workspace = true
+rook-eval-fast.workspace = true
+rook-rt-core.workspace = true
+rook-rt-ffi.workspace = true
+rook-rt-io.workspace = true
+rook-rt-text.workspace = true
+
+[lints]
+workspace = true

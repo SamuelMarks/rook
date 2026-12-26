@@ -1,92 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-//! Clean-room R runtime library (`rook-rt`, `flang-rt` equivalent).
+//! Clean-room R runtime library facade (`rook-rt`, `flang-rt` equivalent).
 //!
-//! Provides:
-//! - [`abi`]: Stable `#[repr(C)]` [`Sexp`], [`VecHeader`], and [`RefCountWord`] layout + `extern "C"` ABI.
-//! - [`heap`]: Copy-On-Modify (`COW`) reference-counted heap and deterministic cycle collector.
-//! - [`kernels`]: Cross-platform IEEE-754 `NA_real_` (`0x7ff8_0000_0000_07a2`) and checked `i32` kernels.
-//! - [`seq`]: `O(1)` compact arithmetic sequence descriptors (`1:n`, `seq.int`).
-//! - [`mod@env`]: Hybrid inline/indexed lexical environment frames + base-primitive epoch guards.
-//! - [`promise`]: Lazy evaluation thunks with `UnderEvaluation` cycle detection.
-//! - [`conditions`]: Unwind-safe `tryCatch`, `withCallingHandlers`, `withRestarts`, and `on.exit` stack.
-//! - [`oop`]: `S3` (`UseMethod`, `NextMethod`, group generics) and `S4` (`setClass`, `new`, `slot`, multiple dispatch).
-//! - [`primitives`]: Clean-room base primitives (`c`, `list`, `unlist`, `match`, `sort`, `paste`, `sprintf`, `gsub`, `print`, `str`, `dput`, etc.).
-//! - [`linalg`]: Audited platform `BLAS`/`LAPACK` (`Accelerate`) and numerical matrix decompositions.
+//! Zero-overhead umbrella crate re-exporting all layered runtime domain subcrates:
+//! - [`rook_rt_core`]: [`abi`], [`heap`], [`kernels`], [`seq`], [`mod@env`], [`promise`], [`conditions`], [`oop`], [`native_kernel`], [`simd_wasm`].
+//! - [`rook_rt_linalg`]: [`linalg`], [`blocked_linalg`], [`lapack`], [`lapack_complex`], [`sparse`].
+//! - [`rook_rt_stats`]: [`rng`], [`special_math`], [`distributions`], [`numerics`].
+//! - [`rook_rt_text`]: [`encoding`], [`collation`], [`string_ops`], [`radix`], [`hash_index`], [`regex_engine`], [`primitives`].
+//! - [`rook_rt_io`]: [`compression`], [`io_ports`], [`csv_table`], [`rds`].
+//! - [`rook_rt_graphics`]: [`graphics_ir`], [`graphics_devices`].
+//! - [`rook_rt_ffi`]: [`altrep`], [`ffi_bridge`], [`ffi_handle`], [`dynlib`].
 
 #![debugger_visualizer(natvis_file = "../../../share/natvis/rook.natvis")]
 
-/// Stable `#[repr(C)]` `Sexp` / `VecHeader` / `RefCountWord` layout and `extern "C"` ABI helpers.
-pub mod abi;
-/// Extensible strongly-typed `AltRep` virtual vector protocol, built-in deferred classes, and C23 class registry.
-pub mod altrep;
-/// Cache-blocked (`NB = 64`) `DGEMM`-accelerated pure-Rust `LU`, `Cholesky`, `QR`, and `SVD` panels.
-pub mod blocked_linalg;
-/// Session locale state, `UCA` collation keys, and multi-method string ordering.
-pub mod collation;
-/// Pure-Rust `RFC 1950`/`1951`/`1952` (`zlib`, `DEFLATE`, `gzip`), `bzip2`/`xz`, and `PKZIP` codecs.
-pub mod compression;
-/// Unwind-safe structured condition, restart, and `on.exit` control-transfer stack.
-pub mod conditions;
-/// `RFC-4180` and R delimited tabular (`CSV`/`TSV`/whitespace) parser, type-inference engine, and writer.
-pub mod csv_table;
-/// All 20 standard `d/p/q/r` probability distribution families, `ptukey`/`qtukey`, and `p.adjust`.
-pub mod distributions;
-/// Hexagonal `DynLibPort` dynamic shared-library loader (`dyn.load`, `.Call`, `.C`, `.Fortran`).
-pub mod dynlib;
-/// Character encoding tags, `utf8ToInt`/`intToUtf8`, and cross-platform `iconv`.
-pub mod encoding;
-/// Lexical environment frames, hybrid small-frame storage, and base-primitive invalidation epochs.
-pub mod env;
-/// Clean-room `#[repr(C)]` foreign C-ABI extension interface (`rook_ffi_*` and `ForeignCallable`).
-pub mod ffi_bridge;
-/// Zero-copy generational `RookHandle` table, RAII pin scopes, and C23 `rook_ext.h` entrypoints.
-pub mod ffi_handle;
-/// Pure-Rust deterministic `SVG` 1.1, multi-page `PDF` 1.7, scanline `PNG`, and Canvas2D emitters.
-pub mod graphics_devices;
-/// Strongly-typed R 4.6 Graphics Device Manager, Color Spaces, Viewport Transforms, and Scene IR.
-pub mod graphics_ir;
-/// Dense integer LUTs and open-addressed primitive hash tables (`match`, `%in%`, `duplicated`, `tabulate`).
-pub mod hash_index;
-///Copy-On-Modify (`COW`) reference-counted heap and deterministic cycle collector.
-pub mod heap;
-/// Hexagonal `VfsPort`, `EnvVarPort`, `IoClockPort`, `SocketPort`, `ProcessSpawnPort`, and `ConnectionTable`.
-pub mod io_ports;
-/// Cross-platform IEEE-754 `NA_real_` and checked `NA_integer_` `extern "C"` kernels.
-pub mod kernels;
-/// Hexagonal `LapackBackend` port, `LapackInfo` / `MatrixTranspose` / `TriangularPart` types, and vendor `CLAPACK` bindings.
-pub mod lapack;
-/// Complex and pivoted real `BLAS`/`LAPACK` decompositions.
-pub mod lapack_complex;
-/// Dense column-major linear algebra and platform `BLAS`/`LAPACK` (`Accelerate`) wrappers.
-pub mod linalg;
-/// `#[repr(C)]` native AOT kernel descriptor table and safe C-ABI vector buffer runtime.
-pub mod native_kernel;
-/// Descriptive statistics, `FFT`, signal filtering, quadrature, root-finding, splines, and `optim`.
-pub mod numerics;
-/// `S3` and `S4` object-system registries and method dispatchers.
-pub mod oop;
-/// Clean-room base R primitives (`c`, `list`, `unlist`, `match`, `sort`, `paste`, `sprintf`, `gsub`, `print`, `dput`).
-pub mod primitives;
-/// Lazy evaluation `Promise` thunks with `UnderEvaluation` cycle detection.
-pub mod promise;
-/// `NA`/`NaN`-partitioned IEEE-754 LSD radix `sort` and `order` kernels.
-pub mod radix;
-/// Clean-room `RDS` Format Version 2/3 (`XDR`, Binary, `ASCII`) and `RData` serializer & deserializer.
-pub mod rds;
-/// Multi-engine (`fixed`, `POSIX-ERE`, `PCRE`) compiled regular-expression engine and LRU pattern cache.
-pub mod regex_engine;
-/// Deterministic `PRNG` engines and discrete sampling (`sample`, `AliasTable`).
-pub mod rng;
-/// `O(1)` compact arithmetic sequence descriptors (`from:to`, `seq.int`).
-pub mod seq;
-/// WebAssembly `SIMD128` / `Relaxed-SIMD` numerical microkernels and shared-memory tile partitioning.
-pub mod simd_wasm;
-/// Compressed Sparse Column (`dgCMatrix` / `lgCMatrix`) sparse linear algebra.
-pub mod sparse;
-/// High-accuracy clean-room special mathematical functions (`gamma`, `beta`, `erf`, `bessel*`, `pgamma`, `pbeta`).
-pub mod special_math;
-/// Display-width, Myers edit-distance, and number/printf formatting kernels.
-pub mod string_ops;
+pub use rook_rt_core::{
+    abi, conditions, env, heap, kernels, native_kernel, oop, promise, seq, simd_wasm,
+};
+pub use rook_rt_ffi::{altrep, dynlib, ffi_bridge, ffi_handle};
+pub use rook_rt_graphics::{graphics_devices, graphics_ir};
+pub use rook_rt_io::{compression, csv_table, io_ports, rds};
+pub use rook_rt_linalg::{blocked_linalg, lapack, lapack_complex, linalg, sparse};
+pub use rook_rt_stats::{distributions, numerics, rng, special_math};
+pub use rook_rt_text::{
+    collation, encoding, hash_index, primitives, radix, regex_engine, string_ops,
+};
 
 pub use abi::{
     AbiReleaseResult, ClosureId, DecodedSexp, KernelId, NativeKernelDescriptor, NativeKernelEntry,
@@ -276,11 +212,11 @@ pub use special_math::{
     trigamma_fn,
 };
 pub use string_ops::{
-    DetailedEditResult, EditCosts, NcharCountKind, SprintfAlign, SprintfConversion,
-    SprintfParamSource, SprintfSignStyle, SprintfToken, abbreviate_strings, apply_chartr,
-    apply_sprintf_padding, build_chartr_map, char_display_width, decorate_numeric_marks,
-    expand_chartr_spec, extract_comparison_units, format_c99_general_unsigned,
-    format_c99_scientific_unsigned, format_ieee_hex_float_unsigned, myers_bit_parallel_distance,
-    parse_sprintf_template, parse_strtoi_scalar, str_display_width, strtrim_to_width,
-    strwrap_element, weighted_edit_distance_with_counts,
+    DetailedEditResult, EditCosts, NcharCountKind, NumericMarkSpec, SprintfAlign,
+    SprintfConversion, SprintfPadMode, SprintfParamSource, SprintfSignStyle, SprintfToken,
+    abbreviate_strings, apply_chartr, apply_sprintf_padding, build_chartr_map, char_display_width,
+    decorate_numeric_marks, expand_chartr_spec, extract_comparison_units,
+    format_c99_general_unsigned, format_c99_scientific_unsigned, format_ieee_hex_float_unsigned,
+    myers_bit_parallel_distance, parse_sprintf_template, parse_strtoi_scalar, str_display_width,
+    strtrim_to_width, strwrap_element, weighted_edit_distance_with_counts,
 };

@@ -1,96 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-//! Clean-room R 4.x runtime evaluator, homoiconic NSE engine, COW memory model, and formatter (`rook-eval`).
+//! Clean-room R 4.x runtime evaluator facade (`rook-eval`).
 //!
-//! Powers `rook run` and `rook repl` across all R 4.x language domains while maintaining
-//! Copy-On-Modify (`COW`) zero-copy single-owner updates and `O(1)` compact ranges.
+//! Assembles the 7 hexagonal domain evaluator subcrates (`rook-eval-core`, `rook-eval-fast`,
+//! `rook-eval-data`, `rook-eval-stats`, `rook-eval-io`, `rook-eval-pkg`, and `rook-eval-graphics`)
+//! into [`FULL_DOMAIN_PORTS`] and [`RSession`], re-exporting all 45 domain modules seamlessly.
 
-/// Vectorized arithmetic, relational, Kleene logic, math intrinsics, and reductions.
-pub mod arith;
-/// Column-major matrices, N-D arrays, and `BLAS`/`LAPACK` linear algebra wrappers.
-pub mod arrays;
-/// Functional combinators, set/vector ops, bitwise intrinsics, and R 4.6 metadata.
-pub mod base_utils;
-/// Core base primitives, operators, predicates, coercions, and attribute setters.
-pub mod builtins;
-/// Extended sequence, string, regex, NSE, environment, condition, and S4 builtins.
-pub mod builtins_ext;
-/// Deterministic binary codec (`ROOKAOT\x02` / `ROOKAOT\x01`) for standalone and portable `.rookb` bundles.
-pub mod bundle;
-/// Deduplicated string-pool, varint, and `CompiledClosurePlan` bytecode serializer for `ROOKAOT\x02`.
-pub mod bundle_plan;
-/// Coercion hierarchy, `as.*` conversions, `c()`, and binary attribute propagation.
-pub mod coerce;
-/// R 4.6 connection constructors, stream lifecycle, and `sink` diversions.
-pub mod conn_builtins;
-/// Strongly-typed Copy-On-Modify (`COW`) `data.frame` engine and compact `RowNamesStorage`.
-pub mod dataframe;
-/// Interactive R 4.6 step debugger (`browser`, `debug`, `trace`, `traceback`, `recover`).
-pub mod debugger;
-/// R 4.6 dynamic shared-library builtins (`dyn.load`, `dyn.unload`, `is.loaded`, `.C`, `.Fortran`).
-pub mod dynlib_builtins;
-/// Epoch-guarded register bytecode closure plans and indexed frame slots.
-pub mod fast_plan;
-/// Unboxed scalar (`f64`/`i32`) register inference, small-vector SROA, and scalar self-recursion.
-pub mod fast_scalar;
-/// Clean-room `.RookCall` foreign C-ABI marshaling bridge.
-pub mod ffi_eval;
-/// Exact R 4.x `print()`, `formatReal`, matrix/list/S4 display, and `deparse()`.
-pub mod format;
-/// Clean-room `grDevices::`, Base `graphics::`, and `grid::` display-list plotting builtins.
-pub mod graphics_builtins;
-/// Clean-room `.Rd` documentation parser, terminal/HTML5 renderer, `?` / `help()`, and `example()`.
-pub mod help_rd;
-/// Active/locked bindings, weakrefs, finalizers, `AltRep`, `srcref`, and `lengths()`.
-pub mod hooks_srcref;
-/// Text, CSV/TSV, binary (`readBin`/`writeBin`), and script I/O builtins.
-pub mod io_builtins;
-/// Complex/pivoted `LAPACK` and sparse `dgCMatrix` / `lgCMatrix` builtins.
-pub mod linalg_sparse_builtins;
-/// Homoiconic lowering from `rook-ast::AstModule` into `RVal`.
-pub mod lower_ast;
-/// R 4.6 `NamespaceArena`, dual lexical/attached `search()` graph, `library()`, and `use()`.
-pub mod namespace;
-/// S3 (`UseMethod`, `NextMethod`, Group & Internal Generics) and S4 multiple dispatch.
-pub mod oop;
-/// Multi-core `parallel::` worker clusters and `L'Ecuyer-CMRG` stream engine.
-pub mod parallel;
-/// Strongly-typed `DESCRIPTION` (DCF), `NAMESPACE`, and `.rookpkg` (`ROOKPKG\x01`) archive codecs.
-pub mod pkg_manifest;
-/// Deterministic & sampling CPU, memory, and COW copy profiler (`Rprof`, `summaryRprof`, `Rprofmem`, `tracemem`).
-pub mod profiler;
-/// Multi-engine R 4.6 regular-expression builtins (`grep*`, `*sub`, `*regexpr`, `*regexec`, `regmatches`, `strsplit`).
-pub mod regex_builtins;
-/// Relational joins (`merge`), grouping, contingency tables, and `cut` / `findInterval`.
-pub mod relational;
-/// Complete `methods::` S4 Meta-Object Protocol, `ReferenceClasses`, and internal generics.
-pub mod s4_mop;
-/// Deterministic PRNG, special math, and all 20 `d/p/q/r` probability distribution builtins.
-pub mod stats_builtins;
-/// Classical `"htest"` hypothesis test suite and `kmeans` clustering builtins.
-pub mod stats_htest;
-/// Wilkinson-Rogers formula engine, `model.matrix` contrasts, `lm`, and `IRLS` `glm`.
-pub mod stats_models;
-/// Descriptive statistics, `fft`, quadrature, root-finding, splines, and `optim` builtins.
-pub mod stats_numerics;
-/// Bundled clean-room R 4.6 standard packages and synthetic statistical datasets (`datasets::`).
-pub mod std_packages;
-/// Non-blocking WASM step-debugger probe and periodic VM checkpointing.
-pub mod step_checkpoint;
-/// String manipulation, character encoding, `iconv`, locale, and `sprintf` builtins.
-pub mod string_builtins;
-/// Subsetting (`[`, `[[`, `$`) and single-owner zero-copy subassignment (`[<-`, `[[<-`, `$<-`).
-pub mod subset;
-/// Filesystem, OS `Sys.*`/`file.*`, and `RDS` v3 / `RData` builtins.
-pub mod sys_rds_builtins;
-/// Clean-room R 4.6 temporal types (`Date`, `POSIXct`, `POSIXlt`, `difftime`) and `ClockPort`.
-pub mod temporal;
-/// Runtime `RVal`, `VecBox`, `ListBox`, `LangCall`, `ClosureVal`, and `EvalFlow` types.
-pub mod value;
-/// Virtual machine, lexical environments, lazy promises, conditions, and special forms.
-pub mod vm;
+pub use rook_eval_core::{
+    arith, arrays, base_utils, builtins, builtins_ext, coerce, core_types, debugger, fast_ir,
+    format, hooks_srcref, lower_ast, oop, ports, profiler, step_checkpoint, subset, value, vm,
+};
+pub use rook_eval_data::{dataframe, regex_builtins, relational, string_builtins, temporal};
+pub use rook_eval_fast::{bundle, bundle_plan, fast_plan, fast_scalar};
+pub use rook_eval_graphics::graphics_builtins;
+pub use rook_eval_io::{conn_builtins, io_builtins, parallel, sys_rds_builtins};
+pub use rook_eval_pkg::{
+    dynlib_builtins, ffi_eval, help_rd, namespace, pkg_manifest, s4_mop, std_packages,
+};
+pub use rook_eval_stats::{
+    linalg_sparse_builtins, stats_builtins, stats_htest, stats_models, stats_numerics,
+};
 
 use bundle::AotBundle;
-use lower_ast::{parse_and_lower_r, parse_and_lower_r_for_version};
+use lower_ast::parse_and_lower_r_for_version;
 use rook_core::{FileId, RLanguageVersion};
 use rook_error::RookResult;
 use value::{EvalFlow, EvalOutput, RVal, rt_err};
@@ -111,6 +42,21 @@ pub use step_checkpoint::{
     DebugBindingSummary, NonBlockingStepProbe, PausedVmCapture, StepYieldReason, StepYieldRule,
     VmPeriodicCheckpoint,
 };
+
+/// Static [`ports::VmDomainPorts`] table wiring all 6 domain subcrate adapters into [`Vm`].
+pub static FULL_DOMAIN_PORTS: ports::VmDomainPorts = ports::VmDomainPorts {
+    fast: &rook_eval_fast::FastDomainAdapter,
+    data: &rook_eval_data::DATA_DOMAIN_ADAPTER,
+    stats: &rook_eval_stats::STATS_DOMAIN_ADAPTER,
+    io: &rook_eval_io::IoDomainAdapter,
+    pkg: &rook_eval_pkg::PkgDomainAdapter,
+    graphics: &rook_eval_graphics::GraphicsDomainAdapter,
+};
+
+/// Installs [`FULL_DOMAIN_PORTS`] as the process-wide default [`ports::VmDomainPorts`].
+pub fn ensure_eval_ports_installed() {
+    ports::install_default_domain_ports(&FULL_DOMAIN_PORTS);
+}
 
 /// Persistent R 4.x evaluation session maintaining `.GlobalEnv`, S3/S4 tables, and captured stdout.
 pub struct RSession {
@@ -138,6 +84,7 @@ impl RSession {
     /// Initialized [`RSession`].
     #[must_use]
     pub fn new(trailing_args: Vec<String>) -> Self {
+        ensure_eval_ports_installed();
         Self {
             vm: Vm::new(trailing_args),
         }
@@ -152,6 +99,7 @@ impl RSession {
     /// Initialized virtualized [`RSession`].
     #[must_use]
     pub fn with_in_memory_io(trailing_args: Vec<String>) -> Self {
+        ensure_eval_ports_installed();
         Self {
             vm: Vm::with_in_memory_io(trailing_args),
         }
@@ -167,12 +115,13 @@ impl RSession {
     /// Initialized [`RSession`].
     #[must_use]
     pub fn with_host_io(trailing_args: Vec<String>, io_host: rook_rt::HostIoBundle) -> Self {
+        ensure_eval_ports_installed();
         Self {
             vm: Vm::with_host_io(trailing_args, io_host),
         }
     }
 
-    /// Evaluates an R script or REPL snippet in `.GlobalEnv`, auto-`print()`ing visible top-level results!
+    /// Evaluates an R script or REPL snippet in `.GlobalEnv`, auto-`print()`ing visible top-level results.
     ///
     /// # Arguments
     /// * `file` - Source [`FileId`].
@@ -318,8 +267,8 @@ impl RSession {
         self.vm.set_dynlib_port(port);
     }
 
-    /// Deserializes a pre-lowered `ROOKAOT\x01` binary bundle and executes its statements in
-    /// `.GlobalEnv` with zero runtime lexing, parsing, or IR re-lowering.
+    /// Deserializes a pre-lowered `ROOKAOT\x01` / `ROOKAOT\x02` binary bundle and executes its
+    /// statements in `.GlobalEnv` with zero runtime lexing, parsing, or IR re-lowering.
     ///
     /// # Arguments
     /// * `bundle_bytes` - Serialized [`AotBundle`] payload.
@@ -330,6 +279,7 @@ impl RSession {
     /// # Errors
     /// Propagates [`rook_error::RookError::AotBundleCorrupt`] or uncaught runtime [`rook_error::RookError`]s.
     pub fn eval_prelowered_bundle(&mut self, bundle_bytes: &[u8]) -> RookResult<EvalOutput> {
+        ensure_eval_ports_installed();
         let bundle = AotBundle::decode(bundle_bytes)?;
         self.eval_statements(&bundle.statements)
     }

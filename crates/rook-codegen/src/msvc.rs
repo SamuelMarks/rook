@@ -7,7 +7,7 @@
 use crate::context::{OptLevel, TargetConfig};
 use crate::target_spec::{CrtLinkage, MsvcArch};
 use rook_error::{RookError, RookResult};
-use serde_json::Value;
+use serde::Deserialize;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -178,6 +178,14 @@ impl MsvcProbePort for OsMsvcProbe {
     }
 }
 
+/// Strongly-typed `vswhere.exe -format json -utf8` installation record.
+#[derive(Debug, Deserialize)]
+struct VsWhereInstallEntry {
+    /// Optional Visual Studio root directory reported by `vswhere.exe`.
+    #[serde(rename = "installationPath", default)]
+    installation_path: Option<String>,
+}
+
 /// Parses `vswhere.exe -format json -utf8` output into ordered Visual Studio installation root paths.
 ///
 /// # Arguments
@@ -189,23 +197,18 @@ impl MsvcProbePort for OsMsvcProbe {
 /// # Errors
 /// Returns [`RookError::WindowsSdkIncomplete`] (`E0802`) if `raw_json` is not a valid JSON array.
 pub fn parse_vswhere_json(raw_json: &str) -> RookResult<Vec<PathBuf>> {
-    let parsed: Value =
+    let entries: Vec<VsWhereInstallEntry> =
         serde_json::from_str(raw_json).map_err(|err| RookError::WindowsSdkIncomplete {
             component: "vswhere",
             detail: format!("invalid vswhere JSON output: {err}"),
         })?;
-    let Some(arr) = parsed.as_array() else {
-        return Err(RookError::WindowsSdkIncomplete {
-            component: "vswhere",
-            detail: "vswhere JSON root must be an array".to_owned(),
-        });
-    };
     let mut roots = Vec::new();
-    for entry in arr {
-        if let Some(inst_str) = entry.get("installationPath").and_then(Value::as_str)
-            && !inst_str.trim().is_empty()
-        {
-            roots.push(PathBuf::from(inst_str.trim()));
+    for entry in entries {
+        if let Some(inst_str) = entry.installation_path.as_deref() {
+            let trimmed = inst_str.trim();
+            if !trimmed.is_empty() {
+                roots.push(PathBuf::from(trimmed));
+            }
         }
     }
     Ok(roots)
@@ -875,8 +878,7 @@ impl ResolvedWindowsToolchain {
     /// # Arguments
     /// * `target` - [`TargetConfig`] (supplying triple, CPU features, and [`CrtLinkage`]).
     /// * `opt` - [`OptLevel`].
-    /// * `ir_input` - Optional `.ll` translation unit path (omitted when driving pure `cl.exe` C launcher builds).
-    /// * `c_input` - Optional `.c` translation unit path.
+    /// * `inputs` - `(ir_input, c_input)` optional `.ll` and `.c` translation unit paths.
     /// * `import_lib_dir` - Optional directory containing `rook_driver.dll.lib`.
     /// * `out_exe` - Output `.exe` path.
     ///
@@ -887,11 +889,11 @@ impl ResolvedWindowsToolchain {
         &self,
         target: &TargetConfig,
         opt: OptLevel,
-        ir_input: Option<&Path>,
-        c_input: Option<&Path>,
+        inputs: (Option<&Path>, Option<&Path>),
         import_lib_dir: Option<&Path>,
         out_exe: &Path,
     ) -> Vec<String> {
+        let (ir_input, c_input) = inputs;
         let out_s = out_exe.to_string_lossy().into_owned();
         match self.kind {
             WindowsCompilerKind::ClangGnuDriver => {

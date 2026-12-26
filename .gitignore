@@ -26,9 +26,16 @@ rusty-tags.vi
 *.profdata
 default_*.profraw
 lcov.info
+.coverage
+.coverage.*
 coverage.json
 coverage.xml
 cobertura.xml
+__pycache__/
+*.py[cod]
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
 tarpaulin-report.*
 *.gcda
 *.gcno

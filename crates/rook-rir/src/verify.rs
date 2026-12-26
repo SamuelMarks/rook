@@ -53,7 +53,6 @@ struct DomTypes<'a> {
     locals: BTreeMap<ValId, RirType>,
 }
 
-#[allow(clippy::trivially_copy_pass_by_ref)]
 impl<'a> DomTypes<'a> {
     /// Creates an empty [`DomTypes`] inheriting dominating types from `parent`.
     ///
@@ -76,10 +75,10 @@ impl<'a> DomTypes<'a> {
     ///
     /// # Returns
     /// `Some(RirType)` if `v` dominates the current point, else `None`.
-    fn get(&self, v: &ValId) -> Option<RirType> {
+    fn get(&self, v: ValId) -> Option<RirType> {
         let mut cur = Some(self);
         while let Some(scope) = cur {
-            if let Some(&ty) = scope.locals.get(v) {
+            if let Some(&ty) = scope.locals.get(&v) {
                 return Some(ty);
             }
             cur = scope.parent;
@@ -94,7 +93,7 @@ impl<'a> DomTypes<'a> {
     ///
     /// # Returns
     /// `true` when `v` is present in `self` or an ancestor scope.
-    fn contains_key(&self, v: &ValId) -> bool {
+    fn contains_key(&self, v: ValId) -> bool {
         self.get(v).is_some()
     }
 }
@@ -425,7 +424,7 @@ fn verify_inst(
     global_defs: &mut BTreeSet<ValId>,
 ) -> RookResult<()> {
     for op_val in inst.op.direct_operands() {
-        if !visible.contains_key(&op_val) {
+        if !visible.contains_key(op_val) {
             return Err(rir_err(
                 format!("operand {op_val} does not dominate {}", inst.id),
                 inst.span,
@@ -499,25 +498,25 @@ fn verify_descriptor_and_callee_contracts(
     visible: &DomTypes<'_>,
 ) -> RookResult<()> {
     if let RirOp::Retain { value } | RirOp::Release { value } = &inst.op {
-        if !visible.get(value).is_some_and(|t| t.is_refcounted()) {
+        if !visible.get(*value).is_some_and(|t| t.is_refcounted()) {
             return Err(rir_err(
                 format!("retain/release operand {value} is not a reference-counted descriptor"),
                 inst.span,
             ));
         }
     } else if let RirOp::EnsureUnique { input } | RirOp::SetNoNa { target: input, .. } = &inst.op {
-        if visible.get(input).is_none_or(|t| t.as_vec_box().is_none()) {
+        if visible.get(*input).is_none_or(|t| t.as_vec_box().is_none()) {
             return Err(rir_err(
                 format!("vec_box operation operand {input} is not !rir.vec_box"),
                 inst.span,
             ));
         }
     } else if let RirOp::EnvLoad { env, .. } | RirOp::EnvStore { env, .. } = &inst.op {
-        if visible.get(env) != Some(RirType::EnvRef) {
+        if visible.get(*env) != Some(RirType::EnvRef) {
             return Err(rir_err(format!("{env} is not !rir.env_ref"), inst.span));
         }
     } else if let RirOp::PromiseForce { promise } = &inst.op {
-        if visible.get(promise) != Some(RirType::PromiseRef) {
+        if visible.get(*promise) != Some(RirType::PromiseRef) {
             return Err(rir_err(
                 format!("{promise} is not !rir.promise_ref"),
                 inst.span,

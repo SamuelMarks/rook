@@ -6,13 +6,17 @@
 //! `Float64Array` / `Int32Array` slices, mounting in-memory virtual files, and compiling hot R
 //! kernels into self-hosting shared-memory WebAssembly `SIMD128` modules.
 
-/// Generational `NonZeroU32` handle arena (`WasmSessionId`, `WasmBufferId`, `WasmValueId`, `WasmDebugSessionId`).
+/// Generational `NonZeroU32` handle arena.
+///
 pub mod arena;
 /// Panic-free `#[repr(C)]` `extern "C"` WebAssembly linear-memory ABI exports.
+///
 pub mod ffi;
-/// JSON showcase compiler, fuel-bounded runner, and checkpointing step debugger (`passglass_*`).
+/// Strongly-typed JSON showcase compiler, runner, and step debugger (`passglass_*`).
+///
 pub mod showcase;
 /// Virtual filesystem (`MemoryVfs`) and monotonic host clock (`HostClockState`).
+///
 pub mod vfs;
 
 pub use arena::{
@@ -36,10 +40,14 @@ pub use ffi::{
     rook_wasm_vfs_write,
 };
 pub use showcase::{
-    ShowcaseCompiledArtifacts, ShowcaseDebugCommand, ShowcaseLineCorrelation, ShowcaseLintItem,
-    WasmDebugSession, compile_showcase_pipeline, format_error_response_json,
-    merge_line_correlations, showcase_compile_json, showcase_debug_json, showcase_run_json,
-    traceback_frame_to_json,
+    PassglassBindingView, PassglassBreakpointEntry, PassglassCompileRequest,
+    PassglassCompileResponse, PassglassCorrelationView, PassglassDebugDisposeResponse,
+    PassglassDebugRequest, PassglassDebugStateResponse, PassglassDebugStepFlags,
+    PassglassErrorResponse, PassglassLineRange, PassglassLintView, PassglassOptLevelInput,
+    PassglassRunRequest, PassglassRunResponse, PassglassTracebackFrame, ShowcaseCompiledArtifacts,
+    ShowcaseDebugCommand, ShowcaseLineCorrelation, ShowcaseLintItem, WasmDebugSession,
+    compile_showcase_pipeline, format_error_response_json, merge_line_correlations,
+    showcase_compile_json, showcase_debug_json, showcase_run_json, traceback_frame_to_json,
 };
 pub use vfs::{HostClockState, MemoryVfs, normalize_vfs_path};
 

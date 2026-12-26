@@ -730,7 +730,7 @@ pub struct ReleaseRunArgs {
 /// Strongly typed CLI configuration for `rook-bench release-report`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseReportArgs {
-    /// Release git tag label (e.g. `"v0.0.1"`, `--tag <tag>`).
+    /// Release git tag label (e.g. `"v0.0.2"`, `--tag <tag>`).
     pub release_tag: String,
     /// Explicit `JSON` report file paths (`--json <file>`).
     pub json_files: Vec<PathBuf>,

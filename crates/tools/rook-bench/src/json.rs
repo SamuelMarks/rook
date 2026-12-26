@@ -2,11 +2,52 @@
 //! Lossless 128-bit fixed-point `hyperfine` v1 & v2 `JSON` telemetry parser (`rook-bench::json`).
 //!
 //! Converts decimal and scientific-notation timing/memory numbers from `hyperfine --export-json`
-//! into [`SampleStats`] without IEEE-754 float casts or unchecked arithmetic.
+//! into [`SampleStats`] using strongly-typed `serde::Deserialize` records (zero `serde_json::Value`),
+//! without IEEE-754 float casts or unchecked arithmetic.
 
 use crate::types::{ByteCount, DurationMicros, SampleStats};
 use rook_error::{RookError, RookResult};
-use serde_json::Value;
+use serde::Deserialize;
+use serde_json::Number;
+
+/// Root `hyperfine --export-json` payload (v1 and v2 compatible).
+#[derive(Deserialize)]
+struct HyperfineDocument {
+    /// Benchmark result entries exported by `hyperfine`.
+    #[serde(default)]
+    results: Vec<HyperfineResultEntry>,
+}
+
+/// Single command measurement entry inside [`HyperfineDocument::results`].
+#[derive(Deserialize)]
+struct HyperfineResultEntry {
+    /// `hyperfine` 2.x nested summary block (absent in `hyperfine` 1.x).
+    summary: Option<HyperfineV2Summary>,
+    /// `hyperfine` 1.x median wall-clock seconds.
+    median: Option<Number>,
+    /// `hyperfine` 1.x sample standard deviation seconds.
+    stddev: Option<Number>,
+    /// `hyperfine` 1.x peak resident memory bytes.
+    memory_bytes: Option<Number>,
+}
+
+/// `hyperfine` 2.x `"summary"` sub-object.
+#[derive(Deserialize)]
+struct HyperfineV2Summary {
+    /// Required wall-clock summary block.
+    time_wall_clock: Option<HyperfineStatsBlock>,
+    /// Optional peak resident set memory block.
+    memory_peak_resident: Option<HyperfineStatsBlock>,
+}
+
+/// Generic `{ "median": ..., "stddev": ... }` numeric block in `hyperfine` 2.x.
+#[derive(Deserialize)]
+struct HyperfineStatsBlock {
+    /// Median measurement token.
+    median: Option<Number>,
+    /// Sample standard deviation token.
+    stddev: Option<Number>,
+}
 
 /// Parses a non-negative `JSON` decimal or scientific-notation token into a scaled `u64` (`raw * 10^frac_digits`).
 ///
@@ -88,11 +129,11 @@ pub fn parse_scaled_u64(raw: &str, frac_digits: u32, context: &str) -> RookResul
     Ok(u64::try_from(acc).unwrap_or(u64::MAX))
 }
 
-/// Extracts a required numeric field `key` from `obj` and scales it by `10^frac_digits`.
+/// Scales a required `serde_json::Number` token by `10^frac_digits`.
 ///
 /// # Arguments
-/// * `obj` - Parent `JSON` object [`Value`].
-/// * `key` - Required property name.
+/// * `num_opt` - Optional parsed JSON [`Number`].
+/// * `key` - Field name for diagnostics.
 /// * `frac_digits` - Base-10 exponent shift.
 /// * `context` - Diagnostic context label.
 ///
@@ -100,47 +141,40 @@ pub fn parse_scaled_u64(raw: &str, frac_digits: u32, context: &str) -> RookResul
 /// Scaled `u64` value.
 ///
 /// # Errors
-/// Returns [`RookError::BenchmarkJsonParse`] if `key` is missing, non-numeric, or negative.
-fn extract_required_scaled(
-    obj: &Value,
+/// Returns [`RookError::BenchmarkJsonParse`] if `num_opt` is `None` or negative.
+fn require_scaled_num(
+    num_opt: Option<&Number>,
     key: &str,
     frac_digits: u32,
     context: &str,
 ) -> RookResult<u64> {
-    let num =
-        obj.get(key)
-            .and_then(Value::as_number)
-            .ok_or_else(|| RookError::BenchmarkJsonParse {
-                context: context.to_owned(),
-                message: format!("missing numeric field '{key}'"),
-            })?;
+    let num = num_opt.ok_or_else(|| RookError::BenchmarkJsonParse {
+        context: context.to_owned(),
+        message: format!("missing numeric field '{key}'"),
+    })?;
     parse_scaled_u64(&num.to_string(), frac_digits, context)
 }
 
-/// Extracts an optional numeric field `key` from `obj` (defaulting to `0` when absent or `null`).
+/// Scales an optional `serde_json::Number` token by `10^frac_digits` (defaulting to `0`).
 ///
 /// # Arguments
-/// * `obj` - Parent `JSON` object [`Value`].
-/// * `key` - Optional property name.
+/// * `num_opt` - Optional parsed JSON [`Number`].
 /// * `frac_digits` - Base-10 exponent shift.
 /// * `context` - Diagnostic context label.
 ///
 /// # Returns
-/// Scaled `u64` value, or `0` when absent/`null`.
+/// Scaled `u64` value, or `0` when absent.
 ///
 /// # Errors
-/// Returns [`RookError::BenchmarkJsonParse`] if `key` is a negative or malformed number.
-fn extract_optional_scaled(
-    obj: &Value,
-    key: &str,
+/// Returns [`RookError::BenchmarkJsonParse`] if present and negative.
+fn optional_scaled_num(
+    num_opt: Option<&Number>,
     frac_digits: u32,
     context: &str,
 ) -> RookResult<u64> {
-    obj.get(key)
-        .and_then(Value::as_number)
-        .map_or(Ok(0), |num| {
-            parse_scaled_u64(&num.to_string(), frac_digits, context)
-        })
+    num_opt.map_or(Ok(0), |num| {
+        parse_scaled_u64(&num.to_string(), frac_digits, context)
+    })
 }
 
 /// Parses a `hyperfine --export-json` payload (supporting both `hyperfine` 2.x and 1.x schemas).
@@ -155,32 +189,33 @@ fn extract_optional_scaled(
 /// # Errors
 /// Returns [`RookError::BenchmarkJsonParse`] if `json_text` is invalid `JSON` or lacks timing fields.
 pub fn parse_hyperfine_json(context: &str, json_text: &str) -> RookResult<SampleStats> {
-    let doc: Value =
+    let doc: HyperfineDocument =
         serde_json::from_str(json_text).map_err(|err| RookError::BenchmarkJsonParse {
             context: context.to_owned(),
             message: err.to_string(),
         })?;
 
     let first = doc
-        .get("results")
-        .and_then(Value::as_array)
-        .and_then(|arr| arr.first())
+        .results
+        .first()
         .ok_or_else(|| RookError::BenchmarkJsonParse {
             context: context.to_owned(),
             message: "hyperfine JSON missing non-empty 'results' array".to_owned(),
         })?;
 
-    if let Some(summary) = first.get("summary") {
-        let wall = summary
-            .get("time_wall_clock")
-            .ok_or_else(|| RookError::BenchmarkJsonParse {
-                context: context.to_owned(),
-                message: "hyperfine v2 JSON missing 'summary.time_wall_clock'".to_owned(),
-            })?;
-        let median_us = extract_required_scaled(wall, "median", 6, context)?;
-        let stddev_us = extract_optional_scaled(wall, "stddev", 6, context)?;
-        let peak_rss_bytes = summary.get("memory_peak_resident").map_or(Ok(0), |mem| {
-            extract_optional_scaled(mem, "median", 0, context)
+    if let Some(summary) = &first.summary {
+        let wall =
+            summary
+                .time_wall_clock
+                .as_ref()
+                .ok_or_else(|| RookError::BenchmarkJsonParse {
+                    context: context.to_owned(),
+                    message: "hyperfine v2 JSON missing 'summary.time_wall_clock'".to_owned(),
+                })?;
+        let median_us = require_scaled_num(wall.median.as_ref(), "median", 6, context)?;
+        let stddev_us = optional_scaled_num(wall.stddev.as_ref(), 6, context)?;
+        let peak_rss_bytes = summary.memory_peak_resident.as_ref().map_or(Ok(0), |mem| {
+            optional_scaled_num(mem.median.as_ref(), 0, context)
         })?;
         return Ok(SampleStats {
             median: DurationMicros::from_micros(median_us),
@@ -189,9 +224,9 @@ pub fn parse_hyperfine_json(context: &str, json_text: &str) -> RookResult<Sample
         });
     }
 
-    let median_us = extract_required_scaled(first, "median", 6, context)?;
-    let stddev_us = extract_optional_scaled(first, "stddev", 6, context)?;
-    let peak_rss_bytes = extract_optional_scaled(first, "memory_bytes", 0, context)?;
+    let median_us = require_scaled_num(first.median.as_ref(), "median", 6, context)?;
+    let stddev_us = optional_scaled_num(first.stddev.as_ref(), 6, context)?;
+    let peak_rss_bytes = optional_scaled_num(first.memory_bytes.as_ref(), 0, context)?;
     Ok(SampleStats {
         median: DurationMicros::from_micros(median_us),
         stddev: DurationMicros::from_micros(stddev_us),

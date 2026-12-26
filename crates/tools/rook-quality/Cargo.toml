@@ -15,6 +15,8 @@ categories.workspace = true
 rook-cov-check.workspace = true
 rook-doc-check.workspace = true
 rook-error.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

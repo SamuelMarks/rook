@@ -559,8 +559,7 @@ fn execute_fmt_command(input: &Path, mode: FmtMode, out_writer: &mut dyn Write) 
 /// Executes `rook build` for `.rookb` portable bundles, pure-Rust `.wasm` modules, or native AOT binaries.
 ///
 /// # Arguments
-/// * `input` - Input `.R` path.
-/// * `output` - Output `.rookb`, `.wasm`, or native executable path.
+/// * `io_paths` - `(input, output)` `.R` source and destination binary/bundle paths.
 /// * `opt_level` - Optimization tier (`-O0`..`-O3`).
 /// * `target` - CLI target overrides.
 /// * `portable` - `true` to emit a portable `.rookb` bundle.
@@ -573,14 +572,14 @@ fn execute_fmt_command(input: &Path, mode: FmtMode, out_writer: &mut dyn Write) 
 /// # Errors
 /// Propagates I/O, frontend, IR, or codegen errors.
 fn execute_build_command(
-    input: &Path,
-    output: &Path,
+    io_paths: (&Path, &Path),
     opt_level: OptLevel,
     target: &TargetOverrides,
     portable: bool,
     llvm_driver: &dyn LlvmToolDriver,
     runtime_driver_bin: Option<&Path>,
 ) -> RookResult<()> {
+    let (input, output) = io_paths;
     if portable {
         let (file_id, src) = load_disk_source(input)?;
         let bundle = PreloweredBundle::compile_source(file_id, &src, opt_level_to_tag(opt_level))?;
@@ -633,7 +632,6 @@ fn execute_build_command(
 ///
 /// # Errors
 /// Propagates I/O, frontend/static check, formatting mismatch, codegen, or runtime errors.
-#[allow(clippy::too_many_lines)]
 pub fn execute_rook_command(
     cmd: &RookCommand,
     llvm_driver: &dyn LlvmToolDriver,
@@ -660,8 +658,7 @@ pub fn execute_rook_command(
             target,
             portable,
         } => execute_build_command(
-            input,
-            output,
+            (input, output),
             *opt_level,
             target,
             *portable,
@@ -673,54 +670,12 @@ pub fn execute_rook_command(
             opt_level,
             target,
             trailing_args,
-        } => {
-            if input.extension().and_then(|e| e.to_str()) == Some("rookb") {
-                let bundle_bytes =
-                    fs::read(input).map_err(|e| RookError::io_with_path(input, e))?;
-                return exec_bundle_to_writer(&bundle_bytes, trailing_args, out_writer);
-            }
-            let ctx = CodegenContext::from_validated_target(target.resolve()?, *opt_level);
-            let (file_id, src) = load_disk_source(input)?;
-            let mut jit = JitEngine::new(ctx);
-            let mut heap = RtHeap::default();
-            let mut session = RSession::new(trailing_args.clone());
-            session.set_language_version(target.lang_version);
-            jit_prepare_r_module(file_id, &src, &mut jit, &mut heap, &mut session)?;
-            let _ = session.eval_source(file_id, &src)?;
-            let stdout = session.take_stdout();
-            out_writer
-                .write_all(stdout.as_bytes())
-                .map_err(RookError::from)
-        }
+        } => execute_run_command(input, *opt_level, target, trailing_args, out_writer),
         RookCommand::Check {
             input,
             strict_r46,
             lang_version,
-        } => {
-            let (file_id, src) = load_disk_source(input)?;
-            let mut interner = SymbolInterner::new();
-            let summary = parse_source_for_version(file_id, &src, &mut interner, *lang_version)
-                .and_then(|module| {
-                    analyze_module_for_version(
-                        Unresolved::new(module),
-                        &mut interner,
-                        *lang_version,
-                    )
-                })
-                .and_then(|resolved| {
-                    if *strict_r46 {
-                        enforce_strict_r46_for_version(resolved.inner(), &interner, *lang_version)?;
-                    }
-                    format_sema_summary(resolved.inner(), &interner)
-                })?;
-            writeln!(
-                out_writer,
-                "rook check ok: {} ({} bytes sema summary)",
-                input.display(),
-                summary.len()
-            )
-            .map_err(RookError::from)
-        }
+        } => execute_check_command(input, *strict_r46, *lang_version, out_writer),
         RookCommand::Fmt { input, mode } => execute_fmt_command(input, *mode, out_writer),
         RookCommand::Repl {
             opt_level,
@@ -756,6 +711,85 @@ pub fn execute_rook_command(
             crate::doc_cmd::execute_doc_command(target, output.as_deref(), out_writer)
         }
     }
+}
+
+/// Executes `rook run <input>` for either a precompiled `.rookb` bundle or an `.R` script.
+///
+/// # Arguments
+/// * `input` - Path to `.R` script or `.rookb` bundle.
+/// * `opt_level` - JIT optimization tier (`-O0`..`-O3`).
+/// * `target` - Target triple, CPU, and R language version flags.
+/// * `trailing_args` - Arguments forwarded after `--` to `commandArgs()`.
+/// * `out_writer` - Output stream receiving script stdout.
+///
+/// # Returns
+/// `Ok(())` on successful execution.
+///
+/// # Errors
+/// Propagates I/O, compilation, or runtime [`RookError`]s.
+fn execute_run_command(
+    input: &Path,
+    opt_level: OptLevel,
+    target: &TargetOverrides,
+    trailing_args: &[String],
+    out_writer: &mut dyn Write,
+) -> RookResult<()> {
+    if input.extension().and_then(|e| e.to_str()) == Some("rookb") {
+        let bundle_bytes = fs::read(input).map_err(|e| RookError::io_with_path(input, e))?;
+        return exec_bundle_to_writer(&bundle_bytes, trailing_args, out_writer);
+    }
+    let ctx = CodegenContext::from_validated_target(target.resolve()?, opt_level);
+    let (file_id, src) = load_disk_source(input)?;
+    let mut jit = JitEngine::new(ctx);
+    let mut heap = RtHeap::default();
+    let mut session = RSession::new(trailing_args.to_vec());
+    session.set_language_version(target.lang_version);
+    jit_prepare_r_module(file_id, &src, &mut jit, &mut heap, &mut session)?;
+    let _ = session.eval_source(file_id, &src)?;
+    let stdout = session.take_stdout();
+    out_writer
+        .write_all(stdout.as_bytes())
+        .map_err(RookError::from)
+}
+
+/// Executes `rook check <input.R>` static semantic analysis and optional `--strict-r46` gating.
+///
+/// # Arguments
+/// * `input` - Path to `.R` source file.
+/// * `strict_r46` - Whether to enforce R 4.6 best-practice lints.
+/// * `lang_version` - Active [`rook_core::RLanguageVersion`].
+/// * `out_writer` - Output stream receiving summary confirmation.
+///
+/// # Returns
+/// `Ok(())` when semantic analysis succeeds.
+///
+/// # Errors
+/// Propagates I/O, parse, semantic, or `--strict-r46` [`RookError`]s.
+fn execute_check_command(
+    input: &Path,
+    strict_r46: bool,
+    lang_version: rook_core::RLanguageVersion,
+    out_writer: &mut dyn Write,
+) -> RookResult<()> {
+    let (file_id, src) = load_disk_source(input)?;
+    let mut interner = SymbolInterner::new();
+    let summary = parse_source_for_version(file_id, &src, &mut interner, lang_version)
+        .and_then(|module| {
+            analyze_module_for_version(Unresolved::new(module), &mut interner, lang_version)
+        })
+        .and_then(|resolved| {
+            if strict_r46 {
+                enforce_strict_r46_for_version(resolved.inner(), &interner, lang_version)?;
+            }
+            format_sema_summary(resolved.inner(), &interner)
+        })?;
+    writeln!(
+        out_writer,
+        "rook check ok: {} ({} bytes sema summary)",
+        input.display(),
+        summary.len()
+    )
+    .map_err(RookError::from)
 }
 
 /// Runs an interactive JIT REPL loop maintaining persistent `.GlobalEnv`, [`JitEngine`], and [`SourceMap`].

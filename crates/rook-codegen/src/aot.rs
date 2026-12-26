@@ -785,36 +785,36 @@ pub fn format_llvm_byte_string(bytes: &[u8]) -> (usize, String) {
     (arr_len, esc)
 }
 
-/// Maps an LLVM IR parameter type token to its [`rook_rt::NativeParamAbi`] counterpart.
+/// Maps an LLVM IR parameter type token to its [`rook_rt_core::NativeParamAbi`] counterpart.
 ///
 /// # Arguments
 /// * `tok` - Trimmed LLVM IR parameter type token (`"i32"`, `"double"`, `"ptr"`, `"i64"`).
 ///
 /// # Returns
 /// `Some(NativeParamAbi)` when ABI-compatible, else `None`.
-fn parse_llvm_param_abi(tok: &str) -> Option<rook_rt::NativeParamAbi> {
+fn parse_llvm_param_abi(tok: &str) -> Option<rook_rt_core::NativeParamAbi> {
     match tok {
-        "i32" => Some(rook_rt::NativeParamAbi::I32),
-        "double" => Some(rook_rt::NativeParamAbi::F64),
-        "ptr" => Some(rook_rt::NativeParamAbi::F64SliceRef),
-        "i64" => Some(rook_rt::NativeParamAbi::LenU64),
+        "i32" => Some(rook_rt_core::NativeParamAbi::I32),
+        "double" => Some(rook_rt_core::NativeParamAbi::F64),
+        "ptr" => Some(rook_rt_core::NativeParamAbi::F64SliceRef),
+        "i64" => Some(rook_rt_core::NativeParamAbi::LenU64),
         _ => None,
     }
 }
 
-/// Maps an LLVM IR return type token to its [`rook_rt::NativeRetAbi`] counterpart.
+/// Maps an LLVM IR return type token to its [`rook_rt_core::NativeRetAbi`] counterpart.
 ///
 /// # Arguments
 /// * `tok` - Trimmed LLVM IR return type token (`"i32"`, `"double"`, `"ptr"`, `"i64"`).
 ///
 /// # Returns
 /// `Some(NativeRetAbi)` when ABI-compatible, else `None`.
-fn parse_llvm_ret_abi(tok: &str) -> Option<rook_rt::NativeRetAbi> {
+fn parse_llvm_ret_abi(tok: &str) -> Option<rook_rt_core::NativeRetAbi> {
     match tok {
-        "i32" => Some(rook_rt::NativeRetAbi::I32),
-        "double" => Some(rook_rt::NativeRetAbi::F64),
-        "ptr" => Some(rook_rt::NativeRetAbi::F64SliceMut),
-        "i64" => Some(rook_rt::NativeRetAbi::LenU64),
+        "i32" => Some(rook_rt_core::NativeRetAbi::I32),
+        "double" => Some(rook_rt_core::NativeRetAbi::F64),
+        "ptr" => Some(rook_rt_core::NativeRetAbi::F64SliceMut),
+        "i64" => Some(rook_rt_core::NativeRetAbi::LenU64),
         _ => None,
     }
 }
@@ -830,7 +830,7 @@ fn parse_llvm_ret_abi(tok: &str) -> Option<rook_rt::NativeRetAbi> {
 #[must_use]
 pub fn extract_self_contained_kernels(
     llvm_ir: &str,
-) -> Vec<(String, String, rook_rt::NativeKernelSig)> {
+) -> Vec<(String, String, rook_rt_core::NativeKernelSig)> {
     let mut stubbed_decls: Vec<&str> = Vec::new();
     for line in llvm_ir.lines() {
         if let Some(rest) = line.strip_prefix("declare ")
@@ -844,7 +844,7 @@ pub fn extract_self_contained_kernels(
     }
 
     let mut kernels = Vec::new();
-    let mut current: Option<(String, String, rook_rt::NativeKernelSig, bool)> = None;
+    let mut current: Option<(String, String, rook_rt_core::NativeKernelSig, bool)> = None;
     for line in llvm_ir.lines() {
         if let Some(rest) = line.strip_prefix("define ") {
             current = parse_define_header_for_kernel(rest);
@@ -879,7 +879,7 @@ pub fn extract_self_contained_kernels(
 /// `Some((r_name, llvm_sym, sig, true))` for eligible named functions, else `None`.
 fn parse_define_header_for_kernel(
     rest: &str,
-) -> Option<(String, String, rook_rt::NativeKernelSig, bool)> {
+) -> Option<(String, String, rook_rt_core::NativeKernelSig, bool)> {
     let (ret_part, after_at) = rest.split_once('@')?;
     let ret_abi = parse_llvm_ret_abi(ret_part.trim())?;
     let (llvm_sym, after_name) = after_at.split_once('(')?;
@@ -898,7 +898,7 @@ fn parse_define_header_for_kernel(
     Some((
         r_name.to_owned(),
         llvm_sym.to_owned(),
-        rook_rt::NativeKernelSig::new(param_abis, ret_abi),
+        rook_rt_core::NativeKernelSig::new(param_abis, ret_abi),
         true,
     ))
 }
@@ -1231,7 +1231,6 @@ fn internalize_standalone_ir(llvm_ir: &str) -> String {
 ///
 /// # Returns
 /// Valid C99/C11 source text.
-#[allow(clippy::too_many_lines)]
 fn generate_c_runtime_stub(
     llvm_ir: &str,
     bundle_bytes: &[u8],
@@ -1239,6 +1238,30 @@ fn generate_c_runtime_stub(
     opt: OptLevel,
 ) -> String {
     let mut c = String::new();
+    append_c_stub_preamble_and_decls(&mut c, llvm_ir, bundle_bytes);
+    if let Some(drv) = runtime_driver_bin {
+        let escaped_drv = drv
+            .to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        let opt_flag = opt.as_clang_flag();
+        c.push_str("int main(int argc, char **argv) {\n");
+        append_win32_driver_main(&mut c, &escaped_drv, opt_flag);
+        append_posix_driver_main(&mut c, &escaped_drv, opt_flag);
+        c.push_str("}\n");
+    } else {
+        c.push_str("int main(void) { return ROOK_BUNDLE[0] == 255 ? 1 : 0; }\n");
+    }
+    c
+}
+
+/// Appends platform C headers, core runtime ABI stubs, `.ll` external stubs, and `ROOK_BUNDLE` bytes.
+///
+/// # Arguments
+/// * `c` - Mutable C source buffer.
+/// * `llvm_ir` - Emitted `.ll` text scanned for `declare` external symbols.
+/// * `bundle_bytes` - Serialized `ROOKAOT` bundle bytes.
+fn append_c_stub_preamble_and_decls(c: &mut String, llvm_ir: &str, bundle_bytes: &[u8]) {
     c.push_str("#ifdef _WIN32\n");
     c.push_str("#define _CRT_SECURE_NO_WARNINGS 1\n");
     c.push_str("#define WIN32_LEAN_AND_MEAN 1\n");
@@ -1286,7 +1309,6 @@ fn generate_c_runtime_stub(
     c.push_str("extern _Noreturn void _exit(int);\n");
     c.push_str("#endif\n");
 
-    // Provide C ABI link symbols for core runtime declarations referenced by module IR
     let _ = writeln!(c, "void rook_rt_retain(void *p) {{ (void)p; }}");
     let _ = writeln!(c, "void rook_rt_release(void *p) {{ (void)p; }}");
     let _ = writeln!(c, "void *rook_rt_ensure_unique(void *p) {{ return p; }}");
@@ -1308,7 +1330,6 @@ fn generate_c_runtime_stub(
         "void cblas_dgemm(int o, int ta, int tb, int m, int n, int k, double al, void *a, int lda, void *b, int ldb, double be, void *cc, int ldc) {{ (void)o;(void)ta;(void)tb;(void)m;(void)n;(void)k;(void)al;(void)a;(void)lda;(void)b;(void)ldb;(void)be;(void)cc;(void)ldc; }}"
     );
 
-    // Emit direct C stubs for any dynamic `@rook_rt_*_aN` or `@fn_*_aN` declarations in `.ll`
     for line in llvm_ir.lines() {
         if let Some(rest) = line.strip_prefix("declare ") {
             let (ret_part, after_at) = rest.split_once('@').unwrap_or(("void", ""));
@@ -1356,107 +1377,108 @@ fn generate_c_runtime_stub(
         "static const size_t ROOK_BUNDLE_LEN = {};",
         bundle_bytes.len()
     );
+}
 
-    if let Some(drv) = runtime_driver_bin {
-        let escaped_drv = drv
-            .to_string_lossy()
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"");
-        let opt_flag = opt.as_clang_flag();
-        c.push_str("int main(int argc, char **argv) {\n");
-        c.push_str("#ifdef _WIN32\n");
-        c.push_str("  SECURITY_ATTRIBUTES sa; sa.nLength = sizeof(sa); sa.lpSecurityDescriptor = NULL; sa.bInheritHandle = TRUE;\n");
-        c.push_str("  HANDLE hRead = NULL, hWrite = NULL;\n");
-        c.push_str("  if (!CreatePipe(&hRead, &hWrite, &sa, 0)) return 1;\n");
-        c.push_str("  SetHandleInformation(hWrite, HANDLE_FLAG_INHERIT, 0);\n");
-        let _ = writeln!(c, "  const char *drv_path = \"{escaped_drv}\";");
-        c.push_str("  size_t cmd_cap = rook_win32_quote_len(drv_path) + 64;\n");
-        c.push_str(
-            "  for (int i = 1; i < argc; ++i) cmd_cap += rook_win32_quote_len(argv[i]) + 2;\n",
-        );
-        c.push_str("  char *cmdline = (char *)calloc(cmd_cap, 1);\n");
-        c.push_str("  if (!cmdline) { CloseHandle(hRead); CloseHandle(hWrite); return 1; }\n");
-        c.push_str("  char *cur = rook_win32_append_arg(cmdline, drv_path);\n");
-        let _ = writeln!(
-            c,
-            "  const char *fixed_tail = \" exec-bundle {opt_flag}\"; memcpy(cur, fixed_tail, strlen(fixed_tail)); cur += strlen(fixed_tail);"
-        );
-        c.push_str("  if (argc > 1) {\n");
-        c.push_str("    memcpy(cur, \" --\", 3); cur += 3;\n");
-        c.push_str("    for (int i = 1; i < argc; ++i) { *cur++ = ' '; cur = rook_win32_append_arg(cur, argv[i]); }\n");
-        c.push_str("  }\n");
-        c.push_str("  *cur = '\\0';\n");
-        c.push_str("  STARTUPINFOA si; ZeroMemory(&si, sizeof(si)); si.cb = sizeof(si);\n");
-        c.push_str("  si.dwFlags = STARTF_USESTDHANDLES;\n");
-        c.push_str("  si.hStdInput = hRead;\n");
-        c.push_str("  si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);\n");
-        c.push_str("  si.hStdError = GetStdHandle(STD_ERROR_HANDLE);\n");
-        c.push_str("  PROCESS_INFORMATION pi; ZeroMemory(&pi, sizeof(pi));\n");
-        c.push_str("  BOOL ok = CreateProcessA(drv_path, cmdline, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);\n");
-        c.push_str("  free(cmdline);\n");
-        c.push_str("  CloseHandle(hRead);\n");
-        c.push_str("  if (!ok) { CloseHandle(hWrite); return 127; }\n");
-        c.push_str("  size_t off = 0;\n");
-        c.push_str("  while (off < ROOK_BUNDLE_LEN) {\n");
-        c.push_str("    size_t rem = ROOK_BUNDLE_LEN - off;\n");
-        c.push_str("    DWORD chunk = (DWORD)(rem > 65536u ? 65536u : rem);\n");
-        c.push_str("    DWORD nw = 0;\n");
-        c.push_str(
-            "    if (!WriteFile(hWrite, ROOK_BUNDLE + off, chunk, &nw, NULL) || nw == 0) break;\n",
-        );
-        c.push_str("    off += (size_t)nw;\n");
-        c.push_str("  }\n");
-        c.push_str("  CloseHandle(hWrite);\n");
-        c.push_str("  WaitForSingleObject(pi.hProcess, INFINITE);\n");
-        c.push_str("  DWORD exit_code = 1;\n");
-        c.push_str("  GetExitCodeProcess(pi.hProcess, &exit_code);\n");
-        c.push_str("  CloseHandle(pi.hProcess); CloseHandle(pi.hThread);\n");
-        c.push_str("  return (int)exit_code;\n");
-        c.push_str("#else\n");
-        c.push_str("  int pfd[2];\n");
-        c.push_str("  if (pipe(pfd) != 0) return 1;\n");
-        c.push_str("  if (ROOK_BUNDLE_LEN <= 16384) {\n");
-        c.push_str("    size_t off = 0;\n");
-        c.push_str("    while (off < ROOK_BUNDLE_LEN) {\n");
-        c.push_str("      ssize_t nw = write(pfd[1], ROOK_BUNDLE + off, ROOK_BUNDLE_LEN - off);\n");
-        c.push_str("      if (nw <= 0) { close(pfd[0]); close(pfd[1]); return 1; }\n");
-        c.push_str("      off += (size_t)nw;\n");
-        c.push_str("    }\n");
-        c.push_str("    close(pfd[1]);\n");
-        c.push_str("  } else {\n");
-        c.push_str("    pid_t writer = fork();\n");
-        c.push_str("    if (writer < 0) { close(pfd[0]); close(pfd[1]); return 1; }\n");
-        c.push_str("    if (writer == 0) {\n");
-        c.push_str("      close(pfd[0]);\n");
-        c.push_str("      size_t off = 0;\n");
-        c.push_str("      while (off < ROOK_BUNDLE_LEN) {\n");
-        c.push_str(
-            "        ssize_t nw = write(pfd[1], ROOK_BUNDLE + off, ROOK_BUNDLE_LEN - off);\n",
-        );
-        c.push_str("        if (nw <= 0) _exit(1);\n");
-        c.push_str("        off += (size_t)nw;\n");
-        c.push_str("      }\n");
-        c.push_str("      close(pfd[1]);\n");
-        c.push_str("      _exit(0);\n");
-        c.push_str("    }\n");
-        c.push_str("    close(pfd[1]);\n");
-        c.push_str("  }\n");
-        c.push_str("  if (dup2(pfd[0], 0) < 0) { close(pfd[0]); return 1; }\n");
-        c.push_str("  close(pfd[0]);\n");
-        c.push_str("  char **nargv = (char **)calloc((size_t)argc + 4, sizeof(char *));\n");
-        let _ = writeln!(c, "  nargv[0] = (char *)\"{escaped_drv}\";");
-        c.push_str("  nargv[1] = (char *)\"exec-bundle\";\n");
-        let _ = writeln!(c, "  nargv[2] = (char *)\"{opt_flag}\";");
-        c.push_str(
-            "  if (argc > 1) { nargv[3] = (char *)\"--\"; for (int i = 1; i < argc; ++i) nargv[i + 3] = argv[i]; }\n",
-        );
-        let _ = writeln!(c, "  execv(\"{escaped_drv}\", nargv);");
-        c.push_str("  free(nargv);\n");
-        c.push_str("  return 127;\n");
-        c.push_str("#endif\n");
-        c.push_str("}\n");
-    } else {
-        c.push_str("int main(void) { return ROOK_BUNDLE[0] == 255 ? 1 : 0; }\n");
-    }
-    c
+/// Appends the `#ifdef _WIN32` `CreatePipe` + `CreateProcessA` driver launcher block into `c`.
+///
+/// # Arguments
+/// * `c` - Mutable C source buffer.
+/// * `escaped_drv` - C-escaped path to `rook` driver executable.
+/// * `opt_flag` - Optimization flag (`"-O0"`..`"-O3"`).
+fn append_win32_driver_main(c: &mut String, escaped_drv: &str, opt_flag: &str) {
+    c.push_str("#ifdef _WIN32\n");
+    c.push_str("  SECURITY_ATTRIBUTES sa; sa.nLength = sizeof(sa); sa.lpSecurityDescriptor = NULL; sa.bInheritHandle = TRUE;\n");
+    c.push_str("  HANDLE hRead = NULL, hWrite = NULL;\n");
+    c.push_str("  if (!CreatePipe(&hRead, &hWrite, &sa, 0)) return 1;\n");
+    c.push_str("  SetHandleInformation(hWrite, HANDLE_FLAG_INHERIT, 0);\n");
+    let _ = writeln!(c, "  const char *drv_path = \"{escaped_drv}\";");
+    c.push_str("  size_t cmd_cap = rook_win32_quote_len(drv_path) + 64;\n");
+    c.push_str("  for (int i = 1; i < argc; ++i) cmd_cap += rook_win32_quote_len(argv[i]) + 2;\n");
+    c.push_str("  char *cmdline = (char *)calloc(cmd_cap, 1);\n");
+    c.push_str("  if (!cmdline) { CloseHandle(hRead); CloseHandle(hWrite); return 1; }\n");
+    c.push_str("  char *cur = rook_win32_append_arg(cmdline, drv_path);\n");
+    let _ = writeln!(
+        c,
+        "  const char *fixed_tail = \" exec-bundle {opt_flag}\"; memcpy(cur, fixed_tail, strlen(fixed_tail)); cur += strlen(fixed_tail);"
+    );
+    c.push_str("  if (argc > 1) {\n");
+    c.push_str("    memcpy(cur, \" --\", 3); cur += 3;\n");
+    c.push_str("    for (int i = 1; i < argc; ++i) { *cur++ = ' '; cur = rook_win32_append_arg(cur, argv[i]); }\n");
+    c.push_str("  }\n");
+    c.push_str("  *cur = '\\0';\n");
+    c.push_str("  STARTUPINFOA si; ZeroMemory(&si, sizeof(si)); si.cb = sizeof(si);\n");
+    c.push_str("  si.dwFlags = STARTF_USESTDHANDLES;\n");
+    c.push_str("  si.hStdInput = hRead;\n");
+    c.push_str("  si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);\n");
+    c.push_str("  si.hStdError = GetStdHandle(STD_ERROR_HANDLE);\n");
+    c.push_str("  PROCESS_INFORMATION pi; ZeroMemory(&pi, sizeof(pi));\n");
+    c.push_str("  BOOL ok = CreateProcessA(drv_path, cmdline, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);\n");
+    c.push_str("  free(cmdline);\n");
+    c.push_str("  CloseHandle(hRead);\n");
+    c.push_str("  if (!ok) { CloseHandle(hWrite); return 127; }\n");
+    c.push_str("  size_t off = 0;\n");
+    c.push_str("  while (off < ROOK_BUNDLE_LEN) {\n");
+    c.push_str("    size_t rem = ROOK_BUNDLE_LEN - off;\n");
+    c.push_str("    DWORD chunk = (DWORD)(rem > 65536u ? 65536u : rem);\n");
+    c.push_str("    DWORD nw = 0;\n");
+    c.push_str(
+        "    if (!WriteFile(hWrite, ROOK_BUNDLE + off, chunk, &nw, NULL) || nw == 0) break;\n",
+    );
+    c.push_str("    off += (size_t)nw;\n");
+    c.push_str("  }\n");
+    c.push_str("  CloseHandle(hWrite);\n");
+    c.push_str("  WaitForSingleObject(pi.hProcess, INFINITE);\n");
+    c.push_str("  DWORD exit_code = 1;\n");
+    c.push_str("  GetExitCodeProcess(pi.hProcess, &exit_code);\n");
+    c.push_str("  CloseHandle(pi.hProcess); CloseHandle(pi.hThread);\n");
+    c.push_str("  return (int)exit_code;\n");
+}
+
+/// Appends the `#else` POSIX `pipe`/`fork`/`dup2`/`execv` driver launcher block into `c`.
+///
+/// # Arguments
+/// * `c` - Mutable C source buffer.
+/// * `escaped_drv` - C-escaped path to `rook` driver executable.
+/// * `opt_flag` - Optimization flag (`"-O0"`..`"-O3"`).
+fn append_posix_driver_main(c: &mut String, escaped_drv: &str, opt_flag: &str) {
+    c.push_str("#else\n");
+    c.push_str("  int pfd[2];\n");
+    c.push_str("  if (pipe(pfd) != 0) return 1;\n");
+    c.push_str("  if (ROOK_BUNDLE_LEN <= 16384) {\n");
+    c.push_str("    size_t off = 0;\n");
+    c.push_str("    while (off < ROOK_BUNDLE_LEN) {\n");
+    c.push_str("      ssize_t nw = write(pfd[1], ROOK_BUNDLE + off, ROOK_BUNDLE_LEN - off);\n");
+    c.push_str("      if (nw <= 0) { close(pfd[0]); close(pfd[1]); return 1; }\n");
+    c.push_str("      off += (size_t)nw;\n");
+    c.push_str("    }\n");
+    c.push_str("    close(pfd[1]);\n");
+    c.push_str("  } else {\n");
+    c.push_str("    pid_t writer = fork();\n");
+    c.push_str("    if (writer < 0) { close(pfd[0]); close(pfd[1]); return 1; }\n");
+    c.push_str("    if (writer == 0) {\n");
+    c.push_str("      close(pfd[0]);\n");
+    c.push_str("      size_t off = 0;\n");
+    c.push_str("      while (off < ROOK_BUNDLE_LEN) {\n");
+    c.push_str("        ssize_t nw = write(pfd[1], ROOK_BUNDLE + off, ROOK_BUNDLE_LEN - off);\n");
+    c.push_str("        if (nw <= 0) _exit(1);\n");
+    c.push_str("        off += (size_t)nw;\n");
+    c.push_str("      }\n");
+    c.push_str("      close(pfd[1]);\n");
+    c.push_str("      _exit(0);\n");
+    c.push_str("    }\n");
+    c.push_str("    close(pfd[1]);\n");
+    c.push_str("  }\n");
+    c.push_str("  if (dup2(pfd[0], 0) < 0) { close(pfd[0]); return 1; }\n");
+    c.push_str("  close(pfd[0]);\n");
+    c.push_str("  char **nargv = (char **)calloc((size_t)argc + 4, sizeof(char *));\n");
+    let _ = writeln!(c, "  nargv[0] = (char *)\"{escaped_drv}\";");
+    c.push_str("  nargv[1] = (char *)\"exec-bundle\";\n");
+    let _ = writeln!(c, "  nargv[2] = (char *)\"{opt_flag}\";");
+    c.push_str(
+        "  if (argc > 1) { nargv[3] = (char *)\"--\"; for (int i = 1; i < argc; ++i) nargv[i + 3] = argv[i]; }\n",
+    );
+    let _ = writeln!(c, "  execv(\"{escaped_drv}\", nargv);");
+    c.push_str("  free(nargv);\n");
+    c.push_str("  return 127;\n");
+    c.push_str("#endif\n");
 }

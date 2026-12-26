@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+[package]
+name = "rook-eval-graphics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Clean-room R 4.6 grDevices::, Base graphics::, and grid:: display-list plotting builtins for Rook"
+
+[dependencies]
+rook-core.workspace = true
+rook-error.workspace = true
+rook-eval-core.workspace = true
+rook-eval-data.workspace = true
+rook-eval-stats.workspace = true
+rook-rt-core.workspace = true
+rook-rt-graphics.workspace = true
+rook-rt-stats.workspace = true
+
+[lints]
+workspace = true

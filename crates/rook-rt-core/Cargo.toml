@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+[package]
+name = "rook-rt-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+readme = "../../README.md"
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Core R runtime ABI, Copy-On-Modify heap, cycle collector, NA_real_ kernels, environments, promises, conditions, S3/S4 OOP, and SIMD128 microkernels."
+
+[dependencies]
+rook-core.workspace = true
+rook-error.workspace = true
+rook-source.workspace = true
+
+[lints]
+workspace = true

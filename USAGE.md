@@ -52,7 +52,7 @@ This guide covers everything you can build, run, embed, test, package, and verif
 
 - **GNU `Rscript` is NOT required** to build Rook or run `cargo test --workspace`—all conformance, lit, oracle, and unit tests execute 100% offline. External `Rscript --vanilla` is only needed if you explicitly instantiate `rook_oracle::RscriptOracle` offline to freeze new clean-room golden snapshots.
 - **Supported Test & Build Platforms**: Linux (`x86_64`, `aarch64`), macOS (`aarch64`, `x86_64`), Windows `MSVC` (`x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`), and WebAssembly (`wasm32-wasip1`, `wasm32-wasip2`, `wasm32-unknown-unknown`). All **24 workspace crates** and all **282 `rook-lit` conformance & IR suites** execute natively on Windows, Linux, and macOS with zero excluded crates and zero `/bin/sh` requirements.
-- **Git Safety Interlock**: The local `.git/hooks/pre-push` hook intentionally blocks `git push` with exit code `1`. Never push automatically from tooling scripts.
+- **Git Hooks**: [`.pre-commit-config.yaml`](.pre-commit-config.yaml) configures `pre-commit` hooks only (`default_install_hook_types: [pre-commit]`, with no `pre-push` hooks). Never push automatically from tooling scripts.
 
 ---
 
@@ -928,16 +928,16 @@ cargo run --release --locked -p rook-bench -- release-run \
   --rook-bin target/release/rook \
   --suite-dir benches \
   --suite-dir benches/sustained \
-  --json-out target/release-bench/rook-v0.0.1-aarch64-apple-darwin-benchmarks.json \
-  --markdown-out target/release-bench/rook-v0.0.1-aarch64-apple-darwin-benchmarks.md \
+  --json-out target/release-bench/rook-v0.0.2-aarch64-apple-darwin-benchmarks.json \
+  --markdown-out target/release-bench/rook-v0.0.2-aarch64-apple-darwin-benchmarks.md \
   --warmup 1 --runs 3
 
 # Aggregate all 5 OS+arch JSON shards into the unified GitHub Releases Markdown matrix:
 cargo run --release --locked -p rook-bench -- release-report \
-  --tag v0.0.1 \
+  --tag v0.0.2 \
   --json-dir target/release-bench \
   --require-all-targets \
-  --markdown-out target/release-bench/rook-v0.0.1-benchmarks.md \
+  --markdown-out target/release-bench/rook-v0.0.2-benchmarks.md \
   --release-body-out target/release-bench/release-body.md
 ```
 
@@ -950,7 +950,7 @@ cargo run --release --locked -p rook-bench -- release-report \
 ### Installing from GitHub Releases (PowerShell)
 
 ```powershell
-$Tag = "v0.0.1"
+$Tag = "v0.0.2"
 $Target = "x86_64-pc-windows-msvc" # or "aarch64-pc-windows-msvc"
 Invoke-WebRequest -Uri "https://github.com/SamuelMarks/rook/releases/download/$Tag/rook-$Tag-$Target.zip" -OutFile "rook.zip"
 Invoke-WebRequest -Uri "https://github.com/SamuelMarks/rook/releases/download/$Tag/SHA256SUMS.txt" -OutFile "SHA256SUMS.txt"
