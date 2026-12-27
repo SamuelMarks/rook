@@ -2,13 +2,14 @@
 //! 100% branch-coverage tests for `rook-quality::affected` and `rook-quality::precommit`.
 
 use crate::{
-    PASSING_LLVM_COV_JSON, PASSING_PY_COV_JSON, StubExecutor, make_ws_dir,
+    PASSING_LLVM_COV_JSON, PASSING_PY_COV_JSON, StubExecutor, ci_audit_tests, make_ws_dir,
     populate_py_and_sh_fixtures, write_valid_mini_workspace,
 };
 use rook_error::{RookError, RookResult, ensure};
 use rook_quality::{
-    AffectedScope, PreCommitOptions, ReverseDepGraph, WorkspaceCrateId, classify_staged_triggers,
-    run_cli_with_executor, run_precommit_gates, staged_rust_docs_or_pub_changed,
+    AffectedScope, ExecutedPreCommitStage, PreCommitOptions, ReverseDepGraph, WorkspaceCrateId,
+    classify_staged_triggers, run_cli_with_executor, run_precommit_gates, staged_has_workflow_yaml,
+    staged_rust_docs_or_pub_changed,
 };
 use std::fs;
 use std::path::Path;
@@ -143,8 +144,14 @@ fn staged_triggers_and_rust_doc_detector_cover_all_branches() -> RookResult<()> 
             && trig.run_cargo_deny
             && trig.run_python_gates
             && trig.run_shell_gates
+            && staged_has_workflow_yaml(&[".github/workflows/ci.yml".to_owned()])
+            && staged_has_workflow_yaml(&[".github/workflows/extra.yaml".to_owned()])
+            && !staged_has_workflow_yaml(&[
+                "README.md".to_owned(),
+                ".github/workflows/README.md".to_owned(),
+            ])
             && trig.rust_files == vec!["crates/left/src/lib.rs".to_owned()],
-        "classify_staged_triggers all true",
+        "classify_staged_triggers all true and workflow yaml arms covered",
     )?;
 
     let ws = make_ws_dir("doc_detect")?;
@@ -259,6 +266,79 @@ fn precommit_orchestrator_covers_all_scopes_and_nextest_modes() -> RookResult<()
         ],
         &ws,
         &stub,
+    )?;
+
+    let _ = fs::remove_dir_all(&ws);
+    Ok(())
+}
+
+/// Exercises `CiWorkflowAudit` inside `run_precommit_gates` across shell, workflow, Rust, and broken `ci.yml`.
+#[test]
+fn precommit_ci_workflow_audit_stage_covers_all_trigger_arms() -> RookResult<()> {
+    let ws = make_ws_dir("precommit_ci_audit")?;
+    write_valid_mini_workspace(&ws)?;
+    populate_py_and_sh_fixtures(&ws)?;
+    let wf_dir = ws.join(".github/workflows");
+    fs::create_dir_all(&wf_dir)?;
+    fs::copy(
+        ci_audit_tests::repo_ci_workflow_path(),
+        wf_dir.join("ci.yml"),
+    )?;
+    let stub = StubExecutor {
+        fail_gate: None,
+        cov_json: PASSING_LLVM_COV_JSON,
+        metadata_json: sample_diamond_metadata_json(&ws),
+        git_diff_stdout: String::new(),
+        py_cov_json: Some((ws.clone(), PASSING_PY_COV_JSON)),
+    };
+
+    for staged in [
+        "pyproject.toml",
+        "benches/run_benchmarks.sh",
+        ".github/workflows/ci.yml",
+    ] {
+        let rep = run_precommit_gates(
+            &ws,
+            &PreCommitOptions {
+                use_nextest: false,
+                staged_files: vec![staged.to_owned()],
+            },
+            &stub,
+        )?;
+        ensure(
+            rep.executed_stages
+                .contains(&ExecutedPreCommitStage::CiWorkflowAudit),
+            staged,
+        )?;
+    }
+
+    let non_ci_rep = run_precommit_gates(
+        &ws,
+        &PreCommitOptions {
+            use_nextest: false,
+            staged_files: vec!["README.md".to_owned()],
+        },
+        &stub,
+    )?;
+    ensure(
+        !non_ci_rep
+            .executed_stages
+            .contains(&ExecutedPreCommitStage::CiWorkflowAudit),
+        "README.md does not trigger CiWorkflowAudit",
+    )?;
+
+    fs::write(wf_dir.join("ci.yml"), "name: Broken\n")?;
+    ensure(
+        run_precommit_gates(
+            &ws,
+            &PreCommitOptions {
+                use_nextest: false,
+                staged_files: vec![".github/workflows/ci.yml".to_owned()],
+            },
+            &stub,
+        )
+        .is_err(),
+        "broken ci.yml fails pre-commit",
     )?;
 
     let _ = fs::remove_dir_all(&ws);

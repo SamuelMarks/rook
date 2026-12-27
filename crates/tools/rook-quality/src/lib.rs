@@ -8,12 +8,17 @@
 
 /// Strongly-typed Cargo workspace reverse-dependency DAG and staged-path classifier.
 pub mod affected;
+/// Strongly-typed CI workflow provisioning and script-manifest auditor.
+pub mod ci_audit;
 /// Incremental `pre-commit` orchestrator and Python/Shell quality gate runners.
 pub mod precommit;
 
 pub use affected::{
     AffectedScope, CrateManifestMeta, ReverseDepGraph, StagedGateTriggers, WorkspaceCrateId,
-    classify_staged_triggers, staged_rust_docs_or_pub_changed,
+    classify_staged_triggers, staged_has_workflow_yaml, staged_rust_docs_or_pub_changed,
+};
+pub use ci_audit::{
+    CiJobBlock, CiWorkflowAuditReport, audit_ci_workflow_file, audit_ci_workflow_str, parse_ci_jobs,
 };
 pub use precommit::{
     ExecutedPreCommitStage, PreCommitOptions, PreCommitReport, REPO_SHELL_TARGETS,
@@ -232,6 +237,10 @@ pub fn run_check_all(
     executor: &dyn StepExecutor,
 ) -> RookResult<QualityReport> {
     let checked_files = check_directory(workspace_root)?;
+    let ci_yml = workspace_root.join(".github/workflows/ci.yml");
+    if ci_yml.is_file() {
+        let _ = audit_ci_workflow_file(&ci_yml)?;
+    }
     if workspace_root.join("pyproject.toml").is_file() {
         let _ = run_python_quality_gates(workspace_root, executor)?;
     }

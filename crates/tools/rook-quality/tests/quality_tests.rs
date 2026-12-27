@@ -3,6 +3,8 @@
 
 /// Reverse-DAG affected-crate and multi-language `pre-commit` tests.
 mod affected_precommit_tests;
+/// CI workflow job-provisioning and shell-manifest auditor tests.
+mod ci_audit_tests;
 
 use rook_error::{RookError, RookResult, ensure};
 use rook_quality::{
@@ -259,6 +261,21 @@ fn check_all_and_shell_cov_cover_rust_python_and_shell_branches() -> RookResult<
         rep == rep_copy && !format!("{rep_copy:?}").is_empty(),
         "QualityReport eq/debug",
     )?;
+
+    // Exercise `.github/workflows/ci.yml` branch inside `run_check_all` (valid + broken).
+    let wf_dir = tmp.join(".github/workflows");
+    fs::create_dir_all(&wf_dir)?;
+    fs::copy(
+        ci_audit_tests::repo_ci_workflow_path(),
+        wf_dir.join("ci.yml"),
+    )?;
+    let _ = rook_quality::run_check_all(&tmp, &ok_stub)?;
+    fs::write(wf_dir.join("ci.yml"), "name: Broken\n")?;
+    ensure(
+        rook_quality::run_check_all(&tmp, &ok_stub).is_err(),
+        "broken ci.yml fails run_check_all",
+    )?;
+    let _ = fs::remove_dir_all(tmp.join(".github"));
 
     // Exercise `shell-cov` default root, explicit root, and failure.
     let sh_msg1 = run_cli_with_executor(

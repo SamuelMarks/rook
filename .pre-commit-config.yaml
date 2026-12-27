@@ -106,12 +106,12 @@ repos:
         types: [shell]
         pass_filenames: false
 
-      # --- Affected-Crate Reverse-DAG Rust Gate (cargo-deny + clippy + tests + conditional docs) ---
+      # --- Affected-Crate Reverse-DAG Rust & CI Workflow Gate (cargo-deny + clippy + tests + ci-audit) ---
       - id: rook-affected-rust
-        name: Affected-crate reverse-DAG Rust clippy, tests, & cargo-deny (rook-quality pre-commit)
+        name: Affected-crate reverse-DAG Rust clippy, tests, cargo-deny, & CI audit (rook-quality pre-commit)
         entry: scripts/sh/run_cached_quality_tool.sh rook-quality pre-commit --files
         language: system
-        files: '(\.(rs|R|hlrir|rir|spec)$|Cargo\.toml$|Cargo\.lock$|clippy\.toml$|deny\.toml$|rust-toolchain\.toml$|\.cargo/config\.toml$)'
+        files: '(\.(rs|R|hlrir|rir|spec)$|Cargo\.toml$|Cargo\.lock$|clippy\.toml$|deny\.toml$|rust-toolchain\.toml$|\.cargo/config\.toml$|\.github/workflows/.*\.ya?ml$)'
         pass_filenames: true
 
       # --- Manual Full-Workspace Safety Nets (pre-commit run --hook-stage manual) ---

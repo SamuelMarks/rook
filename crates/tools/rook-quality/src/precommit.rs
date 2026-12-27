@@ -3,8 +3,9 @@
 
 use crate::affected::{
     AffectedScope, ReverseDepGraph, WorkspaceCrateId, classify_staged_triggers,
-    staged_rust_docs_or_pub_changed,
+    staged_has_workflow_yaml, staged_rust_docs_or_pub_changed,
 };
+use crate::ci_audit::audit_ci_workflow_file;
 use crate::{QualityCommand, StepExecutor};
 use rook_cov_check::{
     CoverageSummary, PythonCoverageSummary, trace_and_verify_shell_suite,
@@ -57,6 +58,8 @@ pub enum ExecutedPreCommitStage {
     PythonGates,
     /// Shell (`shellcheck` + 100% branch cov) executed.
     ShellGates,
+    /// `.github/workflows/ci.yml` job provisioning & shell-manifest audit executed.
+    CiWorkflowAudit,
 }
 
 /// Summary of gates executed during an incremental `rook-quality pre-commit` invocation.
@@ -225,6 +228,14 @@ pub fn run_precommit_gates(
     let doc_checked_files = run_staged_doc_check(workspace_root, &staged)?;
     let triggers = classify_staged_triggers(&staged);
     let mut executed_stages = Vec::new();
+
+    let ci_yml = workspace_root.join(".github/workflows/ci.yml");
+    let run_ci_audit =
+        triggers.run_python_gates || triggers.run_shell_gates || staged_has_workflow_yaml(&staged);
+    if run_ci_audit && ci_yml.is_file() {
+        let _ = audit_ci_workflow_file(&ci_yml)?;
+        executed_stages.push(ExecutedPreCommitStage::CiWorkflowAudit);
+    }
 
     if triggers.run_cargo_deny {
         let deny_cmd = QualityCommand {

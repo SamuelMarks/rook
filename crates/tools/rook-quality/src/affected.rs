@@ -284,6 +284,27 @@ pub fn classify_staged_triggers(staged_paths: &[String]) -> StagedGateTriggers {
     }
 }
 
+/// Determines whether any staged path modifies a `.github/workflows/*.{yml,yaml}` workflow file.
+///
+/// # Arguments
+/// * `staged_paths` - Staged file paths relative to workspace root.
+///
+/// # Returns
+/// `true` when at least one `.github/workflows/*.yml` or `.github/workflows/*.yaml` file is staged.
+#[must_use]
+pub fn staged_has_workflow_yaml(staged_paths: &[String]) -> bool {
+    for raw in staged_paths {
+        let norm_buf = normalize_rel_path(raw);
+        let norm = strip_dot_slash(&norm_buf);
+        let base = norm.rsplit('/').next().unwrap_or(norm);
+        if norm.starts_with(".github/workflows/") && (has_ext(base, "yml") || has_ext(base, "yaml"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Determines whether any staged `.rs` file contains doc comments (`///` / `//!`) or `pub ` items.
 ///
 /// # Arguments
