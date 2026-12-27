@@ -5,10 +5,11 @@
 # Runs:
 #   1. `lint`          — rustfmt, clippy (-D warnings) across host + wasm32-unknown-unknown +
 #                        wasm32-wasip1, wasm32-wasip2 & aarch64-pc-windows-msvc checks,
-#                        rustdoc (-D warnings), cargo-deny, rook-doc-check (Rust/WIT/WAT/ESM/TS),
-#                        and TypeScript `tsc --noEmit --strict`.
-#   2. `test`          — Zero-exclusion 23-crate workspace unit, integration, 13-domain conformance,
-#                        220+ lit, doctest, and multi-driver MSVC AOT verification suites
+#                        rustdoc (-D warnings), cargo-deny, Python (`ruff`, `mypy --strict`),
+#                        Shell (`shfmt`, `shellcheck --enable=all`), rook-doc-check
+#                        (Rust/Python/Shell/WIT/WAT/ESM/TS/C/R/Rd), and TypeScript `tsc --strict`.
+#   2. `test`          — Zero-exclusion 38-crate workspace unit, integration, 26-domain conformance,
+#                        244+ lit, doctest, and multi-driver MSVC AOT verification suites
 #                        across Ubuntu, macOS, Windows x64, and Windows 11 ARM64.
 #   2b. `test-wasm`    — End-to-end `wasmtime` execution across all 13 conformance domains,
 #                        forced `-W nan-canonicalization=y` `NA_real_` (`1954`) immunity proof,
@@ -84,18 +85,59 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Setup Python 3.12 for Python lint & strict type checking
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install Python static analysis tools (`ruff`, `mypy`)
+        if: matrix.os == 'ubuntu-latest'
+        run: python -m pip install --upgrade pip ruff mypy
+
       - name: Restore Cargo cache
         uses: Swatinem/rust-cache@v2
 
-      - name: Install cargo-deny
+      - name: Install `cargo-deny`, `shfmt`, and `shellcheck`
         if: matrix.os == 'ubuntu-latest'
         uses: taiki-e/install-action@v2
         with:
-          tool: cargo-deny
+          tool: cargo-deny,shfmt,shellcheck
 
-      - name: Check formatting (rustfmt)
+      - name: Check Rust formatting (rustfmt)
         if: matrix.os == 'ubuntu-latest'
         run: cargo fmt --all -- --check
+
+      - name: Check Python formatting, lints, and strict types (`ruff` + `mypy`)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          ruff format --check scripts/py
+          ruff check scripts/py
+          mypy scripts/py
+
+      - name: Check Shell formatting and strict static analysis (`shfmt` + `shellcheck`)
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          SH_FILES=(
+            benches/run_benchmarks.sh
+            scripts/sh/lib/rook_error.sh
+            scripts/sh/lib/rook_types.sh
+            scripts/sh/run_cached_quality_tool.sh
+            scripts/sh/ci_wasm_build.sh
+            scripts/sh/ci_wasm_conformance.sh
+            scripts/sh/ci_wasm_v8_coverage.sh
+            scripts/sh/ci_package_unix_release.sh
+            scripts/sh/ci_package_wasm_release.sh
+            scripts/sh/ci_smoke_wasm_release.sh
+            scripts/sh/ci_aggregate_release.sh
+            scripts/sh/tests/test_rook_error_and_types.sh
+            scripts/sh/tests/test_run_benchmarks.sh
+            scripts/sh/tests/test_ci_wasm_scripts.sh
+            scripts/sh/tests/test_ci_release_scripts.sh
+          )
+          shfmt -i 4 -bn -ci -sr -d "${SH_FILES[@]}"
+          shellcheck --external-sources --enable=all --severity=style "${SH_FILES[@]}"
 
       - name: Audit licenses, banned crates, sources, and advisories (cargo-deny)
         if: matrix.os == 'ubuntu-latest'
@@ -125,7 +167,7 @@ jobs:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --no-deps --locked
 
-      - name: Verify SPDX headers & 100% Rust/WIT/WAT/ESM/TS doc coverage (rook-doc-check)
+      - name: Verify SPDX headers, <2000-line budget, & 100% multi-language doc coverage (rook-doc-check)
         run: cargo test --locked -p rook-doc-check --test doc_check_tests
 
   # ============================================================================
@@ -154,7 +196,7 @@ jobs:
       - name: Restore Cargo cache
         uses: Swatinem/rust-cache@v2
 
-      - name: Run all 22 workspace crates + 244+ lit conformance & IR tests (zero exclusions)
+      - name: Run all 38 workspace crates + 244+ lit conformance & IR tests (zero exclusions)
         run: cargo test --workspace --all-targets --all-features --locked
 
       - name: Run workspace doctests
@@ -306,13 +348,21 @@ jobs:
         with:
           components: rustfmt, clippy, llvm-tools-preview
 
+      - name: Setup Python 3.12 for Python quality & 100% branch coverage gates
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install Python quality tools (`ruff`, `mypy`, `pytest`, `pytest-cov`)
+        run: python -m pip install --upgrade pip ruff mypy pytest pytest-cov
+
       - name: Restore Cargo cache
         uses: Swatinem/rust-cache@v2
 
-      - name: Install cargo-llvm-cov and cargo-deny
+      - name: Install `cargo-llvm-cov`, `cargo-deny`, `shfmt`, and `shellcheck`
         uses: taiki-e/install-action@v2
         with:
-          tool: cargo-llvm-cov,cargo-deny
+          tool: cargo-llvm-cov,cargo-deny,shfmt,shellcheck
 
       - name: Run unified quality gate (rook-quality check-all)
         run: cargo run --locked -p rook-quality -- check-all
@@ -774,6 +824,9 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
       - name: Download all release artifacts
         uses: actions/download-artifact@v8
         with:

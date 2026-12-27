@@ -104,9 +104,9 @@ def audit_line_budgets(
         checked += 1
         line_count = len(fs.read_text(file_path).splitlines())
         if line_count > hard_max_lines:
-            hard_list.append((str(file_path), line_count))
+            hard_list.append((file_path.as_posix(), line_count))
         elif line_count > soft_max_lines:
-            soft_list.append((str(file_path), line_count))
+            soft_list.append((file_path.as_posix(), line_count))
 
     report = LineBudgetReport(
         checked_files=checked,

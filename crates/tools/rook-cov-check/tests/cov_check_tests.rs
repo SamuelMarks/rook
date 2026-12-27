@@ -290,8 +290,8 @@ fn sample_shell_target_script() -> String {
         "    case \"${mode}\" in",
         "        fast)",
         "            sub=$(printf '%s' ok)",
-        "            pair=(a=1)",
-        "            tag=\"${sub}:${pair}\"",
+        "            (pair=1)",
+        "            tag=\"${sub}:a=1\"",
         "            ;;",
         "        *)",
         "            tag=\"other\"",
@@ -485,16 +485,20 @@ fn shell_coverage_stage_dir_collisions_return_io_errors() -> RookResult<()> {
     fs::create_dir_all(ws.join("tests"))?;
     fs::write(ws.join("scripts/demo.sh"), "#!/bin/sh\nf() {\n  x=1\n}\n")?;
     fs::write(ws.join("tests/full_test.sh"), "#!/bin/sh\nexit 0\n")?;
+    let blocker_file = ws.join("not_a_dir");
+    fs::write(&blocker_file, "x")?;
     ensure(
-        trace_and_verify_shell_suite_in_dir(
-            Path::new("/dev/null/blocked"),
-            &ws,
-            &["scripts/demo.sh"],
-            &["tests/full_test.sh"],
-            "sh",
-            None,
-        )
-        .is_err(),
+        matches!(
+            trace_and_verify_shell_suite_in_dir(
+                &blocker_file.join("blocked"),
+                &ws,
+                &["scripts/demo.sh"],
+                &["tests/full_test.sh"],
+                "sh",
+                None,
+            ),
+            Err(RookError::Io(_))
+        ),
         "uncreatable stage_dir returns Io",
     )?;
     let stage_collide = ws.join("collide");
